@@ -469,6 +469,34 @@ impl NativeDocumentWindow {
         self.finish_markdown_command(outcome, window, cx);
     }
 
+    /// 表格悬停插入：与右键菜单同一核心命令。目标只带表格/行列，由
+    /// `plan_table_command` 在命令入口按源码快照复验；过期点击不落文档。
+    pub(super) fn apply_table_insert(
+        &mut self,
+        target: TableTarget,
+        operation: TableOperation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus.focus(window, cx);
+        let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let outcome = (|| {
+            let document = self
+                .state
+                .session
+                .document_mut()
+                .ok_or(DocError::ClosedTarget)?;
+            let core = document.edit_core()?;
+            let command = TableCommand::new(target, operation);
+            core.prepare_command(|parsed, selection, context, budget| {
+                plan_table_command(parsed, selection, context, &command, budget)
+            })?
+            .map(|prepared| core.publish_command(&prepared, now))
+            .transpose()
+        })();
+        self.finish_markdown_command(outcome, window, cx);
+    }
+
     pub(super) fn table_tab(
         &mut self,
         backward: bool,

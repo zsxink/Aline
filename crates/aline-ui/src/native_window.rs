@@ -4,6 +4,7 @@
 //! 文件选择、任务与焦点在本层装配，render 只读已采用的解析。
 
 mod body_image_cache;
+mod code_palette;
 mod context_menu;
 mod edit_actions;
 mod editable_input;
@@ -50,7 +51,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use aline_app_core::{EffectiveSettings, LARGE_SOURCE_REASON_KEY, Translator};
+use aline_app_core::{LARGE_SOURCE_REASON_KEY, Translator};
 use aline_buffer::{HistoryBudget, LineIndexBudget, TextBudget};
 use aline_markdown::{DiagnosticKind, ParseBudget, ParseConfig, Parsed};
 use aline_plugin::CapabilityId;
@@ -118,7 +119,17 @@ gpui::actions!(
 );
 
 #[cfg(debug_assertions)]
-gpui::actions!(m1_debug, [ReportLayout]);
+gpui::actions!(
+    m1_debug,
+    [
+        ReportLayout,
+        ToggleHighlight,
+        ToggleTableEnhancement,
+        CycleCodeTheme,
+        CycleCodeMode,
+        CycleAppAppearance
+    ]
+);
 
 /// M1 不随包分发字体；V-04 取得授权夹具后再在此登记（字族, 静态 TTF/OTF 字节）。
 const BUNDLED_FONTS: &[(&str, &[u8])] = &[];
@@ -1936,6 +1947,11 @@ pub(crate) fn open_initial_window(
     cx.bind_keys([
         KeyBinding::new("cmd-alt-l", ReportLayout, Some("M1Window")),
         KeyBinding::new("cmd-alt-p", ToggleImagePreview, Some("M1Window")),
+        KeyBinding::new("cmd-alt-h", ToggleHighlight, Some("M1Window")),
+        KeyBinding::new("cmd-alt-t", ToggleTableEnhancement, Some("M1Window")),
+        KeyBinding::new("cmd-alt-y", CycleCodeTheme, Some("M1Window")),
+        KeyBinding::new("cmd-alt-u", CycleCodeMode, Some("M1Window")),
+        KeyBinding::new("cmd-alt-a", CycleAppAppearance, Some("M1Window")),
     ]);
     // 字体失效触发只在两个验证环境变量齐全时绑定；生产没有任何快捷键。
     if font_invalidate::FontInvalidation::from_env().is_some() {
@@ -2037,6 +2053,8 @@ struct NativeDocumentWindow {
     font_invalidation: Option<font_invalidate::FontInvalidation>,
     /// 正文图片预算；生产默认不注入，只有显式设置后才解码图片。
     media_budget: Option<crate::media::MediaBudget>,
+    /// 内容插件呈现配置：六开关、高亮两维与应用外观；设置服务接入前为默认值。
+    content_plugins: code_palette::ContentPluginConfig,
     /// 内置插件门控；设置服务接入前按 PRD 默认值发布一次启用集合。
     plugins: PluginGate,
     /// 只读图片预览单槽；与文档会话互不替换。
@@ -2072,6 +2090,7 @@ impl NativeDocumentWindow {
             FontStatus::FamilyMissing => Some("font.family_missing"),
             FontStatus::System | FontStatus::Active => None,
         };
+        let content_plugins = code_palette::ContentPluginConfig::default();
         let mut state = Self {
             copy,
             locale_fallback,
@@ -2118,13 +2137,12 @@ impl NativeDocumentWindow {
             m2_evidence: m2_evidence::M2Evidence::from_env(),
             font_invalidation: font_invalidate::FontInvalidation::from_env(),
             media_budget: media_budget_from_env(),
+            content_plugins,
             plugins: {
                 // 设置服务（5.4）接入前按 PRD 默认值发布启用集合；注册失败只让
                 // 对应能力留在 UnknownCapability，不影响文档与会话。
                 let mut gate = PluginGate::with_builtin_providers().unwrap_or_default();
-                gate.publish_enabled(crate::enabled_capabilities(
-                    EffectiveSettings::default().plugins,
-                ));
+                gate.publish_enabled(crate::enabled_capabilities(content_plugins.plugins));
                 gate
             },
             preview: PreviewSlot::new(),
@@ -2379,6 +2397,14 @@ impl NativeDocumentWindow {
         self.plugins
             .check_capability(CapabilityId::IMAGE_PREVIEW)
             .is_ok()
+    }
+
+    /// 当前内容插件呈现状态；每帧传给阅读面，不驻留在阅读面内。
+    fn reader_plugin_state(&self) -> readonly_reader::ReaderPluginState {
+        readonly_reader::ReaderPluginState {
+            code_palette: self.content_plugins.palette(),
+            table_enhancements: self.content_plugins.table_enhancements(),
+        }
     }
 
     /// 打开预览：同路径复用现有视口，不同路径开始新加载。
@@ -2809,11 +2835,10 @@ impl NativeDocumentWindow {
         cx: &mut Context<Self>,
     ) {
         let enabled = !self.preview_enabled();
-        let mut plugins = EffectiveSettings::default().plugins;
-        plugins.image_preview = enabled;
+        self.content_plugins.plugins.image_preview = enabled;
         let generation = self
             .plugins
-            .publish_enabled(crate::enabled_capabilities(plugins));
+            .publish_enabled(crate::enabled_capabilities(self.content_plugins.plugins));
         if !enabled {
             self.preview.disable();
             self.preview_task = None;
@@ -2837,6 +2862,98 @@ impl NativeDocumentWindow {
             }
         }
         self.update_menu(cx);
+        cx.notify();
+    }
+
+    /// 插件开关（debug 取证入口）：高亮关闭后代码块按 PL-02 回退内容主题，
+    /// 独立配置保留且在重新启用时按当前有效配置恢复。
+    #[cfg(debug_assertions)]
+    fn toggle_highlight(&mut self, _: &ToggleHighlight, _: &mut Window, cx: &mut Context<Self>) {
+        let enabled = self.content_plugins.toggle_highlight();
+        let generation = self
+            .plugins
+            .publish_enabled(crate::enabled_capabilities(self.content_plugins.plugins));
+        eprintln!(
+            "m4-highlight enabled={enabled} plugin_generation={generation} theme={} mode={} app={:?}/{:?} palette_bg={:06X}",
+            self.content_plugins.highlight.code_theme.token(),
+            self.content_plugins.highlight.code_mode.token(),
+            self.content_plugins.app_theme,
+            self.content_plugins.app_mode,
+            self.content_plugins
+                .palette()
+                .map_or(0, |palette| palette.background),
+        );
+        cx.notify();
+    }
+
+    /// 插件开关（debug 取证入口）：表格增强关闭只移除悬停插入按钮。
+    #[cfg(debug_assertions)]
+    fn toggle_table_enhancement(
+        &mut self,
+        _: &ToggleTableEnhancement,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let enabled = self.content_plugins.toggle_table();
+        let generation = self
+            .plugins
+            .publish_enabled(crate::enabled_capabilities(self.content_plugins.plugins));
+        eprintln!("m4-table enabled={enabled} plugin_generation={generation}");
+        cx.notify();
+    }
+
+    /// 主题维度（debug 取证入口）：推进代码主题家族并推进主题代次。
+    #[cfg(debug_assertions)]
+    fn cycle_code_theme(&mut self, _: &CycleCodeTheme, _: &mut Window, cx: &mut Context<Self>) {
+        let choice = self.content_plugins.cycle_code_theme();
+        let generation = self.plugins.advance_theme_generation();
+        eprintln!(
+            "m4-code-theme choice={} theme_generation={generation} app={:?}/{:?} palette_bg={:06X}",
+            choice.token(),
+            self.content_plugins.app_theme,
+            self.content_plugins.app_mode,
+            self.content_plugins
+                .palette()
+                .map_or(0, |palette| palette.background),
+        );
+        cx.notify();
+    }
+
+    /// 模式维度（debug 取证入口）：推进代码高亮模式并推进主题代次。
+    #[cfg(debug_assertions)]
+    fn cycle_code_mode(&mut self, _: &CycleCodeMode, _: &mut Window, cx: &mut Context<Self>) {
+        let choice = self.content_plugins.cycle_code_mode();
+        let generation = self.plugins.advance_theme_generation();
+        eprintln!(
+            "m4-code-mode choice={} theme_generation={generation} app={:?}/{:?} palette_bg={:06X}",
+            choice.token(),
+            self.content_plugins.app_theme,
+            self.content_plugins.app_mode,
+            self.content_plugins
+                .palette()
+                .map_or(0, |palette| palette.background),
+        );
+        cx.notify();
+    }
+
+    /// 应用外观（debug 取证入口）：四家族 × 三模式推进，供“跟随”维度取证。
+    #[cfg(debug_assertions)]
+    fn cycle_app_appearance(
+        &mut self,
+        _: &CycleAppAppearance,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (theme, mode) = self.content_plugins.cycle_appearance();
+        let generation = self.plugins.advance_theme_generation();
+        eprintln!(
+            "m4-app-appearance theme={theme:?} mode={mode:?} theme_generation={generation} theme_choice={} mode_choice={} palette_bg={:06X}",
+            self.content_plugins.highlight.code_theme.token(),
+            self.content_plugins.highlight.code_mode.token(),
+            self.content_plugins
+                .palette()
+                .map_or(0, |palette| palette.background),
+        );
         cx.notify();
     }
 
@@ -3709,6 +3826,8 @@ impl NativeDocumentWindow {
     }
 
     fn render_reading_row(&mut self, row: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+        // 先取内容插件状态：随后文档的可变借用会覆盖 `self.state`，不能再整借 `self`。
+        let plugins = self.reader_plugin_state();
         let Some(reader) = &self.reader else {
             return div().into_any_element();
         };
@@ -3757,12 +3876,19 @@ impl NativeDocumentWindow {
         let element = {
             let weak = cx.entity().downgrade();
             let navigate = cx.entity().downgrade();
+            let insert = cx.entity().downgrade();
             reader.render_row(
                 document,
                 row,
                 failure,
                 &self.copy.content,
                 table_input,
+                plugins,
+                move |target, operation, window, cx| {
+                    let _ = insert.update(cx, |this, cx| {
+                        this.apply_table_insert(target, operation, window, cx);
+                    });
+                },
                 move |target, candidate, prepared, platform_modifier, window, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         this.accept_reading_hit(
@@ -4893,7 +5019,13 @@ impl Render for NativeDocumentWindow {
             }
         }));
         #[cfg(debug_assertions)]
-        let root = root.on_action(cx.listener(Self::toggle_image_preview));
+        let root = root
+            .on_action(cx.listener(Self::toggle_image_preview))
+            .on_action(cx.listener(Self::toggle_highlight))
+            .on_action(cx.listener(Self::toggle_table_enhancement))
+            .on_action(cx.listener(Self::cycle_code_theme))
+            .on_action(cx.listener(Self::cycle_code_mode))
+            .on_action(cx.listener(Self::cycle_app_appearance));
         if let Some(serial) = probe_ticket {
             let submitted = cx.entity().downgrade();
             // 锁定 GPUI 在同一 window update 中 draw 后调用 present；effect 回调

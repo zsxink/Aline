@@ -318,38 +318,48 @@ fn unrelated_capability_change_invalidates_in_flight_task() -> Result<(), Box<dy
     Ok(())
 }
 
+/// 本轮已登记的内置能力：图片预览、代码高亮与表格增强。
+const REGISTERED_BUILT_INS: [CapabilityId; 3] = [
+    CapabilityId::IMAGE_PREVIEW,
+    CapabilityId::HIGHLIGHT,
+    CapabilityId::TABLE,
+];
+
 #[test]
-fn built_in_gate_registers_image_preview_and_follows_the_default_switch()
+fn built_in_gate_registers_hosted_capabilities_and_follows_the_default_switch()
 -> Result<(), Box<dyn Error>> {
     let mut gate = PluginGate::with_builtin_providers()?;
-    assert_eq!(
-        gate.check_capability(CapabilityId::IMAGE_PREVIEW),
-        Err(PluginGateError::Disabled {
-            capability: CapabilityId::IMAGE_PREVIEW,
-        }),
-        "内置提供者必须已注册；未发布启用集合时是 Disabled 而不是 UnknownCapability"
-    );
+    for capability in REGISTERED_BUILT_INS {
+        assert_eq!(
+            gate.check_capability(capability),
+            Err(PluginGateError::Disabled { capability }),
+            "{capability:?} 的内置提供者必须已注册；未发布启用集合时是 Disabled 而不是 UnknownCapability"
+        );
+    }
 
     let defaults = aline_app_core::EffectiveSettings::default();
     gate.publish_enabled(enabled_capabilities(defaults.plugins));
-    assert_eq!(gate.check_capability(CapabilityId::IMAGE_PREVIEW), Ok(()));
+    for capability in REGISTERED_BUILT_INS {
+        assert_eq!(gate.check_capability(capability), Ok(()), "{capability:?}");
+    }
     Ok(())
 }
 
 #[test]
-fn built_in_image_preview_dispatch_returns_no_intents() -> Result<(), Box<dyn Error>> {
+fn built_in_hosted_dispatch_returns_no_intents() -> Result<(), Box<dyn Error>> {
     let mut gate = PluginGate::with_builtin_providers()?;
     let defaults = aline_app_core::EffectiveSettings::default();
     gate.publish_enabled(enabled_capabilities(defaults.plugins));
     let doc = new_doc("x\n", 1)?;
-    let task = gate.begin_task(CapabilityId::IMAGE_PREVIEW, &doc)?;
-
-    let outcome = gate.adopt(&task, &doc, RequestInput::None)?;
-    assert_eq!(outcome.request_id, task.request_id());
-    assert_eq!(outcome.generation, gate.plugin_generation());
-    assert!(
-        outcome.intents.is_empty(),
-        "预览像素处理归 UI，提供者不返回意图"
-    );
+    for capability in REGISTERED_BUILT_INS {
+        let task = gate.begin_task(capability, &doc)?;
+        let outcome = gate.adopt(&task, &doc, RequestInput::None)?;
+        assert_eq!(outcome.request_id, task.request_id());
+        assert_eq!(outcome.generation, gate.plugin_generation());
+        assert!(
+            outcome.intents.is_empty(),
+            "{capability:?} 的计算归宿主侧，提供者不返回意图"
+        );
+    }
     Ok(())
 }

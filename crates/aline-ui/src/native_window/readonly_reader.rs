@@ -6,7 +6,7 @@
 //! 资源；行内文字始终来自同一 `Parsed` 的绘制投影窗口。
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
@@ -15,6 +15,7 @@ use aline_buffer::{Affinity, SrcOffset, SrcRange};
 use aline_markdown::{
     AlertKind, CodeLine, MappingBudget, Parsed, Projection, ProjectionId, TableAlignment,
 };
+use aline_plugin::{CodeSpan, HighlightOutcome};
 use gpui::{
     AnyElement, App, Bounds, Div, Font, FontFallbacks, FontStyle, FontWeight, ImageSource,
     ListAlignment, ListOffset, ListSizingBehavior, ListState, MouseButton, ObjectFit, Pixels,
@@ -22,6 +23,7 @@ use gpui::{
     Window, canvas, div, fill, img, list, point, prelude::*, px, rgb, rgba, size,
 };
 
+use super::code_palette::CodePalette;
 use super::editable_input::InputRowLayout;
 use super::geometry::{
     BODY_FONT_SIZE, BODY_LINE_HEIGHT, ContentMetrics, SCROLLBAR_WIDTH, content_metrics,
@@ -121,6 +123,8 @@ struct RunBase {
     color: u32,
     family: SharedString,
     fallbacks: Option<FontFallbacks>,
+    /// 行内代码片段的背景；`None` 时沿用内容主题代码表面。
+    code_surface: Option<u32>,
 }
 
 /// 行内样式叠加后的文本 run；`text` 是该行的完整绘制文字。
@@ -214,7 +218,7 @@ fn push_leaf(
     let background = if style.mark {
         Some(rgb(tokens::MARK_SURFACE).into())
     } else if style.code {
-        Some(rgb(tokens::CODE_SURFACE).into())
+        Some(rgb(base.code_surface.unwrap_or(tokens::CODE_SURFACE)).into())
     } else {
         None
     };
@@ -255,6 +259,95 @@ fn styled_text(text: SharedString, runs: Vec<TextRun>) -> StyledText {
     } else {
         styled.with_runs(runs)
     }
+}
+
+/// 把语法跨度叠加到行 run 上：按跨度边界切分 run 并只替换前景色。
+///
+/// 跨度来自 `aline_plugin::highlight`，按字节升序、互不重叠且保证落在字符
+/// 边界；换行与跨度外文字保持 `RunBase` 的默认色。任何不一致（越界、非
+/// 字符边界、run 总长与文字不符）都回退整行，绝不切出非法 run。
+fn apply_syntax_colors(
+    runs: &[TextRun],
+    text: &str,
+    spans: &[CodeSpan],
+    palette: &CodePalette,
+) -> Vec<TextRun> {
+    if spans.is_empty() {
+        return runs.to_vec();
+    }
+    let total: usize = runs.iter().map(|run| run.len).sum();
+    if total != text.len() {
+        return runs.to_vec();
+    }
+    let mut previous_end = 0usize;
+    for span in spans {
+        let valid = span.range.start >= previous_end
+            && span.range.start < span.range.end
+            && span.range.end <= text.len()
+            && text.is_char_boundary(span.range.start)
+            && text.is_char_boundary(span.range.end);
+        if !valid {
+            return runs.to_vec();
+        }
+        previous_end = span.range.end;
+    }
+    let mut out: Vec<TextRun> = Vec::with_capacity(runs.len() + spans.len());
+    let mut cursor = 0usize;
+    let mut span_index = 0usize;
+    for run in runs {
+        let run_end = cursor + run.len;
+        let mut position = cursor;
+        while position < run_end {
+            while spans
+                .get(span_index)
+                .is_some_and(|span| span.range.end <= position)
+            {
+                span_index += 1;
+            }
+            let (end, color) = match spans.get(span_index) {
+                Some(span) if span.range.start <= position => (
+                    span.range.end.min(run_end),
+                    rgb(palette.syntax(span.category)).into(),
+                ),
+                Some(span) => (span.range.start.min(run_end), run.color),
+                None => (run_end, run.color),
+            };
+            let mut piece = run.clone();
+            piece.len = end - position;
+            piece.color = color;
+            push_run(&mut out, piece);
+            position = end;
+        }
+        cursor = run_end;
+    }
+    out
+}
+
+/// 追加 run 并合并相邻同绘制属性的片段，避免高亮把整行拆得过碎。
+fn push_run(runs: &mut Vec<TextRun>, piece: TextRun) {
+    if piece.len == 0 {
+        return;
+    }
+    if let Some(last) = runs.last_mut()
+        && last.font == piece.font
+        && last.color == piece.color
+        && last.background_color == piece.background_color
+        && last.underline == piece.underline
+        && last.strikethrough == piece.strikethrough
+    {
+        last.len += piece.len;
+        return;
+    }
+    runs.push(piece);
+}
+
+/// 阅读面每帧的内容插件状态；由宿主按当前配置构造。
+#[derive(Clone, Copy, Default)]
+pub(super) struct ReaderPluginState {
+    /// 高亮调色板；`None` 表示高亮关闭，代码块回退内容主题。
+    pub(super) code_palette: Option<&'static CodePalette>,
+    /// 表格增强开关；关闭只移除悬停插入按钮。
+    pub(super) table_enhancements: bool,
 }
 
 /// 标题字号与行高（原型 `.editor h1..h6`，行高 1.35）。
@@ -456,6 +549,70 @@ pub(super) enum ContextTarget {
 /// 右键回调；参数是目标、按下位置与窗口上下文。
 pub(super) type ContextCallback = dyn Fn(ContextTarget, Point<Pixels>, &mut Window, &mut App);
 
+/// 表格悬停插入回调；参数是悬停位置的表格目标与操作。
+pub(super) type TableInsertCallback =
+    dyn Fn(aline_edit::TableTarget, aline_edit::TableOperation, &mut Window, &mut App);
+
+/// 悬停插入按钮的种类：行下边界或表头列右边界。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TableInsertEdge {
+    /// 行下边界：在该行之后插入行。
+    RowAfter,
+    /// 表头列右边界：在该列之后插入列。
+    ColumnAfter,
+}
+
+/// 悬停插入按钮始终在边界之后插入；前置插入留给右键菜单。
+fn table_insert_operation(edge: TableInsertEdge) -> aline_edit::TableOperation {
+    match edge {
+        TableInsertEdge::RowAfter => aline_edit::TableOperation::InsertRow { after: true },
+        TableInsertEdge::ColumnAfter => aline_edit::TableOperation::InsertColumn { after: true },
+    }
+}
+
+/// 插入按钮激活；按钮自身只负责把点击、回车与空格转成一次激活。
+type TableInsertActivate = dyn Fn(&mut Window, &mut App);
+
+/// 表格悬停插入按钮：默认透明，悬停所在表格时显示；可聚焦并用回车/空格触发。
+fn table_insert_button(
+    id: SharedString,
+    group: SharedString,
+    activate: Rc<TableInsertActivate>,
+) -> gpui::Stateful<Div> {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(18.0))
+        .h(px(18.0))
+        .rounded_sm()
+        .bg(rgb(tokens::CODE_SURFACE))
+        .border_1()
+        .border_color(rgb(tokens::BORDER))
+        .text_size(px(12.0))
+        .line_height(px(14.0))
+        .text_color(rgb(tokens::SECONDARY))
+        .opacity(0.0)
+        .group_hover(group, |style| style.opacity(1.0))
+        .hover(|style| style.opacity(1.0))
+        .focus(|style| style.opacity(1.0))
+        .id(id)
+        .focusable()
+        .tab_stop(true)
+        .role(Role::Button)
+        .child(SharedString::from("+"))
+        .on_click({
+            let activate = activate.clone();
+            move |_, window, cx| activate(window, cx)
+        })
+        .on_key_down(move |event, window, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                activate(window, cx);
+                cx.stop_propagation();
+            }
+        })
+}
+
 /// 绑定到创建导航控件时的文档、解析投影、布局和源码快照。
 #[derive(Clone)]
 pub(super) struct SourceNavigationTarget {
@@ -479,6 +636,8 @@ pub(super) struct ReaderSurface {
     font: Font,
     /// 正文图片入口缓存；未注入预算时恒为空，只显示替代文字。
     images: RefCell<super::body_image_cache::BodyImageCache>,
+    /// 代码块语法跨度，按块首源码偏移缓存；`None` 表示语言未知或解析失败。
+    code_spans: RefCell<BTreeMap<usize, Option<Rc<Vec<CodeSpan>>>>>,
     alive: Rc<Cell<bool>>,
     /// 上次补高度提示时的视口宽度；列表宽度变化时 GPUI 会清空高度提示。
     hint_width: Rc<Cell<Option<f32>>>,
@@ -535,6 +694,7 @@ impl ReaderSurface {
             metrics: Cell::new(default_metrics()),
             font: Font::default(),
             images: RefCell::new(super::body_image_cache::BodyImageCache::new(media_budget)),
+            code_spans: RefCell::new(BTreeMap::new()),
             alive: Rc::new(Cell::new(true)),
             hint_width: Rc::new(Cell::new(None)),
         }
@@ -796,6 +956,24 @@ impl ReaderSurface {
         .into_any_element()
     }
 
+    /// 代码块语法跨度（按块首源码偏移缓存）；语言未知或解析失败返回 `None`。
+    ///
+    /// 跨度与调色板无关，跨主题切换复用；成功缓存的前提是阅读面索引未变，
+    /// 新解析会构建新的阅读面。
+    fn code_spans(&self, source_start: usize, info: &str, text: &str) -> Option<Rc<Vec<CodeSpan>>> {
+        if let Some(cached) = self.code_spans.borrow().get(&source_start) {
+            return cached.clone();
+        }
+        let spans = match aline_plugin::highlight_code(info, text) {
+            HighlightOutcome::Highlighted(highlighted) => Some(Rc::new(highlighted.spans)),
+            HighlightOutcome::Unsupported | HighlightOutcome::Failed => None,
+        };
+        self.code_spans
+            .borrow_mut()
+            .insert(source_start, spans.clone());
+        spans
+    }
+
     #[expect(clippy::too_many_arguments, reason = "行渲染共享文档、文案和窗口回调")]
     pub(super) fn render_row(
         &self,
@@ -804,6 +982,13 @@ impl ReaderSurface {
         failure: SharedString,
         copy: &ContentCopy,
         table_input: Option<TableCellInput>,
+        plugins: ReaderPluginState,
+        on_table_insert: impl Fn(
+            aline_edit::TableTarget,
+            aline_edit::TableOperation,
+            &mut Window,
+            &mut App,
+        ) + 'static,
         on_hit: impl Fn(
             &HitTarget,
             Result<Result<usize, usize>, HitError>,
@@ -825,6 +1010,8 @@ impl ReaderSurface {
             failure,
             copy,
             table_input,
+            plugins,
+            Rc::new(on_table_insert),
             Rc::new(on_hit),
             Rc::new(on_navigate),
             on_context,
@@ -1004,6 +1191,8 @@ impl ReaderSurface {
         failure: SharedString,
         copy: &ContentCopy,
         mut table_input: Option<TableCellInput>,
+        plugins: ReaderPluginState,
+        on_table_insert: Rc<TableInsertCallback>,
         on_hit: Rc<HitCallback>,
         on_navigate: Rc<NavigateCallback>,
         on_context: Rc<ContextCallback>,
@@ -1065,62 +1254,65 @@ impl ReaderSurface {
             color: base_color,
             family: self.font.family.clone(),
             fallbacks: self.font.fallbacks.clone(),
+            code_surface: None,
         };
         let text_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
         let mut geometry: Option<(Projection, PreparedLayout)> = None;
         let mut hit: Option<HitTarget> = None;
-        let block: AnyElement =
-            match &content.block {
-                Block::Text { leaves } => {
-                    // 缺口行没有绘制范围，显示为空行；只有存在绘制范围却取窗口失败时才提示。
-                    let text = match &projection {
-                        Some(projection) => SharedString::from(projection.drawn_text().to_owned()),
-                        None if content.drawn.is_none() => SharedString::from(""),
-                        None => failure.clone(),
-                    };
-                    let runs = if projection.is_some() {
-                        build_runs(&text, base_offset, leaves, &base)
-                    } else {
-                        Vec::new()
-                    };
-                    let styled = styled_text(text, runs);
-                    let prepared = PreparedLayout::new(styled.layout().clone());
-                    let mark_prepared = prepared.clone();
-                    let bounds_cell = text_bounds.clone();
-                    let text_wrap = div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(styled)
-                        .on_children_prepainted(move |bounds, _, _| {
-                            mark_prepared.mark_prepainted();
-                            bounds_cell.set(bounds.first().copied());
-                        });
-                    if let Some(projection) = projection.clone() {
-                        geometry = Some((projection, prepared));
-                    }
-                    hit = token
-                        .zip(projection.clone())
-                        .and_then(|(token, projection)| {
-                            HitTarget::new(document, token, projection).ok()
-                        });
-                    let line = div()
+        let block: AnyElement = match &content.block {
+            Block::Text { leaves } => {
+                // 缺口行没有绘制范围，显示为空行；只有存在绘制范围却取窗口失败时才提示。
+                let text = match &projection {
+                    Some(projection) => SharedString::from(projection.drawn_text().to_owned()),
+                    None if content.drawn.is_none() => SharedString::from(""),
+                    None => failure.clone(),
+                };
+                let runs = if projection.is_some() {
+                    build_runs(&text, base_offset, leaves, &base)
+                } else {
+                    Vec::new()
+                };
+                let styled = styled_text(text, runs);
+                let prepared = PreparedLayout::new(styled.layout().clone());
+                let mark_prepared = prepared.clone();
+                let bounds_cell = text_bounds.clone();
+                let text_wrap = div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(styled)
+                    .on_children_prepainted(move |bounds, _, _| {
+                        mark_prepared.mark_prepainted();
+                        bounds_cell.set(bounds.first().copied());
+                    });
+                if let Some(projection) = projection.clone() {
+                    geometry = Some((projection, prepared));
+                }
+                hit = token
+                    .zip(projection.clone())
+                    .and_then(|(token, projection)| {
+                        HitTarget::new(document, token, projection).ok()
+                    });
+                let line = div()
+                    .flex()
+                    .items_start()
+                    .when_some(label, |line, label| line.child(footnote_label(label, copy)))
+                    .when_some(marker, |line, marker| line.child(marker_chip(marker)))
+                    .child(text_wrap);
+                let images = self.row_images(document, leaves);
+                if images.is_empty() {
+                    line.into_any_element()
+                } else {
+                    // 行内混排图片无法嵌进单一 `StyledText`：图片显示在文字上方，
+                    // 替代文字仍在同一行保留，命中与锚点映射不受影响。
+                    div()
+                        .w_full()
                         .flex()
-                        .items_start()
-                        .when_some(label, |line, label| line.child(footnote_label(label, copy)))
-                        .when_some(marker, |line, marker| line.child(marker_chip(marker)))
-                        .child(text_wrap);
-                    let images = self.row_images(document, leaves);
-                    if images.is_empty() {
-                        line.into_any_element()
-                    } else {
-                        // 行内混排图片无法嵌进单一 `StyledText`：图片显示在文字上方，
-                        // 替代文字仍在同一行保留，命中与锚点映射不受影响。
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .children(images.iter().enumerate().map(
-                                |(index, (destination, image))| {
+                        .flex_col()
+                        .children(
+                            images
+                                .iter()
+                                .enumerate()
+                                .map(|(index, (destination, image))| {
                                     body_image_element(
                                         image,
                                         metrics.text_width,
@@ -1128,259 +1320,353 @@ impl ReaderSurface {
                                         destination.clone(),
                                         on_context.clone(),
                                     )
-                                },
-                            ))
-                            .child(line)
-                            .into_any_element()
-                    }
+                                }),
+                        )
+                        .child(line)
+                        .into_any_element()
                 }
-                Block::Code {
-                    info,
-                    lines,
-                    leaves,
-                } => {
-                    let text = projection
-                        .as_ref()
-                        .map(|projection| SharedString::from(projection.drawn_text().to_owned()))
-                        .unwrap_or_else(|| failure.clone());
-                    let runs = if projection.is_some() {
-                        build_runs(&text, base_offset, leaves, &base)
-                    } else {
-                        Vec::new()
-                    };
-                    let styled = styled_text(text, runs);
-                    let prepared = PreparedLayout::new(styled.layout().clone());
-                    let mark_prepared = prepared.clone();
-                    let bounds_cell = text_bounds.clone();
-                    let gutter = visible_gutter(projection.is_some(), lines).map(|numbers| {
-                        div()
-                            .flex_none()
-                            .w(px(gutter_width(&numbers)))
-                            .pr(px(12.0))
-                            .text_align(TextAlign::Right)
-                            .font_family(SharedString::from(CODE_FONT))
-                            .text_color(rgb(tokens::SECONDARY))
-                            .child(StyledText::new(SharedString::from(numbers)))
-                    });
-                    let scroller = div()
-                        .flex()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_nowrap()
-                        // 块布局会把 nowrap 文本拉回容器宽，横向可滚动范围永远是零；
-                        // 行布局 + 不收缩的文本子项让滚动内容保持单行全宽的固有尺寸。
-                        .items_start()
-                        .child(div().flex_none().child(styled))
-                        .on_children_prepainted(move |bounds, _, _| {
-                            mark_prepared.mark_prepainted();
-                            bounds_cell.set(bounds.first().copied());
-                        })
-                        .id(SharedString::from(format!(
-                            "code-scroll-{}-{source_start}",
-                            self.generation
-                        )))
-                        .overflow_x_scroll()
-                        .restrict_scroll_to_axis();
-                    if let Some(projection) = projection.clone() {
-                        geometry = Some((projection, prepared));
+            }
+            Block::Code {
+                info,
+                lines,
+                leaves,
+            } => {
+                let palette = plugins.code_palette;
+                // 调色板统一接管代码表面、默认文字与逐 run 背景；关闭时
+                // 完全沿用内容主题，行号与编辑能力不受影响。
+                let code_base = RunBase {
+                    color: palette.map_or(base.color, |palette| palette.color),
+                    code_surface: palette.map(|palette| palette.background),
+                    ..base.clone()
+                };
+                let text = projection
+                    .as_ref()
+                    .map(|projection| SharedString::from(projection.drawn_text().to_owned()))
+                    .unwrap_or_else(|| failure.clone());
+                let spans = match palette {
+                    Some(_) if projection.is_some() => self.code_spans(source_start, info, &text),
+                    _ => None,
+                };
+                let runs = if projection.is_some() {
+                    let runs = build_runs(&text, base_offset, leaves, &code_base);
+                    match (spans.as_deref(), palette) {
+                        (Some(spans), Some(palette)) => {
+                            apply_syntax_colors(&runs, &text, spans, palette)
+                        }
+                        _ => runs,
                     }
-                    hit = token
-                        .zip(projection.clone())
-                        .and_then(|(token, projection)| {
-                            HitTarget::new(document, token, projection).ok()
-                        });
+                } else {
+                    Vec::new()
+                };
+                let styled = styled_text(text, runs);
+                let prepared = PreparedLayout::new(styled.layout().clone());
+                let mark_prepared = prepared.clone();
+                let bounds_cell = text_bounds.clone();
+                let gutter = visible_gutter(projection.is_some(), lines).map(|numbers| {
+                    div()
+                        .flex_none()
+                        .w(px(gutter_width(&numbers)))
+                        .pr(px(12.0))
+                        .text_align(TextAlign::Right)
+                        .font_family(SharedString::from(CODE_FONT))
+                        .text_color(rgb(
+                            palette.map_or(tokens::SECONDARY, |palette| palette.line_number_color)
+                        ))
+                        .when_some(palette, |gutter, palette| {
+                            gutter.bg(rgb(palette.line_number_background))
+                        })
+                        .child(StyledText::new(SharedString::from(numbers)))
+                });
+                let scroller = div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    // 块布局会把 nowrap 文本拉回容器宽，横向可滚动范围永远是零；
+                    // 行布局 + 不收缩的文本子项让滚动内容保持单行全宽的固有尺寸。
+                    .items_start()
+                    .child(div().flex_none().child(styled))
+                    .on_children_prepainted(move |bounds, _, _| {
+                        mark_prepared.mark_prepainted();
+                        bounds_cell.set(bounds.first().copied());
+                    })
+                    .id(SharedString::from(format!(
+                        "code-scroll-{}-{source_start}",
+                        self.generation
+                    )))
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis();
+                if let Some(projection) = projection.clone() {
+                    geometry = Some((projection, prepared));
+                }
+                hit = token
+                    .zip(projection.clone())
+                    .and_then(|(token, projection)| {
+                        HitTarget::new(document, token, projection).ok()
+                    });
+                div()
+                    .w_full()
+                    .bg(rgb(
+                        palette.map_or(tokens::CODE_SURFACE, |palette| palette.background)
+                    ))
+                    .border_1()
+                    .border_color(rgb(palette.map_or(tokens::BORDER, |palette| palette.border)))
+                    .rounded_md()
+                    .px(px(CODE_PADDING_X))
+                    .py(px(CODE_PADDING_Y))
+                    .font_family(SharedString::from(CODE_FONT))
+                    .text_size(px(CODE_FONT_SIZE))
+                    .line_height(px(CODE_LINE_HEIGHT))
+                    .when(!info.is_empty(), |code| {
+                        code.child(
+                            div()
+                                .mb(px(6.0))
+                                .text_size(px(12.0))
+                                .text_color(rgb(palette.map_or(tokens::SECONDARY, |palette| {
+                                    palette.line_number_color
+                                })))
+                                .child(SharedString::from(info.clone())),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .w_full()
+                            .when_some(gutter, |row, gutter| row.child(gutter))
+                            .child(scroller),
+                    )
+                    .into_any_element()
+            }
+            Block::Table {
+                rows, truncated, ..
+            } => {
+                // 超过结构上限或投影失败的表格不逐行渲染：显示受限提示，
+                // 完整源码保留在源码视图中。
+                if *truncated || projection.is_none() {
+                    bounded_notice(failure.clone())
+                } else {
+                    let last_row = rows.len().saturating_sub(1);
+                    let source = document
+                        .parsed()
+                        .snapshot()
+                        .src_range(content.source.clone())
+                        .ok();
+                    let table_source = source.as_ref().and_then(|source| {
+                        if !document.is_editable() || !document.is_parse_current() {
+                            return None;
+                        }
+                        aline_markdown::table_source(
+                            document.parsed(),
+                            source,
+                            document.text_budget(),
+                        )
+                        .ok()
+                    });
+                    // 悬停插入按钮用负偏移压住表格边界，容器不能再裁剪
+                    // 溢出；分组名带上代次，重建后悬停状态不串台。
+                    let hover_group =
+                        SharedString::from(format!("table-{}-{source_start}", self.generation));
+                    let mut table = div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(tokens::BORDER))
+                        .group(hover_group.clone());
+                    for (index, table_row) in rows.iter().enumerate() {
+                        let last_cell = table_row.cells.len().saturating_sub(1);
+                        let mut line = div().flex().w_full().relative();
+                        for (cell_index, cell) in table_row.cells.iter().enumerate() {
+                            if table_input.as_ref().is_some_and(|input| {
+                                input.row == index && input.column == cell_index
+                            }) && let Some(input) = table_input.take()
+                            {
+                                line = line.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px(px(CELL_PADDING_X))
+                                        .py(px(CELL_PADDING_Y))
+                                        .bg(rgb(tokens::CODE_SURFACE))
+                                        .child(input.element),
+                                );
+                                continue;
+                            }
+                            let insert_column = if plugins.table_enhancements && table_row.head {
+                                table_source.as_ref().map(|table| {
+                                    let target = aline_edit::TableTarget::new(
+                                        table.source_range().clone(),
+                                        0,
+                                        cell_index,
+                                    );
+                                    let activate = on_table_insert.clone();
+                                    table_insert_button(
+                                        SharedString::from(format!(
+                                            "table-insert-column-{}-{source_start}-{cell_index}",
+                                            self.generation
+                                        )),
+                                        hover_group.clone(),
+                                        Rc::new(move |window, cx| {
+                                            activate(
+                                                target.clone(),
+                                                table_insert_operation(
+                                                    TableInsertEdge::ColumnAfter,
+                                                ),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .absolute()
+                                    .top(px(-9.0))
+                                    .right(px(-9.0))
+                                    .into_any_element()
+                                })
+                            } else {
+                                None
+                            };
+                            line = line.child(self.table_cell(
+                                document,
+                                token,
+                                cell,
+                                table_row.head,
+                                index > 0 && index % 2 == 0,
+                                cell_index == last_cell,
+                                index == last_row,
+                                &failure,
+                                on_hit.clone(),
+                                table_source.as_ref().and_then(|table| {
+                                    let source_cell =
+                                        table.rows().get(index)?.cells().get(cell_index)?;
+                                    Some((
+                                        aline_edit::TableTarget::new(
+                                            table.source_range().clone(),
+                                            index,
+                                            cell_index,
+                                        ),
+                                        source_cell.source_range(),
+                                    ))
+                                }),
+                                insert_column,
+                            ));
+                        }
+                        if plugins.table_enhancements
+                            && let Some(table_source) = table_source.as_ref()
+                        {
+                            let target = aline_edit::TableTarget::new(
+                                table_source.source_range().clone(),
+                                index,
+                                0,
+                            );
+                            let activate = on_table_insert.clone();
+                            line = line.child(
+                                table_insert_button(
+                                    SharedString::from(format!(
+                                        "table-insert-row-{}-{source_start}-{index}",
+                                        self.generation
+                                    )),
+                                    hover_group.clone(),
+                                    Rc::new(move |window, cx| {
+                                        activate(
+                                            target.clone(),
+                                            table_insert_operation(TableInsertEdge::RowAfter),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .absolute()
+                                .left(px(-18.0))
+                                .bottom(px(-9.0)),
+                            );
+                        }
+                        table = table.child(line);
+                    }
+                    table.into_any_element()
+                }
+            }
+            Block::Toc { entries, truncated } => {
+                if *truncated || projection.is_none() {
+                    bounded_notice(failure.clone())
+                } else {
+                    let mut list = div().w_full().flex().flex_col();
+                    if entries.is_empty() {
+                        list = list.child(
+                            div()
+                                .text_color(rgb(tokens::SECONDARY))
+                                .child(copy.toc_empty.clone()),
+                        );
+                    }
+                    for entry in entries.iter() {
+                        let offset = entry.source.start;
+                        let target = self.navigation_target(document, offset);
+                        let target_click = target.clone();
+                        let target_key = target;
+                        let navigate_click = on_navigate.clone();
+                        let navigate_key = on_navigate.clone();
+                        let id = SharedString::from(format!("toc-{}-{offset}", self.generation));
+                        list = list.child(
+                            div()
+                                .id(id)
+                                .focusable()
+                                .tab_stop(true)
+                                .role(Role::Link)
+                                .cursor_pointer()
+                                .pl(px(TOC_INDENT * f32::from(entry.level.saturating_sub(1))))
+                                .py(px(2.0))
+                                .hover(|style| style.text_color(rgb(tokens::ACCENT)))
+                                .focus(|style| style.bg(rgba(tokens::ACCENT_SOFT)))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(target) = target_click.clone() {
+                                        navigate_click(target, window, cx);
+                                    }
+                                })
+                                .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
+                                    if event.keystroke.key == "enter"
+                                        || event.keystroke.key == "space"
+                                    {
+                                        if let Some(target) = target_key.clone() {
+                                            navigate_key(target, window, cx);
+                                        }
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .child(SharedString::from(entry.title.clone())),
+                        );
+                    }
                     div()
                         .w_full()
                         .bg(rgb(tokens::CODE_SURFACE))
                         .border_1()
                         .border_color(rgb(tokens::BORDER))
                         .rounded_md()
-                        .px(px(CODE_PADDING_X))
-                        .py(px(CODE_PADDING_Y))
-                        .font_family(SharedString::from(CODE_FONT))
-                        .text_size(px(CODE_FONT_SIZE))
-                        .line_height(px(CODE_LINE_HEIGHT))
-                        .when(!info.is_empty(), |code| {
-                            code.child(
-                                div()
-                                    .mb(px(6.0))
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(tokens::SECONDARY))
-                                    .child(SharedString::from(info.clone())),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .w_full()
-                                .when_some(gutter, |row, gutter| row.child(gutter))
-                                .child(scroller),
-                        )
+                        .px(px(20.0))
+                        .py(px(16.0))
+                        .text_size(px(TOC_FONT_SIZE))
+                        .line_height(px(TOC_LINE_HEIGHT))
+                        .child(list)
                         .into_any_element()
                 }
-                Block::Table {
-                    rows, truncated, ..
-                } => {
-                    // 超过结构上限或投影失败的表格不逐行渲染：显示受限提示，
-                    // 完整源码保留在源码视图中。
-                    if *truncated || projection.is_none() {
-                        bounded_notice(failure.clone())
-                    } else {
-                        let last_row = rows.len().saturating_sub(1);
-                        let source = document
-                            .parsed()
-                            .snapshot()
-                            .src_range(content.source.clone())
-                            .ok();
-                        let table_source = source.as_ref().and_then(|source| {
-                            if !document.is_editable() || !document.is_parse_current() {
-                                return None;
-                            }
-                            aline_markdown::table_source(
-                                document.parsed(),
-                                source,
-                                document.text_budget(),
-                            )
-                            .ok()
-                        });
-                        let mut table = div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(tokens::BORDER))
-                            .overflow_hidden();
-                        for (index, table_row) in rows.iter().enumerate() {
-                            let last_cell = table_row.cells.len().saturating_sub(1);
-                            let mut line = div().flex().w_full();
-                            for (cell_index, cell) in table_row.cells.iter().enumerate() {
-                                if table_input.as_ref().is_some_and(|input| {
-                                    input.row == index && input.column == cell_index
-                                }) && let Some(input) = table_input.take()
-                                {
-                                    line = line.child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .px(px(CELL_PADDING_X))
-                                            .py(px(CELL_PADDING_Y))
-                                            .bg(rgb(tokens::CODE_SURFACE))
-                                            .child(input.element),
-                                    );
-                                    continue;
-                                }
-                                line = line.child(self.table_cell(
-                                    document,
-                                    token,
-                                    cell,
-                                    table_row.head,
-                                    index > 0 && index % 2 == 0,
-                                    cell_index == last_cell,
-                                    index == last_row,
-                                    &failure,
-                                    on_hit.clone(),
-                                    table_source.as_ref().and_then(|table| {
-                                        let source_cell =
-                                            table.rows().get(index)?.cells().get(cell_index)?;
-                                        Some((
-                                            aline_edit::TableTarget::new(
-                                                table.source_range().clone(),
-                                                index,
-                                                cell_index,
-                                            ),
-                                            source_cell.source_range(),
-                                        ))
-                                    }),
-                                ));
-                            }
-                            table = table.child(line);
-                        }
-                        table.into_any_element()
-                    }
-                }
-                Block::Toc { entries, truncated } => {
-                    if *truncated || projection.is_none() {
-                        bounded_notice(failure.clone())
-                    } else {
-                        let mut list = div().w_full().flex().flex_col();
-                        if entries.is_empty() {
-                            list = list.child(
-                                div()
-                                    .text_color(rgb(tokens::SECONDARY))
-                                    .child(copy.toc_empty.clone()),
-                            );
-                        }
-                        for entry in entries.iter() {
-                            let offset = entry.source.start;
-                            let target = self.navigation_target(document, offset);
-                            let target_click = target.clone();
-                            let target_key = target;
-                            let navigate_click = on_navigate.clone();
-                            let navigate_key = on_navigate.clone();
-                            let id =
-                                SharedString::from(format!("toc-{}-{offset}", self.generation));
-                            list = list.child(
-                                div()
-                                    .id(id)
-                                    .focusable()
-                                    .tab_stop(true)
-                                    .role(Role::Link)
-                                    .cursor_pointer()
-                                    .pl(px(TOC_INDENT * f32::from(entry.level.saturating_sub(1))))
-                                    .py(px(2.0))
-                                    .hover(|style| style.text_color(rgb(tokens::ACCENT)))
-                                    .focus(|style| style.bg(rgba(tokens::ACCENT_SOFT)))
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(target) = target_click.clone() {
-                                            navigate_click(target, window, cx);
-                                        }
-                                    })
-                                    .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
-                                        if event.keystroke.key == "enter"
-                                            || event.keystroke.key == "space"
-                                        {
-                                            if let Some(target) = target_key.clone() {
-                                                navigate_key(target, window, cx);
-                                            }
-                                            cx.stop_propagation();
-                                        }
-                                    })
-                                    .child(SharedString::from(entry.title.clone())),
-                            );
-                        }
-                        div()
-                            .w_full()
-                            .bg(rgb(tokens::CODE_SURFACE))
-                            .border_1()
-                            .border_color(rgb(tokens::BORDER))
-                            .rounded_md()
-                            .px(px(20.0))
-                            .py(px(16.0))
-                            .text_size(px(TOC_FONT_SIZE))
-                            .line_height(px(TOC_LINE_HEIGHT))
-                            .child(list)
-                            .into_any_element()
-                    }
-                }
-                Block::Rule => div()
-                    .w_full()
-                    .child(div().h(px(3.0)).w_full().bg(rgb(tokens::BORDER)))
-                    .into_any_element(),
-                Block::FrontMatter => div()
-                    .w_full()
-                    .bg(rgb(tokens::CODE_SURFACE))
-                    .border_1()
-                    .border_color(rgb(tokens::BORDER))
-                    .rounded_md()
-                    .px(px(16.0))
-                    .py(px(12.0))
-                    .text_size(px(13.0))
-                    .text_color(rgb(tokens::SECONDARY))
-                    .child(copy.front_matter.clone())
-                    .into_any_element(),
-            };
+            }
+            Block::Rule => div()
+                .w_full()
+                .child(div().h(px(3.0)).w_full().bg(rgb(tokens::BORDER)))
+                .into_any_element(),
+            Block::FrontMatter => div()
+                .w_full()
+                .bg(rgb(tokens::CODE_SURFACE))
+                .border_1()
+                .border_color(rgb(tokens::BORDER))
+                .rounded_md()
+                .px(px(16.0))
+                .py(px(12.0))
+                .text_size(px(13.0))
+                .text_color(rgb(tokens::SECONDARY))
+                .child(copy.front_matter.clone())
+                .into_any_element(),
+        };
         let last_row = row + 1 == self.index.row_count(EditorMode::Visual);
         let left_padding = metrics.padding_x
             + if quote { QUOTE_PADDING } else { 0.0 }
@@ -1504,6 +1790,7 @@ impl ReaderSurface {
         failure: &SharedString,
         on_hit: Rc<HitCallback>,
         table_target: Option<(aline_edit::TableTarget, &SrcRange)>,
+        insert_button: Option<AnyElement>,
     ) -> AnyElement {
         let projection = cell_projection(document.parsed(), cell);
         let text = table_cell_text(projection.as_ref(), &cell.drawn, failure);
@@ -1516,6 +1803,7 @@ impl ReaderSurface {
             color: tokens::TEXT,
             family: self.font.family.clone(),
             fallbacks: self.font.fallbacks.clone(),
+            code_surface: None,
         };
         let runs = build_runs(&text, cell.drawn.start, &cell.leaves, &base);
         let styled = styled_text(text, runs);
@@ -1588,6 +1876,7 @@ impl ReaderSurface {
                 );
             });
         }
+        element = element.when_some(insert_button, |cell, button| cell.relative().child(button));
         element.into_any_element()
     }
 
@@ -1966,6 +2255,7 @@ mod tests {
     use std::ops::Range;
 
     use aline_markdown::AlertKind;
+    use aline_plugin::{CodeSpan, SyntaxCategory};
     use gpui::{FontWeight, SharedString};
 
     use super::super::readonly_content::InlineStyle;
@@ -2182,6 +2472,7 @@ mod tests {
             color: tokens::TEXT,
             family: SharedString::from("TestFamily"),
             fallbacks: None,
+            code_surface: None,
         }
     }
 
@@ -2238,6 +2529,18 @@ mod tests {
         assert_eq!(runs[2].font.family, SharedString::from(CODE_FONT));
         assert!(runs[2].background_color.is_some());
         assert_eq!(runs[2].color, rgb(tokens::TEXT).into());
+    }
+
+    #[test]
+    fn table_insert_buttons_only_insert_after_the_hovered_edge() {
+        assert_eq!(
+            table_insert_operation(TableInsertEdge::RowAfter),
+            aline_edit::TableOperation::InsertRow { after: true }
+        );
+        assert_eq!(
+            table_insert_operation(TableInsertEdge::ColumnAfter),
+            aline_edit::TableOperation::InsertColumn { after: true }
+        );
     }
 
     #[test]
@@ -2369,5 +2672,156 @@ mod tests {
                 assert_ne!(color, other);
             }
         }
+    }
+
+    fn plain_run(len: usize, color: u32) -> TextRun {
+        TextRun {
+            len,
+            font: Font::default(),
+            color: rgb(color).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }
+    }
+
+    fn syntax_span(range: Range<usize>, category: SyntaxCategory) -> CodeSpan {
+        CodeSpan { range, category }
+    }
+
+    #[test]
+    fn syntax_colors_split_runs_and_preserve_total_length() {
+        use aline_app_core::{AppearanceMode, ThemeFamily};
+
+        use super::super::code_palette;
+
+        let palette = code_palette::palette(ThemeFamily::GitHub, AppearanceMode::Light);
+        let text = "let x = 1;";
+        let runs = vec![plain_run(text.len(), tokens::TEXT)];
+        let spans = [
+            syntax_span(0..3, SyntaxCategory::Keyword),
+            syntax_span(4..5, SyntaxCategory::Variable),
+            syntax_span(8..9, SyntaxCategory::Number),
+        ];
+        let out = apply_syntax_colors(&runs, text, &spans, palette);
+        assert_eq!(
+            out.iter().map(|run| run.len).collect::<Vec<_>>(),
+            vec![3, 5, 1, 1],
+            "let / 空格 x 空格=空格（变量色与默认色相同而合并）/ 1 / ;"
+        );
+        assert_eq!(out.iter().map(|run| run.len).sum::<usize>(), text.len());
+        assert_eq!(
+            out[0].color,
+            rgb(palette.syntax(SyntaxCategory::Keyword)).into()
+        );
+        assert_eq!(out[1].color, rgb(tokens::TEXT).into());
+        assert_eq!(
+            out[2].color,
+            rgb(palette.syntax(SyntaxCategory::Number)).into()
+        );
+        assert_eq!(out[3].color, rgb(tokens::TEXT).into());
+    }
+
+    #[test]
+    fn syntax_colors_never_paint_line_breaks_or_trailing_text() {
+        use aline_app_core::{AppearanceMode, ThemeFamily};
+
+        use super::super::code_palette;
+
+        let palette = code_palette::palette(ThemeFamily::Vue, AppearanceMode::Dark);
+        let text = "a\nb";
+        let runs = vec![plain_run(text.len(), tokens::TEXT)];
+        let spans = [syntax_span(0..1, SyntaxCategory::Keyword)];
+        let out = apply_syntax_colors(&runs, text, &spans, palette);
+        assert_eq!(
+            out.iter().map(|run| run.len).collect::<Vec<_>>(),
+            vec![1, 2],
+            "关键字 run 之后是未着色的换行与尾文字"
+        );
+        assert_eq!(
+            out[0].color,
+            rgb(palette.syntax(SyntaxCategory::Keyword)).into()
+        );
+        assert_eq!(out[1].color, rgb(tokens::TEXT).into(), "换行不得着色");
+    }
+
+    #[test]
+    fn syntax_colors_keep_runs_when_spans_are_absent_or_invalid() {
+        use aline_app_core::{AppearanceMode, ThemeFamily};
+
+        use super::super::code_palette;
+
+        let palette = code_palette::palette(ThemeFamily::Feishu, AppearanceMode::Sepia);
+        let runs = vec![plain_run(6, tokens::TEXT)];
+        let unchanged = apply_syntax_colors(&runs, "中a", &[], palette);
+        assert_eq!(unchanged, runs, "空跨度必须原样返回");
+
+        let out_of_range = [syntax_span(5..6, SyntaxCategory::Keyword)];
+        assert_eq!(
+            apply_syntax_colors(&runs, "中a", &out_of_range, palette),
+            runs,
+            "越界跨度必须回退整行，不得切出非法 run"
+        );
+        let inside_char = [syntax_span(0..2, SyntaxCategory::Keyword)];
+        assert_eq!(
+            apply_syntax_colors(&runs, "中a", &inside_char, palette),
+            runs,
+            "非字符边界的跨度必须回退整行"
+        );
+    }
+
+    #[test]
+    fn palette_code_surface_replaces_the_content_theme_background() {
+        use aline_app_core::{AppearanceMode, ThemeFamily};
+
+        use super::super::code_palette;
+
+        let palette = code_palette::palette(ThemeFamily::Vue, AppearanceMode::Dark);
+        assert_ne!(
+            palette.background,
+            tokens::CODE_SURFACE,
+            "测试调色板的背景必须能与内容主题代码表面区分"
+        );
+        let leaf = Leaf {
+            drawn: 0..1,
+            style: InlineStyle {
+                code: true,
+                ..InlineStyle::default()
+            },
+            kind: LeafKind::Code,
+            destination: None,
+        };
+        let plain = RunBase {
+            weight: FontWeight::NORMAL,
+            color: tokens::TEXT,
+            family: SharedString::from(CODE_FONT),
+            fallbacks: None,
+            code_surface: None,
+        };
+        let mut runs = Vec::new();
+        assert!(push_leaf(&mut runs, "x", 0..1, &leaf, &plain));
+        assert_eq!(
+            runs[0].background_color,
+            Some(rgb(tokens::CODE_SURFACE).into()),
+            "未启用调色板时沿用内容主题代码表面"
+        );
+        let themed = RunBase {
+            code_surface: Some(palette.background),
+            ..plain
+        };
+        let mut runs = Vec::new();
+        assert!(push_leaf(&mut runs, "x", 0..1, &leaf, &themed));
+        assert_eq!(
+            runs[0].background_color,
+            Some(rgb(palette.background).into()),
+            "启用调色板后逐 run 背景必须随块背景"
+        );
+    }
+
+    #[test]
+    fn reader_plugin_state_defaults_to_disabled() {
+        let state = ReaderPluginState::default();
+        assert!(state.code_palette.is_none());
+        assert!(!state.table_enhancements);
     }
 }

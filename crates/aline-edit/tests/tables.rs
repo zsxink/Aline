@@ -89,6 +89,16 @@ fn table_column_move_keeps_escaped_pipe_code_and_corresponding_alignment()
     Ok(())
 }
 #[test]
+fn table_insert_column_after_pads_every_row_and_separator() -> Result<(), Box<dyn Error>> {
+    let before = "| 名 | 数量 |\n| --- | --- |\n| 甲 | 3 |\n| 乙 | 5 |";
+    let expected = "| 名 |  | 数量 |\n| --- | --- | --- |\n| 甲 |  | 3 |\n| 乙 |  | 5 |";
+    assert_eq!(
+        apply(before, 1, 0, TableOperation::InsertColumn { after: true })?.0,
+        expected
+    );
+    Ok(())
+}
+#[test]
 fn table_tidy_pads_short_rows_and_preserves_mixed_endings() -> Result<(), Box<dyn Error>> {
     let before = "A|B\r\n:---|---:\n x\\|y | `a\\|b`\r\n短";
     let expected = "| A | B |\r\n| :--- | ---: |\n| x\\|y | `a\\|b` |\r\n| 短 |  |";

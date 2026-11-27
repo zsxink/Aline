@@ -178,30 +178,29 @@ impl fmt::Display for PluginGateError {
 
 impl std::error::Error for PluginGateError {}
 
-/// 内置图片预览提供者。
+/// 声明单一能力的内置提供者。
 ///
-/// 预览的解码、缩放与平移全部归 UI 视口（plugin-system §6.6），提供者只
-/// 声明能力并确认派发；因此 `dispatch` 不返回任何意图。
-struct ImagePreviewProvider {
+/// V1 内置插件的计算都已在宿主侧定稿：图片预览的解码、缩放与平移归 UI
+/// 视口（plugin-system §6.6），高亮识别与着色归 `aline-plugin::highlight`
+/// 的纯计算，表格增强复用 M3 核心命令与阅读面渲染。提供者只声明能力并
+/// 确认派发，因此 `dispatch` 不返回任何意图。
+struct HostedProvider {
     descriptor: ProviderDescriptor,
 }
 
-impl ImagePreviewProvider {
-    fn new() -> Self {
+impl HostedProvider {
+    fn new(id: &'static str, capability: CapabilityId) -> Self {
         Self {
             descriptor: ProviderDescriptor::new(
-                ProviderId::from_static("builtin.image-preview"),
+                ProviderId::from_static(id),
                 ProviderSource::BuiltIn,
-                vec![CapabilityDeclaration::new(
-                    CapabilityId::IMAGE_PREVIEW,
-                    ParseFeatures::EMPTY,
-                )],
+                vec![CapabilityDeclaration::new(capability, ParseFeatures::EMPTY)],
             ),
         }
     }
 }
 
-impl Provider for ImagePreviewProvider {
+impl Provider for HostedProvider {
     fn descriptor(&self) -> &ProviderDescriptor {
         &self.descriptor
     }
@@ -242,12 +241,24 @@ impl PluginGate {
 
     /// 空注册表并登记 V1 内置提供者；能力仍全关，须再发布启用集合。
     ///
-    /// 内置提供者目前只有图片预览：其像素处理归 UI 视口，提供者不产生
-    /// 意图。其余五个能力在各自任务接线时补登记，未登记前调用
-    /// [`check_capability`](Self::check_capability) 返回 `UnknownCapability`。
+    /// 已登记图片预览、代码语言高亮与表格增强：它们的计算都归宿主侧，
+    /// 提供者不产生意图。Mermaid、导出与公式在各自任务接线时补登记，
+    /// 未登记前调用 [`check_capability`](Self::check_capability) 返回
+    /// `UnknownCapability`。
     pub fn with_builtin_providers() -> Result<Self, RegistrationError> {
         let mut gate = Self::new();
-        gate.register(Box::new(ImagePreviewProvider::new()))?;
+        gate.register(Box::new(HostedProvider::new(
+            "builtin.image-preview",
+            CapabilityId::IMAGE_PREVIEW,
+        )))?;
+        gate.register(Box::new(HostedProvider::new(
+            "builtin.highlight",
+            CapabilityId::HIGHLIGHT,
+        )))?;
+        gate.register(Box::new(HostedProvider::new(
+            "builtin.table",
+            CapabilityId::TABLE,
+        )))?;
         Ok(gate)
     }
 
