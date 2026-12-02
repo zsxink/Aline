@@ -323,7 +323,7 @@ def _direct_children(inner):
     return names
 
 
-def read_docx(path, plan):
+def read_docx(path, plan, *, source_fixture=False):
     """回读 DOCX 结构；逐项核对样式、字体、编号、表格、脚注与图片。"""
     with zipfile.ZipFile(path) as archive:
         names = set(archive.namelist())
@@ -421,7 +421,9 @@ def read_docx(path, plan):
     grid = list(table.iter(W_NS + "gridCol"))
     rows = list(table.iter(W_NS + "tr"))
     cells = list(table.iter(W_NS + "tc"))
-    if len(grid) != 2 or len(rows) != 2 or len(cells) != 4:
+    # 生产样本保留两行正文和表头，早期独立探针只写了一行正文。
+    expected_rows = 3 if source_fixture else 2
+    if len(grid) != 2 or len(rows) != expected_rows or len(cells) != expected_rows * 2:
         raise ProbeError("DOCX 表格网格不符: grid=%d rows=%d cells=%d"
                          % (len(grid), len(rows), len(cells)))
 
@@ -481,7 +483,12 @@ def read_docx(path, plan):
         raise ProbeError("DOCX 缺少语法文本: " + ", ".join(repr(item) for item in missing))
     # 文本顺序：必须与探针写入顺序一致，证明结构没有被打乱或重排。
     cursor = 0
-    for fragment in expected["order"]:
+    order = expected["order"]
+    if source_fixture:
+        # 直接解析 Markdown 样本时三个标题连续出现，公式使用源码标记。
+        order = [order[0], *order[3:5], *order[1:3], *order[5:]]
+        order = [item.replace("行内公式 E = mc^2", "行内公式 $E = mc^2$") for item in order]
+    for fragment in order:
         position = text.find(fragment, cursor)
         if position < 0:
             raise ProbeError("DOCX 文本顺序不符或缺失: %r" % fragment)

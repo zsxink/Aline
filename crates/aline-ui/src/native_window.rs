@@ -3,17 +3,25 @@
 //! 窗口持有一个文档会话。读取和解析刷新各保留一个在途任务及至多一个最新候选；
 //! 文件选择、任务与焦点在本层装配，render 只读已采用的解析。
 
+mod asset_preview;
 mod body_image_cache;
+mod code_controls;
 mod code_palette;
 mod context_menu;
+mod diagram_output;
+mod diagram_settings;
+mod document_export;
 mod edit_actions;
 mod editable_input;
 mod find_panel;
 mod font_invalidate;
+mod formula_settings;
 mod geometry;
 mod insert_dialog;
 mod m2_evidence;
 mod markdown_commands;
+pub(crate) mod media_assets;
+pub(super) mod preferences;
 mod probe;
 mod readonly_content;
 mod readonly_evidence;
@@ -23,16 +31,20 @@ mod readonly_reader;
 mod recovery_panel;
 mod recovery_runtime;
 mod recovery_slot;
+pub(super) mod settings_store;
 mod shell;
 mod table_commands;
 mod text_field;
+mod theme_assets;
+mod theme_host;
+mod theme_style;
 mod tokens;
 
 /// 原生窗口同源协调器的无窗口回归；真实 chooser/菜单/焦点另作 macOS 实验。
 #[cfg(test)]
 mod tests;
 
-use body_image_cache::{RenderableImage, RenderableSource};
+use body_image_cache::spawn_decode;
 use edit_actions::{EditAction, edit_error_key};
 use find_panel::FindPanel;
 use geometry::{content_metrics, preview_viewport};
@@ -51,15 +63,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use aline_app_core::{LARGE_SOURCE_REASON_KEY, Translator};
+use aline_app_core::{AppearanceMode, LARGE_SOURCE_REASON_KEY, Translator};
 use aline_buffer::{HistoryBudget, LineIndexBudget, TextBudget};
 use aline_markdown::{DiagnosticKind, ParseBudget, ParseConfig, Parsed};
 use aline_plugin::CapabilityId;
 use aline_source::StorageBudget;
 use gpui::{
-    App, Bounds, Context, Entity, ExternalPaths, FocusHandle, Image, ImageSource, KeyBinding, Menu,
-    MenuItem, MouseButton, ObjectFit, PathPromptOptions, Role, SharedString, Subscription, Task,
-    Window, WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, rgba, size,
+    App, Bounds, Context, Entity, ExternalPaths, FocusHandle, Image, KeyBinding, Menu, MenuItem,
+    MouseButton, ObjectFit, PathPromptOptions, Role, SharedString, Subscription, Task, Window,
+    WindowAppearance, WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::document::{
@@ -158,18 +170,18 @@ pub(super) fn open_limits() -> ReadonlyOpenLimits {
     .with_editing()
 }
 
-/// 验证用正文图片预算入口：只有 debug 构建且显式设置
-/// `ALINE_M4_MEDIA_BUDGET` 时才启用解码。V-06 尚未冻结正文图片预算，
-/// 生产默认不注入任何数值；未设置或解析失败时保持不注入（fail-closed）。
+/// 调试取证可以显式覆盖单图预算。常规窗口使用 V-06 的实测值。
 #[cfg(debug_assertions)]
-fn media_budget_from_env() -> Option<crate::media::MediaBudget> {
-    parse_media_budget(&std::env::var("ALINE_M4_MEDIA_BUDGET").ok()?)
+fn native_media_budget() -> crate::media::MediaBudget {
+    std::env::var("ALINE_M4_MEDIA_BUDGET")
+        .ok()
+        .and_then(|raw| parse_media_budget(&raw))
+        .unwrap_or(crate::media::BODY_IMAGE_BUDGET)
 }
 
-/// 发布构建永不注入正文图片预算。
 #[cfg(not(debug_assertions))]
-fn media_budget_from_env() -> Option<crate::media::MediaBudget> {
-    None
+fn native_media_budget() -> crate::media::MediaBudget {
+    crate::media::BODY_IMAGE_BUDGET
 }
 
 /// 解析 `源字节,像素,解码字节,帧`；缺项、多项或坏值都返回 `None`。
@@ -356,8 +368,6 @@ impl NativeOpenCoordinator {
     }
 
     /// 设置发布方在有效配置变化时写入阈值；不改变已打开文档的当前视图。
-    /// 设置服务在 5.4 装配前，本入口仅由 crate 内测试驱动。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn set_large_document_source_threshold(&mut self, bytes: u64) {
         self.large_document_source_threshold = usize::try_from(bytes).unwrap_or(usize::MAX);
     }
@@ -1690,6 +1700,41 @@ impl NativeWindowCopy {
             "reading.parse_budget_fallback",
             "reading.parse_raw_fallback",
             "reading.layout_budget",
+            "reading.asset_pending",
+            "reading.asset_failed",
+            "reading.inline_asset_capacity",
+            "diagram.read_failed",
+            "diagram.invalid",
+            "diagram.too_large",
+            "diagram.duplicate",
+            "diagram.imported",
+            "diagram.deleted",
+            "diagram.no_asset",
+            "export.waiting",
+            "export.cancelled",
+            "export.failed",
+            "export.pdf_invalid_margins",
+            "export.done",
+            "export.done_earlier",
+            "theme.refreshed",
+            "theme.refresh_partial",
+            "theme.refresh_failed",
+            "theme.imported",
+            "theme.import_failed",
+            "theme.import_invalid",
+            "theme.import_font_unavailable",
+            "theme.import_conflict",
+            "theme.import_uncertain",
+            "theme.directory_unavailable",
+            "settings.save_failed",
+            "export.image_unavailable",
+            "export.target_conflict",
+            "export.budget",
+            "export.publication_uncertain",
+            "diagram.copy_done",
+            "diagram.copy_failed",
+            "diagram.save_done",
+            "diagram.save_failed",
             "font.register_failed",
             "font.family_missing",
             "link.allowed",
@@ -1774,6 +1819,13 @@ impl NativeWindowCopy {
                 text("content.front_matter")?,
                 text("content.footnote")?,
                 text("content.toc_empty")?,
+                text("content.code_language")?,
+                text("content.plain_code")?,
+                [
+                    text("content.copy_code")?,
+                    text("content.code_copied")?,
+                    text("content.code_copy_failed")?,
+                ],
                 [
                     text("content.alert.note")?,
                     text("content.alert.tip")?,
@@ -1839,13 +1891,26 @@ impl NativeWindowCopy {
         cx: &App,
         can_close: bool,
         (can_edit, can_edit_table): (bool, bool),
-        can_save_as: bool,
-        can_cancel_save: bool,
+        (can_save_as, can_cancel_save): (bool, bool),
         exits: ConflictExits,
+        additional_menus: [Option<Menu>; 4],
     ) {
         let [undo, redo, cut, copy, paste, paste_plain, select_all] = &self.edit_actions;
-        cx.set_menus([
-            Menu::new(self.title.clone()),
+        let mut application = vec![MenuItem::action(
+            preferences::label(&self.translator, "settings.menu"),
+            preferences::OpenPreferences,
+        )];
+        if cfg!(target_os = "macos") {
+            application.insert(
+                0,
+                MenuItem::action(
+                    preferences::label(&self.translator, "settings.about"),
+                    preferences::ShowAbout,
+                ),
+            );
+        }
+        let menus = [
+            Menu::new(self.title.clone()).items(application),
             Menu::new(self.file_menu.clone()).items([
                 MenuItem::action(self.open.clone(), OpenDocument),
                 MenuItem::action(self.save.clone(), SaveDocument).disabled(!can_edit),
@@ -1885,17 +1950,32 @@ impl NativeWindowCopy {
                 can_edit,
                 can_edit_table,
             )),
-        ]);
+        ];
+        cx.set_menus(
+            menus
+                .into_iter()
+                .chain(additional_menus.into_iter().flatten())
+                .chain([preferences::help_menu(&self.translator)]),
+        );
     }
 }
 
 pub(crate) fn open_initial_window(
     cx: &mut App,
     copy: NativeWindowCopy,
-    locale_fallback: Option<SharedString>,
+    preferences: preferences::Preferences,
+    theme_root: Option<PathBuf>,
 ) -> Result<(), String> {
     cx.bind_keys([
         KeyBinding::new("cmd-o", OpenDocument, Some("M1Window")),
+        KeyBinding::new("cmd-,", preferences::OpenPreferences, Some("M1Window")),
+        KeyBinding::new(
+            "escape",
+            preferences::ClosePreferences,
+            Some("M4Preferences"),
+        ),
+        KeyBinding::new("tab", FocusNext, Some("M4Preferences")),
+        KeyBinding::new("shift-tab", FocusPrevious, Some("M4Preferences")),
         KeyBinding::new("cmd-s", SaveDocument, Some("M1Window")),
         KeyBinding::new("cmd-shift-s", SaveAs, Some("M1Window")),
         KeyBinding::new("cmd-.", CancelSaveWait, Some("M1Window")),
@@ -1961,14 +2041,6 @@ pub(crate) fn open_initial_window(
             Some("M1Window"),
         )]);
     }
-    copy.install_menu(
-        cx,
-        false,
-        (false, false),
-        false,
-        false,
-        ConflictExits::default(),
-    );
     let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
     cx.open_window(
         WindowOptions {
@@ -1977,7 +2049,8 @@ pub(crate) fn open_initial_window(
         },
         move |window, cx| {
             window.set_window_title(copy.title.as_ref());
-            let entity = cx.new(|cx| NativeDocumentWindow::new(copy, locale_fallback, window, cx));
+            let entity =
+                cx.new(|cx| NativeDocumentWindow::new(copy, preferences, theme_root, window, cx));
             let weak = entity.downgrade();
             window.on_window_should_close(cx, move |_, cx| {
                 weak.update(cx, |this, cx| {
@@ -1998,9 +2071,20 @@ pub(crate) fn open_initial_window(
     .map_err(|error| error.to_string())
 }
 
+fn effective_content_mode(preference: AppearanceMode, native: WindowAppearance) -> AppearanceMode {
+    match preference {
+        AppearanceMode::FollowSystem => match native {
+            WindowAppearance::Light | WindowAppearance::VibrantLight => AppearanceMode::Light,
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => AppearanceMode::Dark,
+        },
+        explicit => explicit,
+    }
+}
+
 struct NativeDocumentWindow {
     copy: NativeWindowCopy,
-    locale_fallback: Option<SharedString>,
+    preferences: preferences::Preferences,
+    settings_button_focus: FocusHandle,
     state: NativeOpenCoordinator,
     focus: FocusHandle,
     brand: Arc<Image>,
@@ -2009,6 +2093,7 @@ struct NativeDocumentWindow {
     read_task: Option<Task<()>>,
     save_task: Option<Task<()>>,
     autosave_task: Option<Task<()>>,
+    autosave_enabled: bool,
     /// 恢复计时槽代次；与 `recovery_task` 一一对应，迟到回调不得清除新任务。
     recovery_slot: recovery_slot::RecoverySlot,
     recovery_task: Option<Task<()>>,
@@ -2030,6 +2115,14 @@ struct NativeDocumentWindow {
     protected_source_location: Option<edit_actions::ProtectedSourceLocation>,
     format_preview: Option<markdown_commands::FormatPreview>,
     table_menu: Option<table_commands::TableMenu>,
+    code_language_menu: Option<code_controls::LanguageMenu>,
+    code_copy_receipt: Option<code_controls::CopyReceipt>,
+    asset_preview: asset_preview::AssetPreview,
+    diagram_settings: diagram_settings::DiagramSettings,
+    diagram_output: Option<diagram_output::DiagramOutput>,
+    document_export: document_export::DocumentExport,
+    themes: theme_host::ThemeHost,
+    formula_settings: formula_settings::FormulaSettings,
     /// 链接/图片编辑弹窗；确认前不改文档。
     insert_dialog: Option<insert_dialog::InsertDialog>,
     /// 正文右键菜单；绑定打开时的文档工作版本。
@@ -2046,6 +2139,9 @@ struct NativeDocumentWindow {
     statistics: Option<(DocumentId, SharedString, SharedString)>,
     statistics_task: Option<(DocumentId, Task<()>)>,
     fonts: FontEnvironment,
+    bundled_themes: Option<theme_assets::ThemeLibrary>,
+    appearance: theme_style::NativeTheme,
+    appearance_key: Option<theme_style::AppearanceKey>,
     probe: Option<probe::ProbeState>,
     evidence: Option<readonly_evidence::SharedEvidence>,
     /// 显式启用的 M2 状态采样；只在 `ALINE_M2_EVIDENCE_DIR` 存在时创建。
@@ -2053,14 +2149,14 @@ struct NativeDocumentWindow {
     font_invalidation: Option<font_invalidate::FontInvalidation>,
     /// 正文图片预算；生产默认不注入，只有显式设置后才解码图片。
     media_budget: Option<crate::media::MediaBudget>,
-    /// 内容插件呈现配置：六开关、高亮两维与应用外观；设置服务接入前为默认值。
+    /// 内容插件呈现配置：六开关、高亮两维与应用外观。
     content_plugins: code_palette::ContentPluginConfig,
-    /// 内置插件门控；设置服务接入前按 PRD 默认值发布一次启用集合。
+    /// 内置插件门控；建窗先按有效设置发布启用集合。
     plugins: PluginGate,
     /// 只读图片预览单槽；与文档会话互不替换。
     preview: PreviewSlot,
     /// 已通过入口校验的预览图片；加载中被清空。
-    preview_image: Option<Rc<RenderableImage>>,
+    preview_image: Option<Arc<gpui::RenderImage>>,
     /// 预览加载任务；新请求替换旧任务，迟到结果由槽按请求与代次拒绝。
     preview_task: Option<(u64, Task<()>)>,
     /// 左键拖拽平移的上一个位置。
@@ -2070,7 +2166,8 @@ struct NativeDocumentWindow {
 impl NativeDocumentWindow {
     fn new(
         copy: NativeWindowCopy,
-        locale_fallback: Option<SharedString>,
+        preferences: preferences::Preferences,
+        theme_root: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -2082,18 +2179,38 @@ impl NativeDocumentWindow {
             }
         })
         .detach();
+        let settings = preferences.settings().effective();
         let mut fonts = FontEnvironment::new();
         fonts.activate_bundled(cx.text_system().as_ref(), BUNDLED_FONTS);
         let mut state = NativeOpenCoordinator::new(open_limits());
+        state.set_large_document_source_threshold(
+            settings.editor.large_document_source_threshold_bytes,
+        );
+        if let Some(image_settings) = preferences::image_settings(&settings.images.directory) {
+            let _ = state.session.configure_image_settings(image_settings);
+        }
         state.feedback = match fonts.status() {
             FontStatus::RegisterFailed => Some("font.register_failed"),
             FontStatus::FamilyMissing => Some("font.family_missing"),
             FontStatus::System | FontStatus::Active => None,
         };
-        let content_plugins = code_palette::ContentPluginConfig::default();
+        let content_plugins = code_palette::ContentPluginConfig {
+            plugins: settings.plugins,
+            highlight: settings.highlight,
+            app_theme: settings.appearance.theme,
+            app_mode: effective_content_mode(settings.appearance.mode, window.appearance()),
+        };
+        let initial = preferences.settings();
+        let mut diagram_settings = diagram_settings::DiagramSettings::default();
+        diagram_settings.apply_preferences(&initial.diagram);
+        let mut document_export = document_export::DocumentExport::default();
+        document_export.apply_preferences(initial.export);
+        let mut formula_settings = formula_settings::FormulaSettings::default();
+        formula_settings.apply_preferences(initial.formula);
         let mut state = Self {
             copy,
-            locale_fallback,
+            preferences,
+            settings_button_focus: cx.focus_handle().tab_stop(true),
             state,
             focus,
             brand: shell::brand_icon(),
@@ -2102,6 +2219,7 @@ impl NativeDocumentWindow {
             read_task: None,
             save_task: None,
             autosave_task: None,
+            autosave_enabled: settings.general.autosave,
             recovery_slot: recovery_slot::RecoverySlot::new(),
             recovery_task: None,
             startup_scan_task: None,
@@ -2120,6 +2238,14 @@ impl NativeDocumentWindow {
             protected_source_location: None,
             format_preview: None,
             table_menu: None,
+            code_language_menu: None,
+            code_copy_receipt: None,
+            asset_preview: asset_preview::AssetPreview::new(),
+            diagram_settings,
+            diagram_output: None,
+            document_export,
+            themes: theme_host::ThemeHost::new(theme_root),
+            formula_settings,
             insert_dialog: None,
             context_menu: None,
             image_task: None,
@@ -2132,15 +2258,21 @@ impl NativeDocumentWindow {
             statistics: None,
             statistics_task: None,
             fonts,
+            bundled_themes: theme_assets::ThemeLibrary::load()
+                .map_err(|err| {
+                    eprintln!("内置主题资源校验失败：{err}");
+                })
+                .ok(),
+            appearance: Default::default(),
+            appearance_key: None,
             probe: probe::ProbeState::from_env(),
             evidence: readonly_evidence::ReadonlyEvidence::from_env(),
             m2_evidence: m2_evidence::M2Evidence::from_env(),
             font_invalidation: font_invalidate::FontInvalidation::from_env(),
-            media_budget: media_budget_from_env(),
+            media_budget: Some(native_media_budget()),
             content_plugins,
             plugins: {
-                // 设置服务（5.4）接入前按 PRD 默认值发布启用集合；注册失败只让
-                // 对应能力留在 UnknownCapability，不影响文档与会话。
+                // 注册失败只让对应能力留在 UnknownCapability，不影响文档与会话。
                 let mut gate = PluginGate::with_builtin_providers().unwrap_or_default();
                 gate.publish_enabled(crate::enabled_capabilities(content_plugins.plugins));
                 gate
@@ -2204,6 +2336,9 @@ impl NativeDocumentWindow {
             }
         });
         state.activation_subscription = Some(activation);
+        state.asset_preview.install_quit_hook(cx);
+        state.update_menu(cx);
+        state.start_theme_scan(false, window, cx);
         // 生产恢复只接 HOME：配置失败也不影响内存文档与保存。启动只扫描一次。
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let runtime = production_recovery(home.as_deref());
@@ -2225,7 +2360,10 @@ impl NativeDocumentWindow {
     }
 
     fn open_document(&mut self, _: &OpenDocument, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_task.is_some() {
+        if self.dialog_task.is_some()
+            || self.diagram_settings.importing()
+            || self.themes.importing()
+        {
             return;
         }
         // 组合未结束时不开原生面板：面板会夺取焦点并打断组合，候选可能丢失。
@@ -2312,7 +2450,7 @@ impl NativeDocumentWindow {
                                 this.media_budget,
                             )
                             .and_then(|mut reader| {
-                                reader.prepare(document, window, metrics, &this.fonts)?;
+                                reader.prepare(document, window, metrics, &this.appearance)?;
                                 Ok((reader, generation))
                             });
                             layout_timing = layout_started.finish();
@@ -2322,6 +2460,9 @@ impl NativeDocumentWindow {
                 let applied = prepared.is_some();
                 if applied {
                     // 新文档接管窗口：旧文档的未完成输入、恢复计时与在途结果全部作废。
+                    this.asset_preview.synchronize(None, cx);
+                    this.invalidate_document_export();
+                    this.invalidate_diagram_output();
                     this.clear_input_state();
                     // 先作废旧恢复任务槽，再为新文档布防；旧计时迟到回调随后被拒绝。
                     this.reset_recovery_tasks();
@@ -2402,7 +2543,7 @@ impl NativeDocumentWindow {
     /// 当前内容插件呈现状态；每帧传给阅读面，不驻留在阅读面内。
     fn reader_plugin_state(&self) -> readonly_reader::ReaderPluginState {
         readonly_reader::ReaderPluginState {
-            code_palette: self.content_plugins.palette(),
+            code_palette: self.appearance.code_palette(),
             table_enhancements: self.content_plugins.table_enhancements(),
         }
     }
@@ -2435,7 +2576,9 @@ impl NativeDocumentWindow {
         };
         self.state.feedback = None;
         match version {
-            Some(version) => self.spawn_preview_load(request, path, version, window, cx),
+            Some(version) => {
+                self.spawn_preview_load(request, path, version, generation, window, cx)
+            }
             None => {
                 // 元数据都读不到时不必进入后台：直接给可重试的读取失败。
                 self.preview.accept_failed(request, PreviewFailure::Io);
@@ -2452,6 +2595,7 @@ impl NativeDocumentWindow {
         request: u64,
         path: PathBuf,
         version: FileVersion,
+        generation: u64,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -2471,41 +2615,53 @@ impl NativeDocumentWindow {
         self.preview_task = Some((
             request,
             cx.spawn_in(window, async move |weak, cx| {
-                let (result, after) = work.await;
+                let (snapshot, after) = work.await;
+                let result = match (snapshot, after) {
+                    (Ok(image), Some(after)) if after == version => {
+                        let size =
+                            ImageSize::new(image.dimensions().width(), image.dimensions().height());
+                        let format = image.format();
+                        let animated = image.frames() > 1;
+                        let task = cx
+                            .update(|_, app| {
+                                spawn_decode(image.into_bytes(), format, animated, app)
+                            })
+                            .ok()
+                            .flatten();
+                        match (task, size) {
+                            (Some(task), Some(size)) => task
+                                .await
+                                .map(|decoded| (decoded, size, after))
+                                .map_err(|_| PreviewFailure::Unsupported),
+                            _ => Err(PreviewFailure::Unsupported),
+                        }
+                    }
+                    (Ok(_), _) => Err(PreviewFailure::Changed),
+                    (Err(error), _) => Err(failure_from_body_image(error)),
+                };
                 let _ = weak.update_in(cx, |this, _window, cx| {
                     if this
                         .preview_task
                         .as_ref()
-                        .is_some_and(|(pending, _)| *pending == request)
+                        .is_none_or(|(pending, _)| *pending != request)
                     {
-                        this.preview_task = None;
+                        return;
                     }
-                    let current = this.plugins.plugin_generation();
+                    let _completed = this.preview_task.take();
+                    // 停用预览会撤回本请求。其他插件开关不改变已读取的本地图像。
+                    if !this.preview_enabled() {
+                        return;
+                    }
                     match result {
-                        Ok(image) => {
-                            let size = ImageSize::new(
-                                image.dimensions().width(),
-                                image.dimensions().height(),
-                            );
-                            let Some(size) = size else {
-                                this.preview
-                                    .accept_failed(request, PreviewFailure::Unsupported);
-                                cx.notify();
-                                return;
-                            };
-                            if this.preview.accept_loaded(
-                                request,
-                                current,
-                                size,
-                                after.unwrap_or(version),
-                            ) {
-                                this.preview_image = Some(Rc::new(RenderableImage::new(image)));
+                        Ok((image, size, after)) => {
+                            if this.preview.accept_loaded(request, generation, size, after) {
+                                this.preview_image = Some(image);
                             }
                         }
                         Err(error) => {
-                            this.preview
-                                .accept_failed(request, failure_from_body_image(error));
-                            this.preview_image = None;
+                            if this.preview.accept_failed(request, error) {
+                                this.preview_image = None;
+                            }
                         }
                     }
                     cx.notify();
@@ -2550,7 +2706,7 @@ impl NativeDocumentWindow {
         let viewport = self.current_preview_viewport(window);
         let generation = self.plugins.plugin_generation();
         if let Some(request) = self.preview.retry(version, generation, viewport) {
-            self.spawn_preview_load(request, path, version, window, cx);
+            self.spawn_preview_load(request, path, version, generation, window, cx);
         }
     }
 
@@ -2776,10 +2932,7 @@ impl NativeDocumentWindow {
                 cx.stop_propagation();
             }));
         if let (Some(image), Some(view)) = (&self.preview_image, view) {
-            let source: ImageSource = match image.source() {
-                RenderableSource::Local(path) => path.clone().into(),
-                RenderableSource::Data(data) => data.clone().into(),
-            };
+            let source = image.clone();
             let scale = view.scale();
             let width = view.image().width() as f32 * scale;
             let height = view.image().height() as f32 * scale;
@@ -2839,6 +2992,18 @@ impl NativeDocumentWindow {
         let generation = self
             .plugins
             .publish_enabled(crate::enabled_capabilities(self.content_plugins.plugins));
+        self.apply_preview_enabled(enabled, generation, window, cx);
+        self.update_menu(cx);
+        cx.notify();
+    }
+
+    fn apply_preview_enabled(
+        &mut self,
+        enabled: bool,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !enabled {
             self.preview.disable();
             self.preview_task = None;
@@ -2856,13 +3021,11 @@ impl NativeDocumentWindow {
                 }
                 PreviewEnable::Loading(request) => {
                     if let (Some(path), Some(version)) = (path, version) {
-                        self.spawn_preview_load(request, path, version, window, cx);
+                        self.spawn_preview_load(request, path, version, generation, window, cx);
                     }
                 }
             }
         }
-        self.update_menu(cx);
-        cx.notify();
     }
 
     /// 插件开关（debug 取证入口）：高亮关闭后代码块按 PL-02 回退内容主题，
@@ -3118,6 +3281,10 @@ impl NativeDocumentWindow {
 
     /// 记录一次内容活动并确保有且只有一个待办唤醒任务。
     fn note_document_activity(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.check_diagram_output();
+        if !self.autosave_enabled {
+            return;
+        }
         let now = self.now_millis();
         if let Some(document) = self.state.session.document_mut() {
             document.note_document_activity(now);
@@ -3159,6 +3326,9 @@ impl NativeDocumentWindow {
 
     /// 一次到期结算：可能发起一次自动保存、重新布防或什么都不做。
     fn autosave_tick(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.autosave_enabled {
+            return;
+        }
         let now = self.now_millis();
         let action = match self.state.session.document_mut() {
             Some(document) => document.autosave_poll(now),
@@ -3547,7 +3717,7 @@ impl NativeDocumentWindow {
                     self.media_budget,
                 )
                 .and_then(|mut reader| {
-                    reader.prepare(candidate, window, metrics, &self.fonts)?;
+                    reader.prepare(candidate, window, metrics, &self.appearance)?;
                     Ok((reader, generation))
                 });
                 layout_timing = layout_started.finish();
@@ -3649,6 +3819,9 @@ impl NativeDocumentWindow {
             Ok(None) => None,
             Err(()) => return false,
         };
+        self.asset_preview.synchronize(None, cx);
+        self.invalidate_document_export();
+        self.invalidate_diagram_output();
         if let Some((m1_packet, m2_packet)) = packets {
             self.m2_evidence = None;
             if let Some(packet) = m1_packet {
@@ -3789,6 +3962,7 @@ impl NativeDocumentWindow {
             return;
         };
         let invalidated = request.apply(&mut self.fonts, cx.text_system().as_ref());
+        self.synchronize_appearance(window, cx);
         match invalidated {
             Some(result) => {
                 if let Some(evidence) = &self.evidence {
@@ -3809,7 +3983,7 @@ impl NativeDocumentWindow {
         let mut error = None;
         if let (Some(reader), Some(document)) = (&mut self.reader, self.state.session().document())
         {
-            match reader.prepare(document, window, metrics, &self.fonts) {
+            match reader.prepare(document, window, metrics, &self.appearance) {
                 Ok(reader_reset) => reset = reader_reset,
                 Err(layout_error) => error = Some(layout_error),
             }
@@ -3825,9 +3999,25 @@ impl NativeDocumentWindow {
         cx.notify();
     }
 
-    fn render_reading_row(&mut self, row: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_reading_row(
+        &mut self,
+        row: usize,
+        top: usize,
+        container: Option<&editable_input::ContainerInput>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         // 先取内容插件状态：随后文档的可变借用会覆盖 `self.state`，不能再整借 `self`。
         let plugins = self.reader_plugin_state();
+        let code = cx.entity().downgrade();
+        let code_controls = code_controls::CodeControls {
+            dispatch: Rc::new(move |intent, window, cx| {
+                let _ = code.update(cx, |this, cx| {
+                    this.run_code_action(intent, window, cx);
+                });
+            }),
+            copied: self.recent_code_copy(),
+        };
         let Some(reader) = &self.reader else {
             return div().into_any_element();
         };
@@ -3845,13 +4035,58 @@ impl NativeDocumentWindow {
                 });
             })
         };
+        let block_key = asset_preview::PreviewKey::block(row);
+        let preview_copy = self
+            .copy
+            .errors
+            .get("reading.asset_pending")
+            .cloned()
+            .zip(self.copy.errors.get("reading.asset_failed").cloned());
+        let asset = preview_copy
+            .clone()
+            .and_then(|(pending, failed)| self.asset_preview.element(block_key, pending, failed));
+        let asset = asset.map(|preview| {
+            if self.asset_preview.diagram(block_key).is_none() {
+                return preview;
+            }
+            let open = context.clone();
+            div()
+                .child(preview)
+                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    open(
+                        readonly_reader::ContextTarget::Diagram(block_key),
+                        event.position,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                })
+                .into_any_element()
+        });
+        if let Some(container) = container.filter(|container| container.rows.start == row) {
+            let (input, frame, geometry) = container.render(
+                reader.input_appearance(row, false),
+                &self.appearance,
+                self.focus.clone(),
+                cx,
+            );
+            self.source_input_site = frame.source_site();
+            self.input_frame = Some(frame);
+            return reader.wrap_input_row(document, row, input, geometry, context, None);
+        }
         let mut table_input = None;
         if document.is_editable()
             && let Some(range) = reader.input_row(document, row)
             && let Some(site) =
                 editable_input::InputSite::for_row(document, range, self.source_input_site.as_ref())
-            && let Some((input, frame, geometry)) =
-                editable_input::render(document, site.clone(), self.focus.clone(), cx)
+            && let Some((input, frame, geometry)) = editable_input::render(
+                document,
+                site.clone(),
+                reader.input_appearance(row, site.cell().is_some()),
+                &self.appearance,
+                self.focus.clone(),
+                cx,
+            )
         {
             self.source_input_site = frame.source_site();
             self.input_frame = Some(frame);
@@ -3862,9 +4097,100 @@ impl NativeDocumentWindow {
                     element: input,
                 });
             } else {
-                return reader.wrap_input_row(document, row, input, geometry, context);
+                if let (Some(maximum), Some(expected)) = (
+                    self.asset_preview.source_limit(block_key, top),
+                    self.asset_preview.context.clone(),
+                ) && let Some((renderer, _)) = reader.asset_source(document, row, &expected, 0)
+                    && self
+                        .plugins
+                        .check_capability(asset_preview::capability(renderer))
+                        .is_ok()
+                {
+                    let text = geometry.projection.drawn_text();
+                    let source = u64::try_from(text.len())
+                        .is_ok_and(|length| length <= maximum)
+                        .then(|| {
+                            asset_preview::PreviewSource::Draft(
+                                text.to_owned(),
+                                document.parsed().config(),
+                            )
+                        });
+                    self.asset_preview
+                        .defer_preview(block_key, top, expected, renderer, source, cx);
+                }
+                let code =
+                    reader.source_code_controls(document, row, &self.copy.content, code_controls);
+                let input = match asset {
+                    Some(preview) => div().child(input).child(preview).into_any_element(),
+                    None => input,
+                };
+                return reader.wrap_input_row(document, row, input, geometry, context, code);
             }
         }
+        if document.is_parse_current()
+            && self.asset_preview.can_schedule()
+            && let Some(expected) = self.asset_preview.context.clone()
+        {
+            let block = self
+                .asset_preview
+                .source_limit(block_key, top)
+                .and_then(|maximum| reader.asset_source(document, row, &expected, maximum))
+                .filter(|(renderer, _)| {
+                    self.plugins
+                        .check_capability(asset_preview::capability(*renderer))
+                        .is_ok()
+                })
+                .map(|(renderer, source)| (block_key, renderer, source));
+            let next = block.or_else(|| {
+                self.plugins
+                    .check_capability(aline_plugin::CapabilityId::MATH)
+                    .ok()?;
+                reader
+                    .inline_formulas(document, row)
+                    .take(asset_preview::INLINE_PER_ROW)
+                    .find_map(|(key, body)| {
+                        let maximum = self.asset_preview.source_limit(key, top)?;
+                        let source = body
+                            .filter(|body| {
+                                u64::try_from(body.len()).is_ok_and(|length| length <= maximum)
+                            })
+                            .map(str::to_owned);
+                        Some((key, crate::render_worker::AssetRenderer::Formula, source))
+                    })
+            });
+            if let Some((key, renderer, source)) = next {
+                self.asset_preview.defer_preview(
+                    key,
+                    top,
+                    expected,
+                    renderer,
+                    source.map(asset_preview::PreviewSource::Body),
+                    cx,
+                );
+            }
+        }
+        let asset = asset.or_else(|| {
+            let (pending, failed) = preview_copy?;
+            self.asset_preview.inline_feedback(row, pending, failed)
+        });
+        let inline_capacity = (self.asset_preview.context.is_some()
+            && document.is_parse_current()
+            && self.plugins.check_capability(CapabilityId::MATH).is_ok()
+            && reader
+                .inline_formulas(document, row)
+                .nth(asset_preview::INLINE_PER_ROW)
+                .is_some())
+        .then(|| {
+            self.copy
+                .errors
+                .get("reading.inline_asset_capacity")
+                .cloned()
+        })
+        .flatten();
+        let asset = match inline_capacity {
+            Some(notice) => Some(div().children(asset).child(notice).into_any_element()),
+            None => asset,
+        };
         let failure = self
             .copy
             .errors
@@ -3905,6 +4231,11 @@ impl NativeDocumentWindow {
                     let _ = navigate.update(cx, |this, cx| this.navigate_to_source(target, cx));
                 },
                 context,
+                code_controls,
+                asset,
+                &self.asset_preview,
+                window,
+                cx,
             )
         };
         if composing {
@@ -3999,6 +4330,8 @@ impl NativeDocumentWindow {
             return;
         }
         self.table_menu = None;
+        self.code_language_menu = None;
+        self.code_copy_receipt = None;
         // IMAGE-03/06：平台修饰键（Cmd/Ctrl）+ 点击才处理链接；普通点击仍按
         // 原路径进入块编辑或只读定位，不因为落在链接文字上而改行为。
         if platform_modifier {
@@ -4233,9 +4566,31 @@ impl NativeDocumentWindow {
                 || self.state.session().is_loading()
                 || self.preview.phase() != PreviewPhase::Closed,
             (editable, table),
-            self.state.save_as_enabled(),
-            self.state.save_cancel_enabled(),
+            (
+                self.state.save_as_enabled(),
+                self.state.save_cancel_enabled(),
+            ),
             exits,
+            [
+                self.plugins
+                    .check_capability(CapabilityId::MERMAID)
+                    .is_ok()
+                    .then(|| self.diagram_settings.menu(&self.copy.translator)),
+                self.plugins
+                    .check_capability(CapabilityId::MATH)
+                    .is_ok()
+                    .then(|| self.formula_settings.menu(&self.copy.translator)),
+                self.plugins
+                    .check_capability(CapabilityId::EXPORT)
+                    .is_ok()
+                    .then(|| {
+                        self.document_export.menu(
+                            &self.copy.translator,
+                            self.state.session().document().is_some(),
+                        )
+                    }),
+                self.themes.menu(&self.copy.translator),
+            ],
         );
     }
 
@@ -4530,6 +4885,11 @@ impl NativeDocumentWindow {
 
 impl Render for NativeDocumentWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.synchronize_appearance(window, cx);
+        self.check_diagram_output();
+        if self.preferences.is_open() {
+            return self.render_preferences(cx);
+        }
         self.prune_insert_dialog();
         self.prune_context_menu();
         let probe_ticket = self
@@ -4544,6 +4904,8 @@ impl Render for NativeDocumentWindow {
                 crate::ReadonlyOpenPhase::Selecting => self.copy.selecting.clone(),
                 crate::ReadonlyOpenPhase::Loading => self.copy.loading.clone(),
             });
+        let asset_context = self.current_asset_context();
+        self.asset_preview.synchronize(asset_context, cx);
         let viewport_width = f32::from(window.viewport_size().width);
         let metrics = content_metrics(viewport_width, viewport_width);
         // 预览占据整块内容区：每帧按当前窗口重算视口，适应模式随之收敛。
@@ -4555,7 +4917,7 @@ impl Render for NativeDocumentWindow {
         let mut reader_reset = false;
         if let (Some(reader), Some(document)) = (&mut self.reader, self.state.session().document())
         {
-            match reader.prepare(document, window, metrics, &self.fonts) {
+            match reader.prepare(document, window, metrics, &self.appearance) {
                 Ok(reset) => reader_reset = reset,
                 Err(error) => self.state.feedback = Some(layout_error_key(error)),
             }
@@ -4576,10 +4938,19 @@ impl Render for NativeDocumentWindow {
             .map(|document| document.core().mode());
         let entity = cx.entity().downgrade();
         self.input_frame = None;
+        let container_input = self.reader.as_mut().and_then(|reader| {
+            reader.prepare_container_input(
+                self.state.session.document_mut()?,
+                self.source_input_site.as_ref(),
+            )
+        });
         let reader_element = self.reader.as_ref().map(|reader| {
-            reader.render(move |row, _window, cx| {
+            let top = reader.top_content_row();
+            reader.render(move |row, window, cx| {
                 entity
-                    .update(cx, |this, cx| this.render_reading_row(row, cx))
+                    .update(cx, |this, cx| {
+                        this.render_reading_row(row, top, container_input.as_ref(), window, cx)
+                    })
                     .unwrap_or_else(|_| div().into_any_element())
             })
         });
@@ -4587,25 +4958,29 @@ impl Render for NativeDocumentWindow {
         if let Some(phase) = phase {
             notices.push(phase);
         }
-        if let Some(message) = self
-            .state
-            .feedback_key()
-            .and_then(|key| self.copy.errors.get(key))
+        if let Some(key) = self.state.feedback_key()
+            && let Some(message) = self.copy.errors.get(key)
         {
-            notices.push(message.clone());
+            notices.push(
+                self.export_feedback(key, message)
+                    .unwrap_or_else(|| message.clone()),
+            );
         }
-        if let Some(message) = self
+        let downgrade_notices = self
             .state
             .session()
-            .document()
-            .and_then(|document| parse_fallback_key(document.parsed()))
-            .and_then(|key| self.copy.errors.get(key))
-        {
-            notices.push(message.clone());
-        }
-        if let Some(fallback) = &self.locale_fallback {
-            notices.push(fallback.clone());
-        }
+            .downgrade_categories()
+            .iter()
+            .copied()
+            .map(parse_fallback_message)
+            .filter_map(|key| {
+                self.copy
+                    .errors
+                    .get(key)
+                    .map(|message| (key, message.clone()))
+            })
+            .collect::<Vec<_>>();
+        notices.extend(self.preferences.startup_notices(&self.copy.translator));
         let cancel_pending = self
             .reader
             .as_ref()
@@ -4620,73 +4995,86 @@ impl Render for NativeDocumentWindow {
                         .document()
                         .is_some_and(|document| target.matches(document))
                 });
-        let notice = (!notices.is_empty() || cancel_pending).then(|| {
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap_1()
-                .px_3()
-                .py_2()
-                .bg(rgb(tokens::NOTICE_SURFACE))
-                .border_b_1()
-                .border_color(rgb(tokens::BORDER))
-                .text_xs()
-                .text_color(rgb(tokens::SECONDARY))
-                .children(notices)
-                .when(source_location, |banner| {
-                    let enabled = !self.has_unsettled_input()
-                        && self
-                            .state
-                            .session()
-                            .document()
-                            .is_some_and(|document| document.core().composition().is_none());
-                    banner.child(self.conflict_button(
-                        "locate-protected-source",
-                        self.copy.locate_protected_source.clone(),
-                        enabled,
-                        Self::locate_protected_source,
-                        cx,
-                    ))
-                })
-                .when(cancel_pending, |banner| {
-                    banner.child(
+        let notice =
+            (!notices.is_empty() || !downgrade_notices.is_empty() || cancel_pending).then(|| {
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(tokens::NOTICE_SURFACE))
+                    .border_b_1()
+                    .border_color(rgb(tokens::BORDER))
+                    .text_xs()
+                    .text_color(rgb(tokens::SECONDARY))
+                    .children(notices)
+                    .children(downgrade_notices.into_iter().map(|(key, message)| {
                         div()
-                            .id("cancel-navigation")
+                            .id(key)
                             .focusable()
                             .tab_stop(true)
-                            .role(Role::Button)
-                            .aria_label(self.copy.cancel_navigation.clone())
-                            .focus(|style| style.border_color(rgb(tokens::ACCENT)))
-                            .cursor_pointer()
-                            .px_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(tokens::BORDER))
-                            .hover(|style| style.bg(rgba(tokens::HOVER)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.visual_input_restore = None;
-                                if let Some(reader) = &this.reader {
-                                    reader.cancel_restore();
-                                    cx.notify();
-                                }
-                            }))
-                            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                                if event.keystroke.key == "enter" || event.keystroke.key == "space"
-                                {
+                            .role(Role::Label)
+                            .aria_label(message.clone())
+                            .focus(|style| style.text_color(rgb(tokens::TEXT)).underline())
+                            .child(message)
+                    }))
+                    .when(source_location, |banner| {
+                        let enabled =
+                            !self.has_unsettled_input()
+                                && self.state.session().document().is_some_and(|document| {
+                                    document.core().composition().is_none()
+                                });
+                        banner.child(self.conflict_button(
+                            "locate-protected-source",
+                            self.copy.locate_protected_source.clone(),
+                            enabled,
+                            Self::locate_protected_source,
+                            cx,
+                        ))
+                    })
+                    .when(cancel_pending, |banner| {
+                        banner.child(
+                            div()
+                                .id("cancel-navigation")
+                                .focusable()
+                                .tab_stop(true)
+                                .role(Role::Button)
+                                .aria_label(self.copy.cancel_navigation.clone())
+                                .focus(|style| style.border_color(rgb(tokens::ACCENT)))
+                                .cursor_pointer()
+                                .px_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(tokens::BORDER))
+                                .hover(|style| style.bg(rgba(tokens::HOVER)))
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.visual_input_restore = None;
                                     if let Some(reader) = &this.reader {
                                         reader.cancel_restore();
                                         cx.notify();
                                     }
-                                    cx.stop_propagation();
-                                }
-                            }))
-                            .child(self.copy.cancel_navigation.clone()),
-                    )
-                })
-        });
+                                }))
+                                .on_key_down(cx.listener(
+                                    |this, event: &gpui::KeyDownEvent, _, cx| {
+                                        if event.keystroke.key == "enter"
+                                            || event.keystroke.key == "space"
+                                        {
+                                            this.visual_input_restore = None;
+                                            if let Some(reader) = &this.reader {
+                                                reader.cancel_restore();
+                                                cx.notify();
+                                            }
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                ))
+                                .child(self.copy.cancel_navigation.clone()),
+                        )
+                    })
+            });
         let conflict_view = self
             .state
             .session()
@@ -4703,6 +5091,8 @@ impl Render for NativeDocumentWindow {
         });
         let conflict_panel = self.render_conflict_panel(conflict, conflict_exits_now, cx);
         let format_preview = self.render_format_preview(cx);
+        let formula_color = self.render_formula_color(cx);
+        let pdf_margins = self.render_pdf_margins(cx);
         let recovery_panel =
             if recovery_panel::recovery_panel_visible(document_open, self.state.panel.is_visible())
             {
@@ -4773,11 +5163,12 @@ impl Render for NativeDocumentWindow {
             }
         };
         let toolbar = if preview_active {
-            shell::toolbar_row()
+            shell::toolbar_row(&self.appearance)
                 .child(shell::brand(self.brand.clone(), self.copy.title.clone()))
                 .child(self.render_preview_controls(cx))
+                .child(self.preferences_button(cx))
         } else {
-            shell::toolbar_row()
+            shell::toolbar_row(&self.appearance)
                 .child(shell::brand(self.brand.clone(), self.copy.title.clone()))
                 .children(mode.map(|mode| {
                     div()
@@ -4799,6 +5190,8 @@ impl Render for NativeDocumentWindow {
                             cx,
                         ))
                 }))
+                .children(self.render_export_controls(document_open, cx))
+                .child(self.preferences_button(cx))
                 .when(document_open && !editable, |row| {
                     row.child(
                         div()
@@ -4821,7 +5214,7 @@ impl Render for NativeDocumentWindow {
         let status = if preview_active {
             let preview_phase = self.preview.phase();
             let preview_view = self.preview.view().copied();
-            shell::status_row()
+            shell::status_row(&self.appearance)
                 .child(div().child(self.copy.preview_label.clone()))
                 .when_some(
                     self.state
@@ -4832,7 +5225,7 @@ impl Render for NativeDocumentWindow {
                 .child(div().flex_1())
                 .child(div().child(self.preview_state_label(preview_phase, preview_view.as_ref())))
         } else {
-            shell::status_row()
+            shell::status_row(&self.appearance)
                 .when(document_open, |row| match adopted {
                     Some((_, characters, lines)) => row
                         .child(div().child(characters.clone()))
@@ -4855,17 +5248,24 @@ impl Render for NativeDocumentWindow {
                 .flex()
                 .flex_col()
                 .when(!preview_active, |body| {
-                    body.children(notice)
+                    body.bg(rgb(self
+                        .appearance
+                        .content(&["colors", "background"], tokens::SURFACE)))
+                        .children(notice)
                         .children(conflict_panel)
                         .children(format_preview)
+                        .children(formula_color)
+                        .children(pdf_margins)
                         .children(self.find_panel.as_ref().map(|(panel, _)| panel.clone()))
                 })
                 .child(content_body),
         );
         let root = div()
             .size_full()
-            .bg(rgb(tokens::SURFACE))
-            .text_color(rgb(tokens::TEXT))
+            .bg(self.appearance.window_background())
+            .text_color(rgb(self.appearance.chrome("text", tokens::TEXT)))
+            .font(self.appearance.ui_font())
+            .text_size(px(self.appearance.ui_size()))
             .key_context(if editable {
                 "M1Window M2Editor"
             } else {
@@ -4874,6 +5274,24 @@ impl Render for NativeDocumentWindow {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::document_key))
             .on_action(cx.listener(Self::open_document))
+            .on_action(cx.listener(Self::select_diagram_theme))
+            .on_action(cx.listener(Self::import_diagram_theme))
+            .on_action(cx.listener(Self::delete_diagram_theme))
+            .on_action(cx.listener(Self::diagram_output_action))
+            .on_action(cx.listener(Self::export_html))
+            .on_action(cx.listener(Self::export_pdf))
+            .on_action(cx.listener(Self::export_docx))
+            .on_action(cx.listener(Self::change_pdf_setting))
+            .on_action(cx.listener(Self::edit_pdf_margins))
+            .on_action(cx.listener(Self::select_docx_typography))
+            .on_action(cx.listener(Self::select_docx_code_style))
+            .on_action(cx.listener(Self::refresh_themes))
+            .on_action(cx.listener(Self::open_theme_directory))
+            .on_action(cx.listener(Self::import_theme_package))
+            .on_action(cx.listener(Self::cancel_export_wait))
+            .on_action(cx.listener(Self::follow_formula_surface))
+            .on_action(cx.listener(Self::transparent_formula))
+            .on_action(cx.listener(Self::edit_formula_color))
             .on_action(cx.listener(Self::save_document))
             .on_action(cx.listener(Self::save_as))
             .on_action(cx.listener(Self::load_disk))
@@ -4929,6 +5347,12 @@ impl Render for NativeDocumentWindow {
                 this.drop_images(paths.paths(), window, cx)
             }))
             .on_action(cx.listener(|this, _: &CancelNavigation, window, cx| {
+                if this.dismiss_pdf_margins(window, cx)
+                    || this.dismiss_formula_color(window, cx)
+                    || this.cancel_code_language_menu(window, cx)
+                {
+                    return;
+                }
                 if this.dismiss_insert_dialog(window, cx) {
                     return;
                 }
@@ -5002,6 +5426,9 @@ impl Render for NativeDocumentWindow {
                 cx.listener(|this, _: &FocusPrevious, window, cx| this.route_tab(true, window, cx)),
             )
             .on_action(cx.listener(Self::invalidate_font))
+            .on_action(cx.listener(Self::open_preferences))
+            .on_action(cx.listener(Self::show_shortcuts))
+            .on_action(cx.listener(Self::show_about))
             .flex()
             .flex_col()
             .child(toolbar)
@@ -5010,6 +5437,7 @@ impl Render for NativeDocumentWindow {
             .child(content)
             .child(status)
             .children(self.render_table_menu(window, cx))
+            .children(self.render_code_language_menu(window, cx))
             .children(self.render_context_menu(window, cx))
             .children(self.render_insert_dialog(cx));
         #[cfg(debug_assertions)]
@@ -5037,8 +5465,9 @@ impl Render for NativeDocumentWindow {
             root.on_children_prepainted(move |_, _, cx| {
                 let _ = laid_out.update(cx, |this, _| this.probe_layout(serial));
             })
+            .into_any_element()
         } else {
-            root
+            root.into_any_element()
         }
     }
 }

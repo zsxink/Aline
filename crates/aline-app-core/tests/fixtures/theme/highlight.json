@@ -1,0 +1,44 @@
+{
+  "common": {
+    "codeBlock": {
+      "background": "#102030",
+      "color": "#102030",
+      "border": "#102030",
+      "lineNumberColor": "#102030",
+      "lineNumberBackground": "#102030"
+    },
+    "syntax": {
+      "comment": "#102030",
+      "keyword": "#102030",
+      "string": "#102030",
+      "number": "#102030",
+      "function": "#102030",
+      "type": "#102030",
+      "operator": "#102030",
+      "punctuation": "#102030",
+      "tag": "#102030",
+      "attribute": "#102030",
+      "variable": "#102030",
+      "macro": "#102030",
+      "inserted": "#102030",
+      "deleted": "#102030"
+    }
+  },
+  "modes": {
+    "light": {
+      "codeBlock": {
+        "color": "#112233"
+      }
+    },
+    "dark": {
+      "codeBlock": {
+        "color": "#556677"
+      }
+    },
+    "sepia": {
+      "codeBlock": {
+        "color": "#99AABB"
+      }
+    }
+  }
+}

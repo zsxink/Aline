@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "vue",
+  "name": "Vue",
+  "description": "使用 Vue 的绿色强调色。",
+  "version": "1.0.0",
+  "files": {
+    "markdown": "markdown.json",
+    "application": "application.json",
+    "highlight": "highlight.json"
+  },
+  "previews": {
+    "light": "previews/light.png",
+    "dark": "previews/dark.png",
+    "sepia": "previews/sepia.png"
+  }
+}

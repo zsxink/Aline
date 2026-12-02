@@ -235,3 +235,58 @@ aline-plugin@0.1.0 --docx_rs[normal]--> docx-rs@0.4.22 --image[normal]--> image@
 - **拒绝清单**：不在上述定义中的语言标识（含空标识）与识别失败一律按 PLUGIN-05 回退普通代码——不显示拒绝提示、不阻止打开、不改变围栏 info。
 - **识别口径**：围栏 info 与 syntect 语法定义内的名称/别名匹配；4.1 以探针枚举实际可识别的名称与别名并留证，不以文件扩展名猜测代替。
 - **未纳入**：TypeScript/TSX、Kotlin、Swift、TOML、SCSS/Sass/Less、Dockerfile 等默认集不含的语言；若后续产品需要，须新增 `two-face` 依赖并重新准入。
+
+
+## 2026-11-30 公式／Mermaid 接线组合复测（已确认）
+
+基线为已登记的 syntect 组合。本次 `aline-plugin` 新增已批准的 `latex-rust =2.1.1`（`std`）和 `mermaid-rs-renderer =0.3.1`（无默认 features，不启用 PNG），锁文件仅新增四个已登记包、两条宿主边。七场景逐行比较表明 GPUI 受审子图唯一变化为 `fontdb@0.23.0` 增加 `default` feature，身份、来源、校验和、依赖边和选包保持一致。原正式门禁失败关闭。将下列指纹注入隔离的比较策略后，七场景其余门禁全部通过。独立复核确认该组合不同于此前单组候选。用户在 2026-11-30 按 §「GPUI 受审子图漂移」批准登记下列七个精确指纹。
+
+| 场景 | 新组合指纹 |
+|---|---|
+| `all` | `bc3eaac858b4e6b6bc6aa903272fed93d0a3425004b641cd4c13d2729547af1f` |
+| `all-features` | `bc3eaac858b4e6b6bc6aa903272fed93d0a3425004b641cd4c13d2729547af1f` |
+| `macos-arm` | `44ba44cc07fb32adad6be156ac194591137572e654f2560a32506bbcecef8ba0` |
+| `macos-intel` | `a6c7d432648aca35be703f3d90e888796c280e89c131c948710fc1c9befb5ad0` |
+| `windows-x64` | `5eb9c1c6490c036e126c6a588fbb003e4483e8936d7ddc8dffe13d8335e1a396` |
+| `linux-arm` | `44aeefaa1c6684fbaa5ad8d4aa5d59b6a5fecc8822120791c1f60a8f4d21ea3b` |
+| `linux-x64` | `d26d5de2918e7a2bb7ebf2df8026e84442d1a158d304a073982e4f24251afff5` |
+
+原始图、逐行比较和隔离策略见 `logs/validation/m4-plugins-and-themes/2026-11-30-render-worker-graphs/`。
+
+
+## 2026-11-30 静态图表主题 JSON 解析入边
+
+任务 4.2 复用锁中的 `serde_json@1.0.154`（registry，校验和 `e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6`，MIT OR Apache-2.0）。新增唯一直接边 `aline-plugin → serde_json`，选择 `std`，保留原闭包。隔离副本按现行策略运行七场景，GPUI 指纹、包身份与选包均通过；Cargo.lock 仅增加该 workspace 入边。主题字段封闭、数值和颜色约束独立于 JSON 库，子进程按生产渲染限额再次验证。证据在 `logs/validation/m4-plugins-and-themes/2026-11-30-task-4.2/json-admission/`。
+
+
+## 2026-12-01 PDF／DOCX 生产组合复测（已确认）
+
+将已准入的 `krilla@0.8.2[raster-images,simple-text]` 与 `docx-rs@0.4.22[无默认 features]` 同时注入当前 M4 工作区隔离副本。正式工程门禁拒绝现有受审 GPUI 组合指纹漂移。在副本中只替换七个候选指纹后，原有其余依赖规则全部通过。用户已批准七个精确指纹，已按此组合登记生产清单与指纹。
+
+相对现行组合，GPUI 子图新增 `bytemuck_derive@1.12.1`，`bytemuck`、`float-cmp` 增加 features 和边；`yoke`、`smallvec`、`flate2`、`stable_deref_trait`、`zerofrom` 的 features 改变；`zlib-rs` 选包变化，五种桌面目标另有 `bumpalo`、`rustversion` 选包变化。受审子图既有包的版本、来源和校验和保持。逐字段、逐场景差异在 `logs/validation/m4-plugins-and-themes/2026-12-01-task-4.4/gpui-diff.json`，隔离门禁结果同目录 `candidate-verified.json`。
+
+| 场景 | 候选组合指纹 |
+|---|---|
+| all | `115f4b5f2c010a12267fe458659bbd117e81c60add5d620ace8559b35b362605` |
+| macos-arm | `ee8fe5d8469b4e1a00643fb3885f885813d4c6e9d79c2aedba113cbac47b6551` |
+| macos-intel | `edb4cd7ba1a790417e7c449f10b6fa134a8d2695175f64e3e310dc719e29108b` |
+| windows-x64 | `f05dac7bdcabb31c14339289907632e2b895aab015de2a613feb55ab4bece390` |
+| linux-x64 | `256e1366c6a60d4cd06d7350b3ec9cec7bd5d80715abba3ad62c1a88935c53f5` |
+| linux-arm | `34a2bb67b27a8a5b752b2362eafee9f983e7ec70315a7cce5d83b695b8c7a821` |
+| all-features | `115f4b5f2c010a12267fe458659bbd117e81c60add5d620ace8559b35b362605` |
+
+
+## 2026-12-01 主题生产分项依赖复核
+
+纯主题模型复用锁中 `serde_json@1.0.154`，只增加 `aline-app-core → serde_json` 直接入边，继续使用关闭默认 features、启用 `std` 的 workspace 声明。5.2 受限 ZIP 复用 `zip@8.6.0`，按 2026-11-26 已批准的 `deflate-flate2-zlib-rs` 接入 `aline-plugin → zip`，并与 `docx-rs → zip` 两条精确入边一同登记为 `theme-zip`。登记的隔离缓存上七场景门禁退出 0，GPUI 指纹无改动。证据位于 `logs/validation/m4-plugins-and-themes/2026-12-01-task-5.2/engineering.txt`。完整 Unicode 路径等价、资源解码/字体准备与无覆盖安装仍待验证。
+
+目录发布使用已锁定的 `rustix@1.1.6`（e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa），新增 macOS 专用 `aline-ui → rustix` 边，关闭默认 features，仅选 `fs,std`。登记原有 `tempfile@3.27.0 → rustix` 和新入边，七场景门禁通过，GPUI 指纹无变化，Windows／Linux 无运行时发布接线。证据位于 `logs/validation/m4-plugins-and-themes/2026-12-01-task-5.2/rustix-registered.txt`。
+
+### 2026-12-02 主题路径 Unicode 比较候选
+
+TH-05 需要先做 Unicode NFC，再进行不依赖语言的完整大小写折叠。当前应用扫描使用 ASCII 路径键，非 ASCII 路径拒绝。隔离探针组合锁中的 `icu_normalizer@2.4.0` 的 NFC 与 `unicase@2.10.0` 的完整折叠，保留原路径，仅用转换结果判断碰撞。9 组样本覆盖组合/分解重音、ß 扩展、希腊 sigma、连字、带点 I、不等价汉字及不同目录，均符合预期。该组合不做兼容分解，全角 A 与 ASCII A 保持不同。
+
+- `icu_normalizer@2.4.0`（Unicode-3.0，锁校验和 `404a3b8c486f205c87fe7f23ab6894d84a4ad76d6e4671ae1981ba7def87c599`），现经 `idna_adapter` 启用 `compiled_data`。候选直接声明关闭默认 features，精确启用 `compiled_data`。
+- `unicase@2.10.0`（MIT OR Apache-2.0，锁校验和 `357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f`），现受 `pulldown-cmark` 和 `mime_guess` 闭包约束。候选直接声明关闭默认 features。
+
+2026-12-02 用户批准复用锁定版本。两条精确直接边登记于 `theme-path-unicode`，原有入边一并复核；没有新增锁包身份。使用登记隔离缓存，完整 all、五个桌面目标与 all-features 七场景依赖门禁通过，原 GPUI 指纹未改。ZIP 与磁盘扫描共用比较键，应用只用原路径读取与发布。独立复核使用希腊带分音符字符发现折叠结果仍可能具有两种等价字节表示，已在折叠后重新 NFC。组合/分解重音以及折叠后等价结果的两个 ZIP 样本均被拒绝。磁盘读取接受清单声明的中文 PNG 名称，拒绝未声明的中文文件。跨平台真实文件系统行为仍归 V-01/V-04。图证据 `logs/validation/m4-plugins-and-themes/2026-12-02-theme-unicode-admission/`。

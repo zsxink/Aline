@@ -1,6 +1,6 @@
 //! 原生编辑动作和剪贴板入口。文档核心负责语义与历史，窗口负责平台副作用及派生视图。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use aline_buffer::{BufferError, SelectionSpec, SrcOffset, SrcRange, SrcSelection, TextBudget};
 use aline_markdown::Parsed;
@@ -10,9 +10,10 @@ use super::readonly_layout::{LayoutError, ReaderIndex};
 use super::{
     NativeDocumentWindow, NativeOpenCoordinator, ReaderSurface, content_metrics, layout_error_key,
 };
+use crate::body_image::{BodyImageError, read_image_bytes};
 use crate::document::{ImageInsertError, MAX_RESOURCE_BYTES};
 use crate::media::{
-    ClipboardImageFormat, ClipboardRoute, ClipboardWriteItem, ClipboardWritePlan,
+    ClipboardImageFormat, ClipboardRoute, ClipboardWriteItem, ClipboardWritePlan, MediaError,
     plan_clipboard_write,
 };
 use crate::{
@@ -192,7 +193,7 @@ impl NativeDocumentWindow {
                             document,
                             window,
                             content_metrics(width, width),
-                            &self.fonts,
+                            &self.appearance,
                         ) {
                             Ok(reset) => {
                                 if reset {
@@ -306,18 +307,53 @@ impl NativeDocumentWindow {
         if paths.is_empty() {
             return;
         }
-        let now_millis = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let Some(document) = self.state.session.document_mut() else {
             return;
         };
-        let (inserted, notice) =
-            insert_dropped_images(document, paths, image_max_bytes(), now_millis);
-        self.state.feedback = notice;
-        if inserted {
-            self.refresh_after_edit(window, cx);
-            self.note_document_activity(window, cx);
+        if let Some(notice) = drop_refusal(document) {
+            self.state.feedback = Some(notice);
+            cx.notify();
+            return;
         }
-        cx.notify();
+        let Ok(identity) = document.input_identity() else {
+            return;
+        };
+        let selection = document.core().current_selection();
+        let mode = document.core().mode();
+        let too_many = paths.len() > MAX_DROP_FILES;
+        let paths = paths
+            .iter()
+            .take(MAX_DROP_FILES)
+            .cloned()
+            .collect::<Vec<_>>();
+        let work = cx
+            .background_executor()
+            .spawn(async move { DroppedImages::read(&paths, image_max_bytes(), too_many) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let batch = work.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                let Some(document) = this.state.session.document_mut() else {
+                    return;
+                };
+                if !document
+                    .input_identity()
+                    .is_ok_and(|current| current == identity)
+                    || document.core().current_selection() != selection
+                    || document.core().mode() != mode
+                {
+                    return;
+                }
+                let now = u64::try_from(this.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let (inserted, notice) = batch.insert(document, image_max_bytes(), now);
+                this.state.feedback = notice;
+                if inserted {
+                    this.refresh_after_edit(window, cx);
+                    this.note_document_activity(window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn refresh_after_edit(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -669,6 +705,7 @@ pub(super) fn image_insert_error_key(error: ImageInsertError) -> &'static str {
         ImageInsertError::NotEditable => "document.edit_refused",
         ImageInsertError::UnsupportedFormat => "document.image_unsupported",
         ImageInsertError::TooLarge => "document.image_too_large",
+        ImageInsertError::Protected => "document.edit_protected",
         ImageInsertError::Write => "document.resource_insert_failed",
         ImageInsertError::Reference => "document.image_insert_failed",
     }
@@ -679,60 +716,97 @@ fn image_max_bytes() -> u64 {
     u64::try_from(MAX_RESOURCE_BYTES).unwrap_or(u64::MAX)
 }
 
-/// 把拖入的文件路径逐张插入为正文图片；组合进行中零副作用拒绝。
-///
-/// 返回（是否有提交，首个失败反馈键）。单张失败不影响其它可插入文件；
-/// 读盘前先按元数据拒绝目录、特殊文件与超限文件，避免无谓读取。
-pub(super) fn insert_dropped_images(
+/// 使用文档恢复资源清单相同的条目数上限，整批字节不超过一项资源上限。
+const MAX_DROP_FILES: usize = crate::document::MAX_RESOURCE_COUNT;
+
+fn drop_refusal(document: &ReadonlyDocument) -> Option<&'static str> {
+    if !document.is_editable() {
+        Some("document.edit_refused")
+    } else if document.core().composition().is_some() {
+        Some("document.composition_pending")
+    } else {
+        None
+    }
+}
+
+struct DroppedImages {
+    files: Vec<Result<(String, Vec<u8>), &'static str>>,
+    too_many: bool,
+}
+
+impl DroppedImages {
+    fn read(paths: &[PathBuf], limit: u64, too_many: bool) -> Self {
+        let mut remaining = image_max_bytes();
+        let files = paths
+            .iter()
+            .map(|path| {
+                let bytes =
+                    read_image_bytes(path, limit.min(remaining)).map_err(|error| match error {
+                        BodyImageError::Media(MediaError::SourceTooLarge { .. }) => {
+                            "document.image_too_large"
+                        }
+                        _ => "document.image_insert_failed",
+                    })?;
+                remaining =
+                    remaining.saturating_sub(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("image");
+                Ok((name.to_owned(), bytes))
+            })
+            .collect();
+        Self { files, too_many }
+    }
+
+    fn insert(
+        self,
+        document: &mut ReadonlyDocument,
+        limit: u64,
+        now: u64,
+    ) -> (bool, Option<&'static str>) {
+        if let Some(notice) = drop_refusal(document) {
+            return (false, Some(notice));
+        }
+        let mut inserted = false;
+        let mut first_error = None;
+        for file in self.files {
+            let result = file.and_then(|(name, bytes)| {
+                document
+                    .insert_image(&name, &bytes, limit, now)
+                    .map_err(image_insert_error_key)
+            });
+            match result {
+                Ok(()) => inserted = true,
+                Err(key) => {
+                    first_error.get_or_insert(key);
+                }
+            }
+        }
+        if self.too_many {
+            first_error.get_or_insert("document.image_too_large");
+        }
+        (inserted, first_error)
+    }
+}
+
+#[cfg(test)]
+fn insert_dropped_images(
     document: &mut ReadonlyDocument,
     paths: &[PathBuf],
     max_bytes: u64,
     now_millis: u64,
 ) -> (bool, Option<&'static str>) {
-    if !document.is_editable() {
-        return (false, Some("document.edit_refused"));
-    }
-    if document
-        .edit_core()
-        .is_ok_and(|core| core.composition().is_some())
-    {
-        return (false, Some("document.composition_pending"));
+    if let Some(notice) = drop_refusal(document) {
+        return (false, Some(notice));
     }
     let limit = max_bytes.min(image_max_bytes());
-    let mut inserted = false;
-    let mut first_error = None;
-    for path in paths {
-        match insert_dropped_image(document, path, limit, now_millis) {
-            Ok(()) => inserted = true,
-            Err(key) => {
-                first_error.get_or_insert(key);
-            }
-        }
-    }
-    (inserted, first_error)
-}
-
-fn insert_dropped_image(
-    document: &mut ReadonlyDocument,
-    path: &Path,
-    limit: u64,
-    now_millis: u64,
-) -> Result<(), &'static str> {
-    let metadata = std::fs::metadata(path).map_err(|_| "document.image_insert_failed")?;
-    if !metadata.is_file() {
-        return Err("document.image_insert_failed");
-    }
-    if metadata.len() > limit {
-        return Err("document.image_too_large");
-    }
-    let bytes = std::fs::read(path).map_err(|_| "document.image_insert_failed")?;
-    let display_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("image");
-    document
-        .insert_image(display_name, &bytes, limit, now_millis)
-        .map_err(image_insert_error_key)
+    let batch = DroppedImages::read(
+        &paths[..paths.len().min(MAX_DROP_FILES)],
+        limit,
+        paths.len() > MAX_DROP_FILES,
+    );
+    batch.insert(document, limit, now_millis)
 }
 
 #[cfg(test)]

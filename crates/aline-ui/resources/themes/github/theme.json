@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "github",
+  "name": "GitHub",
+  "description": "基于 GitHub 的 Markdown 阅读配色。",
+  "version": "1.0.0",
+  "files": {
+    "markdown": "markdown.json",
+    "application": "application.json",
+    "highlight": "highlight.json"
+  },
+  "previews": {
+    "light": "previews/light.png",
+    "dark": "previews/dark.png",
+    "sepia": "previews/sepia.png"
+  }
+}

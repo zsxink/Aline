@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "notion",
+  "name": "Notion",
+  "description": "中性色调，使用较柔和的画布与边界。",
+  "version": "1.0.0",
+  "files": {
+    "markdown": "markdown.json",
+    "application": "application.json",
+    "highlight": "highlight.json"
+  },
+  "previews": {
+    "light": "previews/light.png",
+    "dark": "previews/dark.png",
+    "sepia": "previews/sepia.png"
+  }
+}

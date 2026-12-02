@@ -302,7 +302,7 @@ pub struct ImageInfo {
     pub frames: u32,
 }
 
-/// 可注入的正文图片预算；没有生产默认值。
+/// 图片入口的源字节、像素、解码字节及帧数限额。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MediaBudget {
     max_source_bytes: u64,
@@ -347,6 +347,10 @@ impl MediaBudget {
         self.max_frames
     }
 }
+
+/// 正文、预览和粘贴/拖入共用的单图预算，见 V-06 的媒体 Release 实测。
+pub(crate) const BODY_IMAGE_BUDGET: MediaBudget =
+    MediaBudget::new(64 * 1024 * 1024, 4096 * 4096, 64 * 1024 * 1024, 64);
 
 /// 图片策略失败；全部在解码或光栅化之前产生。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -462,7 +466,11 @@ pub fn probe_image(bytes: &[u8], budget: MediaBudget) -> Result<ImageInfo, Media
             (dimensions, frames, 1)
         }
         MediaFormat::Bmp => (bmp_dimensions(bytes)?, 1, 1),
-        MediaFormat::Svg => (svg_dimensions(bytes)?, 1, SVG_RENDER_SCALE),
+        MediaFormat::Svg => (
+            sanitize_svg(bytes, budget)?.dimensions(),
+            1,
+            SVG_RENDER_SCALE,
+        ),
     };
     check_budget(dimensions, frames, scale, budget)?;
     Ok(ImageInfo {
@@ -524,20 +532,77 @@ impl SafeSvg {
     }
 }
 
-/// 用只放行 `data:` 的 resolver 解析 SVG，并返回净化后的字节。
-///
-/// 解析与序列化都不触达文件系统或网络；字符串 href 在 usvg 阶段被丢弃，
-/// 脚本与 `foreignObject` 不进入输出。序列化后再交给 GPUI，GPUI 的默认
-/// resolver 已没有可解析的外部 href。
+/// 解析无外部资源的 SVG。内嵌栅格数据经过单图和总像素预算检查。
 pub fn sanitize_svg(bytes: &[u8], budget: MediaBudget) -> Result<SafeSvg, MediaError> {
+    use std::sync::{Arc, Mutex};
+
+    let embedded = Arc::new(Mutex::new(Ok(0u64)));
+    let spent = embedded.clone();
+    let tree = parse_svg_tree_with(
+        bytes,
+        Box::new(move |_, bytes, _| {
+            let wrap = match sniff_format(&bytes)? {
+                MediaFormat::Png => usvg::ImageKind::PNG,
+                MediaFormat::Jpeg => usvg::ImageKind::JPEG,
+                MediaFormat::Gif => usvg::ImageKind::GIF,
+                MediaFormat::Webp => usvg::ImageKind::WEBP,
+                _ => return None,
+            };
+            let mut accumulated = spent.lock().ok()?;
+            let size = match probe_image(&bytes, budget) {
+                Ok(image) => decoded_bytes(image.dimensions, image.frames, 1),
+                Err(error) => Err(error),
+            };
+            *accumulated = accumulated.and_then(|current| {
+                let bytes = current
+                    .checked_add(size?)
+                    .ok_or(MediaError::InvalidHeader)?;
+                enforce_decoded_limit(bytes, budget)
+            });
+            accumulated.is_ok().then(|| wrap(bytes))
+        }),
+        budget,
+    )?;
+    let embedded = embedded
+        .lock()
+        .map_err(|_| MediaError::InvalidSvg)?
+        .as_ref()
+        .copied()
+        .map_err(|error| *error)?;
+    safe_svg(tree, budget, embedded)
+}
+
+/// 派生资产只保留锁定 Mermaid 后端的两份内建 C4 图标。
+pub(crate) fn sanitize_generated_svg(
+    bytes: &[u8],
+    budget: MediaBudget,
+) -> Result<SafeSvg, MediaError> {
     if bytes.is_empty() {
         return Err(MediaError::EmptySource);
     }
     check_source(bytes.len(), budget)?;
-    let tree = parse_svg_tree(bytes)?;
+    let mut options = svg_options(Box::new(|mime, bytes, _| {
+        const PERSON: &[u8] = include_bytes!("render_assets/c4-person.png");
+        const EXTERNAL_PERSON: &[u8] = include_bytes!("render_assets/c4-external-person.png");
+        (mime == "image/png"
+            && matches!(bytes.as_slice(), value if value == PERSON || value == EXTERNAL_PERSON))
+        .then_some(usvg::ImageKind::PNG(bytes))
+    }));
+    // 子进程内将图表标签转为路径，避免把缺字问题留到窗口绘制。
+    options.fontdb_mut().load_system_fonts();
+    let tree = usvg::Tree::from_data(bytes, &options).map_err(|_| MediaError::InvalidSvg)?;
+    safe_svg(tree, budget, 0)
+}
+
+fn safe_svg(tree: usvg::Tree, budget: MediaBudget, embedded: u64) -> Result<SafeSvg, MediaError> {
     let dimensions = tree_dimensions(&tree)?;
     check_budget(dimensions, 1, SVG_RENDER_SCALE, budget)?;
+    let total = decoded_bytes(dimensions, 1, SVG_RENDER_SCALE)?
+        .checked_add(embedded)
+        .ok_or(MediaError::InvalidHeader)?;
+    enforce_decoded_limit(total, budget)?;
     let sanitized = tree.to_string(&usvg::WriteOptions::default()).into_bytes();
+    check_source(sanitized.len(), budget)?;
     Ok(SafeSvg {
         sanitized,
         dimensions,
@@ -545,20 +610,26 @@ pub fn sanitize_svg(bytes: &[u8], budget: MediaBudget) -> Result<SafeSvg, MediaE
     })
 }
 
-fn parse_svg_tree(bytes: &[u8]) -> Result<usvg::Tree, MediaError> {
-    let options = usvg::Options {
+fn parse_svg_tree_with(
+    bytes: &[u8],
+    resolve_data: usvg::ImageHrefDataResolverFn<'static>,
+    budget: MediaBudget,
+) -> Result<usvg::Tree, MediaError> {
+    if bytes.is_empty() {
+        return Err(MediaError::EmptySource);
+    }
+    check_source(bytes.len(), budget)?;
+    usvg::Tree::from_data(bytes, &svg_options(resolve_data)).map_err(|_| MediaError::InvalidSvg)
+}
+
+fn svg_options(resolve_data: usvg::ImageHrefDataResolverFn<'static>) -> usvg::Options<'static> {
+    usvg::Options {
         image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_data,
             resolve_string: Box::new(|_href: &str, _options: &usvg::Options| None),
         },
         ..Default::default()
-    };
-    usvg::Tree::from_data(bytes, &options).map_err(|_| MediaError::InvalidSvg)
-}
-
-fn svg_dimensions(bytes: &[u8]) -> Result<ImageDimensions, MediaError> {
-    let tree = parse_svg_tree(bytes)?;
-    tree_dimensions(&tree)
+    }
 }
 
 #[expect(
@@ -625,17 +696,27 @@ fn check_budget(
             limit: budget.max_frames,
         });
     }
-    let bytes = pixels
-        .checked_mul(4)
-        .and_then(|value| value.checked_mul(u64::from(frames)))
-        .ok_or(MediaError::InvalidHeader)?;
+    enforce_decoded_limit(decoded_bytes(dimensions, frames, scale)?, budget)?;
+    Ok(())
+}
+
+fn decoded_bytes(dimensions: ImageDimensions, frames: u32, scale: u32) -> Result<u64, MediaError> {
+    u64::from(dimensions.width())
+        .checked_mul(u64::from(dimensions.height()))
+        .and_then(|pixels| pixels.checked_mul(u64::from(scale).pow(2)))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .and_then(|bytes| bytes.checked_mul(u64::from(frames)))
+        .ok_or(MediaError::InvalidHeader)
+}
+
+fn enforce_decoded_limit(bytes: u64, budget: MediaBudget) -> Result<u64, MediaError> {
     if bytes > budget.max_decoded_bytes {
         return Err(MediaError::DecodedLimit {
             bytes,
             limit: budget.max_decoded_bytes,
         });
     }
-    Ok(())
+    Ok(bytes)
 }
 
 fn png_dimensions(bytes: &[u8]) -> Result<ImageDimensions, MediaError> {
@@ -733,6 +814,21 @@ fn gif_dimensions(bytes: &[u8]) -> Result<(ImageDimensions, u32), MediaError> {
                 if index + 9 > bytes.len() {
                     return Err(MediaError::InvalidHeader);
                 }
+                let left = le_u16(bytes, index).ok_or(MediaError::InvalidHeader)?;
+                let top = le_u16(bytes, index + 2).ok_or(MediaError::InvalidHeader)?;
+                let frame_width = le_u16(bytes, index + 4).ok_or(MediaError::InvalidHeader)?;
+                let frame_height = le_u16(bytes, index + 6).ok_or(MediaError::InvalidHeader)?;
+                if frame_width == 0
+                    || frame_height == 0
+                    || left
+                        .checked_add(frame_width)
+                        .is_none_or(|right| right > width)
+                    || top
+                        .checked_add(frame_height)
+                        .is_none_or(|bottom| bottom > height)
+                {
+                    return Err(MediaError::InvalidHeader);
+                }
                 let local = bytes[index + 8];
                 index += 9;
                 if local & 0x80 != 0 {
@@ -781,10 +877,16 @@ fn webp_dimensions(bytes: &[u8]) -> Result<(ImageDimensions, u32), MediaError> {
     if bytes.len() < 16 || !bytes.starts_with(b"RIFF") || &bytes[8..12] != b"WEBP" {
         return Err(MediaError::InvalidHeader);
     }
+    let riff_size = usize::try_from(le_u32(bytes, 4).ok_or(MediaError::InvalidHeader)?)
+        .map_err(|_| MediaError::InvalidHeader)?;
+    if riff_size.checked_add(8) != Some(bytes.len()) {
+        return Err(MediaError::InvalidHeader);
+    }
     let mut index = 12usize;
     let mut dimensions = None;
     let mut frames = 0u32;
     let mut animated = false;
+    let mut still = false;
     while index + 8 <= bytes.len() {
         let fourcc = &bytes[index..index + 4];
         let size = usize::try_from(le_u32(bytes, index + 4).ok_or(MediaError::InvalidHeader)?)
@@ -794,11 +896,11 @@ fn webp_dimensions(bytes: &[u8]) -> Result<(ImageDimensions, u32), MediaError> {
             .checked_add(size)
             .ok_or(MediaError::InvalidHeader)?;
         if data_end > bytes.len() {
-            break;
+            return Err(MediaError::InvalidHeader);
         }
         match fourcc {
             b"VP8X" => {
-                if size < 10 {
+                if size != 10 || index != 12 {
                     return Err(MediaError::InvalidHeader);
                 }
                 animated = bytes[data_start] & 0x02 != 0;
@@ -806,17 +908,26 @@ fn webp_dimensions(bytes: &[u8]) -> Result<(ImageDimensions, u32), MediaError> {
                 let height = u24_le(bytes, data_start + 7).ok_or(MediaError::InvalidHeader)? + 1;
                 dimensions = Some(ImageDimensions::new(width, height));
             }
-            b"VP8 " => {
-                if dimensions.is_none() {
-                    dimensions = Some(webp_lossy_dimensions(bytes, data_start, size)?);
+            b"VP8 " | b"VP8L" => {
+                if animated || still {
+                    return Err(MediaError::InvalidHeader);
                 }
-            }
-            b"VP8L" => {
-                if dimensions.is_none() {
-                    dimensions = Some(webp_lossless_dimensions(bytes, data_start, size)?);
+                let actual = if fourcc == b"VP8 " {
+                    webp_lossy_dimensions(bytes, data_start, size)?
+                } else {
+                    webp_lossless_dimensions(bytes, data_start, size)?
+                };
+                if dimensions.is_some_and(|canvas| canvas != actual) {
+                    return Err(MediaError::InvalidHeader);
                 }
+                dimensions = Some(actual);
+                still = true;
             }
             b"ANMF" => {
+                let Some(canvas) = dimensions.filter(|_| animated && size >= 16) else {
+                    return Err(MediaError::InvalidHeader);
+                };
+                validate_webp_frame(bytes, data_start, data_end, canvas)?;
                 frames = frames.checked_add(1).ok_or(MediaError::InvalidHeader)?;
             }
             _ => {}
@@ -825,14 +936,59 @@ fn webp_dimensions(bytes: &[u8]) -> Result<(ImageDimensions, u32), MediaError> {
             .checked_add(size & 1)
             .ok_or(MediaError::InvalidHeader)?;
     }
+    if index != bytes.len() {
+        return Err(MediaError::InvalidHeader);
+    }
     let dimensions = dimensions.ok_or(MediaError::InvalidHeader)?;
-    if !animated {
+    if !animated && still {
         frames = 1;
     }
     if frames == 0 {
         return Err(MediaError::InvalidHeader);
     }
     Ok((dimensions, frames))
+}
+
+fn validate_webp_frame(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    canvas: ImageDimensions,
+) -> Result<(), MediaError> {
+    let invalid = MediaError::InvalidHeader;
+    let x = u24_le(bytes, start).ok_or(invalid)? * 2;
+    let y = u24_le(bytes, start + 3).ok_or(invalid)? * 2;
+    let width = u24_le(bytes, start + 6).ok_or(invalid)? + 1;
+    let height = u24_le(bytes, start + 9).ok_or(invalid)? + 1;
+    if x + width > canvas.width() || y + height > canvas.height() {
+        return Err(invalid);
+    }
+    let mut index = start + 16;
+    let mut payload = None;
+    while index + 8 <= end {
+        let tag = &bytes[index..index + 4];
+        let length =
+            usize::try_from(le_u32(bytes, index + 4).ok_or(invalid)?).map_err(|_| invalid)?;
+        let data = index + 8;
+        index = data
+            .checked_add(length)
+            .and_then(|last| last.checked_add(length & 1))
+            .filter(|last| *last <= end)
+            .ok_or(invalid)?;
+        let dimensions = match tag {
+            b"VP8 " => webp_lossy_dimensions(bytes, data, length)?,
+            b"VP8L" => webp_lossless_dimensions(bytes, data, length)?,
+            _ => continue,
+        };
+        if payload.replace(dimensions).is_some() {
+            return Err(invalid);
+        }
+    }
+    if index == end && payload == Some(ImageDimensions::new(width, height)) {
+        Ok(())
+    } else {
+        Err(invalid)
+    }
 }
 
 fn webp_lossy_dimensions(

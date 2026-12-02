@@ -16,6 +16,10 @@ aline-source.workspace = true
 aline-app-core.workspace = true
 gpui.workspace = true
 usvg.workspace = true
+tiny_skia.workspace = true
+icu_normalizer.workspace = true
+unicase.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_macos.workspace = true
+rustix = { version = "=1.1.6", default-features = false, features = ["fs", "std"] }

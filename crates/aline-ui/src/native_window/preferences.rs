@@ -1,0 +1,1269 @@
+//! 窗口持有的全局设置覆盖，以及磁盘受检写入后的发布边界。
+
+use aline_app_core::{
+    HighlightModeChoice, HighlightThemeChoice, LanguagePreference, Locale, Section, Settings,
+    SettingsField, SettingsIssue, ThemeFamily, Translator,
+};
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Role, ScrollHandle, SharedString,
+    Stateful, Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
+};
+
+use super::settings_store::{
+    SettingsRead, SettingsStore, SettingsStoreError, SettingsWrite, StartupSettings,
+};
+use super::text_field::{TextField, TextFieldEvent};
+use super::theme_host::{ImportThemePackage, OpenThemeDirectory, RefreshThemes};
+use super::{FocusNext, FocusPrevious, NativeDocumentWindow, NativeWindowCopy, shell, tokens};
+
+mod appearance;
+mod information;
+
+pub(super) use information::{ShowAbout, ShowShortcuts, help_menu};
+
+gpui::actions!(m4_settings, [OpenPreferences, ClosePreferences]);
+
+pub(crate) struct Preferences {
+    settings: Settings,
+    system_locale: Locale,
+    startup_issues: Vec<SettingsIssue>,
+    language_fallback: bool,
+    store: Option<SettingsStore>,
+    baseline: Option<SettingsRead>,
+    task: Option<Task<()>>,
+    page: Option<SettingsPage>,
+    appearance_controls: appearance::AppearanceControls,
+}
+
+impl Preferences {
+    pub(crate) fn new(
+        startup: StartupSettings,
+        system_locale: Locale,
+        language_fallback: bool,
+    ) -> Self {
+        Self {
+            settings: startup.load.settings,
+            system_locale,
+            startup_issues: startup.load.issues,
+            language_fallback,
+            store: startup.store,
+            baseline: startup.baseline,
+            task: None,
+            page: None,
+            appearance_controls: appearance::AppearanceControls::new(),
+        }
+    }
+
+    pub(super) fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub(super) fn startup_notices<'a>(
+        &'a self,
+        translator: &'a Translator,
+    ) -> impl Iterator<Item = SharedString> + 'a {
+        let fallback = self.language_fallback
+            && self.settings.effective().general.language == LanguagePreference::FollowSystem;
+        let fallback = fallback.then(|| label(translator, "startup.language_fallback"));
+        let notices = self.startup_issues.iter().filter_map(move |&issue| {
+            crate::native::setting_notice(translator, issue)
+                .ok()
+                .map(SharedString::from)
+        });
+        fallback.into_iter().chain(notices)
+    }
+
+    pub(super) fn writing(&self) -> bool {
+        self.task.is_some()
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.page.is_some()
+    }
+}
+
+pub(super) fn label(translator: &Translator, key: &str) -> SharedString {
+    translator
+        .t(key)
+        .map(SharedString::from)
+        .unwrap_or_default()
+}
+
+struct SettingsPage {
+    focus: FocusHandle,
+    return_focus: FocusHandle,
+    sections: ScrollHandle,
+    active_section: PreferenceSection,
+    image_directory: Entity<TextField>,
+    image_directory_invalid: bool,
+    _image_directory_events: Subscription,
+    threshold: Entity<TextField>,
+    threshold_invalid: bool,
+    _threshold_events: Subscription,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreferenceSection {
+    General,
+    Appearance,
+    Editor,
+    Images,
+    Advanced,
+    Plugins,
+    Mermaid,
+    Export,
+    Math,
+    Highlight,
+}
+
+impl PreferenceSection {
+    fn visible(settings: &Settings) -> Vec<Self> {
+        let plugins = settings.effective().plugins;
+        [
+            Some(Self::General),
+            Some(Self::Appearance),
+            Some(Self::Editor),
+            Some(Self::Images),
+            Some(Self::Advanced),
+            Some(Self::Plugins),
+            plugins.mermaid.then_some(Self::Mermaid),
+            plugins.export.then_some(Self::Export),
+            plugins.math.then_some(Self::Math),
+            plugins.highlight.then_some(Self::Highlight),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    const fn title(self) -> &'static str {
+        match self {
+            Self::General => "settings.general",
+            Self::Appearance => "settings.appearance",
+            Self::Editor => "settings.editor",
+            Self::Images => "settings.images",
+            Self::Advanced => "settings.advanced",
+            Self::Plugins => "settings.plugins",
+            Self::Mermaid => "diagram.menu",
+            Self::Export => "export.menu",
+            Self::Math => "formula.menu",
+            Self::Highlight => "settings.highlight",
+        }
+    }
+}
+
+impl NativeDocumentWindow {
+    pub(super) fn open_preferences(
+        &mut self,
+        _: &OpenPreferences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preferences.is_open() {
+            return;
+        }
+        if self.has_unsettled_input()
+            || self
+                .state
+                .session()
+                .document()
+                .is_some_and(|document| document.core().composition().is_some())
+            || self
+                .find_panel
+                .as_ref()
+                .is_some_and(|(panel, _)| panel.read(cx).is_composing(cx))
+        {
+            self.state.feedback = Some("document.composition_pending");
+            cx.notify();
+            return;
+        }
+        let return_focus = window.focused(cx).unwrap_or_else(|| self.focus.clone());
+        let focus = cx.focus_handle().tab_stop(true);
+        focus.focus(window, cx);
+        let initial = self
+            .preferences
+            .settings
+            .effective()
+            .editor
+            .large_document_source_threshold_bytes;
+        let placeholder = label(&self.copy.translator, "settings.source_threshold");
+        let threshold = cx.new(|cx| {
+            TextField::new(
+                "source-threshold-input",
+                placeholder,
+                px(192.),
+                initial.to_string().into(),
+                cx,
+            )
+        });
+        let threshold_events =
+            cx.subscribe_in(
+                &threshold,
+                window,
+                |this, _, event, window, cx| match event {
+                    TextFieldEvent::Submit { .. } => this.submit_source_threshold(window, cx),
+                    TextFieldEvent::Changed => {
+                        if let Some(page) = &mut this.preferences.page {
+                            page.threshold_invalid = false;
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            );
+        let directory = self.preferences.settings.effective().images.directory;
+        let image_directory = cx.new(|cx| {
+            TextField::new(
+                "image-directory-input",
+                label(&self.copy.translator, "settings.image_directory"),
+                px(250.),
+                directory.into(),
+                cx,
+            )
+        });
+        let image_directory_events = cx.subscribe_in(
+            &image_directory,
+            window,
+            |this, _, event, window, cx| match event {
+                TextFieldEvent::Submit { .. } => this.submit_image_directory(window, cx),
+                TextFieldEvent::Changed => {
+                    if let Some(page) = &mut this.preferences.page {
+                        page.image_directory_invalid = false;
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+        self.preferences.page = Some(SettingsPage {
+            focus,
+            return_focus,
+            sections: ScrollHandle::new(),
+            active_section: PreferenceSection::General,
+            image_directory,
+            image_directory_invalid: false,
+            _image_directory_events: image_directory_events,
+            threshold,
+            threshold_invalid: false,
+            _threshold_events: threshold_events,
+        });
+        cx.notify();
+    }
+
+    fn close_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_pdf_margins(window, cx);
+        self.dismiss_formula_color(window, cx);
+        if let Some(page) = self.preferences.page.take() {
+            let focus = page.return_focus;
+            window.defer(cx, move |window, cx| focus.focus(window, cx));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn preferences_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        settings_button(
+            "open-preferences",
+            label(&self.copy.translator, "settings.menu"),
+            None,
+            cx.listener(|this, _, window, cx| {
+                this.open_preferences(&OpenPreferences, window, cx);
+            }),
+        )
+        .track_focus(&self.settings_button_focus)
+        .capture_any_mouse_down(cx.listener(|_, _, window, _| window.prevent_default()))
+        .into_any_element()
+    }
+
+    pub(super) fn render_preferences(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(preview) = self.render_theme_preview(cx) {
+            return preview;
+        }
+        let Some(page) = &self.preferences.page else {
+            return div().into_any_element();
+        };
+        let text = |key| label(&self.copy.translator, key);
+        let general = self.preferences.settings.effective().general;
+        let busy = self.preferences.task.is_some();
+        let rows = [
+            ("settings.language_system", LanguagePreference::FollowSystem),
+            ("settings.language_chinese", LanguagePreference::ZhCn),
+            ("settings.language_english", LanguagePreference::En),
+        ];
+        let sections = PreferenceSection::visible(&self.preferences.settings);
+        let current_section = page.active_section.title();
+        div()
+            .key_context("M4Preferences")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(tokens::SURFACE))
+            .text_color(rgb(tokens::TEXT))
+            .on_action(cx.listener(Self::show_about))
+            .on_action(cx.listener(Self::show_shortcuts))
+            .on_action(cx.listener(Self::follow_formula_surface))
+            .on_action(cx.listener(Self::transparent_formula))
+            .on_action(cx.listener(Self::edit_formula_color))
+            .on_action(cx.listener(Self::select_diagram_theme))
+            .on_action(cx.listener(Self::import_diagram_theme))
+            .on_action(cx.listener(Self::delete_diagram_theme))
+            .on_action(cx.listener(Self::change_pdf_setting))
+            .on_action(cx.listener(Self::edit_pdf_margins))
+            .on_action(cx.listener(Self::select_docx_typography))
+            .on_action(cx.listener(Self::select_docx_code_style))
+            .on_action(cx.listener(|this, _: &ClosePreferences, window, cx| {
+                if !this.dismiss_pdf_margins(window, cx) && !this.dismiss_formula_color(window, cx)
+                {
+                    this.close_preferences(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
+            .child(
+                shell::toolbar_row(&self.appearance)
+                    .child(
+                        settings_button(
+                            "close-preferences",
+                            text("settings.back"),
+                            None,
+                            cx.listener(|this, _, window, cx| this.close_preferences(window, cx)),
+                        )
+                        .track_focus(&page.focus),
+                    )
+                    .child(div().text_sm().child(text(current_section)))
+                    .child(div().flex_1())
+                    .child(settings_button(
+                        "settings-shortcuts",
+                        text("settings.shortcuts"),
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.show_shortcuts(&ShowShortcuts, window, cx)
+                        }),
+                    ))
+                    .child(settings_button(
+                        "settings-about",
+                        text("settings.about"),
+                        None,
+                        cx.listener(|this, _, window, cx| this.show_about(&ShowAbout, window, cx)),
+                    ))
+                    .when(busy, |row| row.child(text("settings.saving")))
+                    .when_some(self.state.feedback, |row, key| {
+                        row.when(
+                            key == "settings.save_failed" || key.starts_with("diagram."),
+                            |row| row.child(div().text_sm().child(text(key))),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(
+                        div()
+                            .flex_initial()
+                            .w(px(160.0))
+                            .border_r_1()
+                            .border_color(rgb(tokens::BORDER))
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .id("settings-navigation")
+                            .overflow_y_scroll()
+                            .children(sections.iter().copied().enumerate().flat_map(
+                                |(index, section)| {
+                                    let group = match index {
+                                        0 => Some("settings.application_group"),
+                                        6 => Some("settings.plugin_group"),
+                                        _ => None,
+                                    };
+                                    let key = section.title();
+                                    let heading = group.map(|key| {
+                                        div().text_sm().child(text(key)).into_any_element()
+                                    });
+                                    let button = settings_button(
+                                        key,
+                                        text(key),
+                                        Some(page.active_section == section),
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(page) = &mut this.preferences.page {
+                                                page.active_section = section;
+                                                page.sections.scroll_to_top_of_item(index);
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .into_any_element();
+                                    heading.into_iter().chain([button])
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("settings-sections")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&page.sections)
+                            .on_scroll_wheel(cx.listener(move |_, _, window, cx| {
+                                let entity = cx.entity();
+                                window.defer(cx, move |_, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        if let Some(page) = &mut this.preferences.page {
+                                            let sections = PreferenceSection::visible(
+                                                &this.preferences.settings,
+                                            );
+                                            let section = sections
+                                                [page.sections.top_item().min(sections.len() - 1)];
+                                            if section != page.active_section {
+                                                page.active_section = section;
+                                                cx.notify();
+                                            }
+                                        }
+                                    });
+                                });
+                            }))
+                            .p_6()
+                            .children(sections.into_iter().map(|section| {
+                                match section {
+                                    PreferenceSection::General => div()
+                                        .child(div().text_xl().child(text("settings.general")))
+                                        .child(
+                                            div().mt_5().text_sm().child(text("settings.language")),
+                                        )
+                                        .child(div().mt_2().flex().flex_wrap().gap_2().children(
+                                            rows.into_iter().map(|(key, choice)| {
+                                                settings_button(
+                                                    key,
+                                                    text(key),
+                                                    Some(choice == general.language),
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        let mut candidate =
+                                                            this.preferences.settings.clone();
+                                                        candidate.general.language = Some(choice);
+                                                        this.save_preferences(
+                                                            candidate, window, cx,
+                                                        );
+                                                    }),
+                                                )
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .mt_5()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .child(text("settings.autosave")),
+                                                )
+                                                .child(settings_button(
+                                                    "settings-autosave",
+                                                    text(if general.autosave {
+                                                        "settings.enabled"
+                                                    } else {
+                                                        "settings.disabled"
+                                                    }),
+                                                    Some(general.autosave),
+                                                    cx.listener(|this, _, window, cx| {
+                                                        let mut candidate =
+                                                            this.preferences.settings.clone();
+                                                        candidate.general.autosave = Some(
+                                                            !candidate.effective().general.autosave,
+                                                        );
+                                                        this.save_preferences(
+                                                            candidate, window, cx,
+                                                        );
+                                                    }),
+                                                )),
+                                        )
+                                        .child(div().mt_5().child(settings_button(
+                                            "settings-reset-general",
+                                            text("settings.reset_general"),
+                                            None,
+                                            cx.listener(|this, _, window, cx| {
+                                                let mut candidate =
+                                                    this.preferences.settings.clone();
+                                                candidate.general = Default::default();
+                                                this.save_preferences(candidate, window, cx);
+                                            }),
+                                        )))
+                                        .into_any_element(),
+                                    PreferenceSection::Appearance => {
+                                        self.render_appearance_settings(cx)
+                                    }
+                                    PreferenceSection::Editor => {
+                                        self.render_source_threshold(page, cx)
+                                    }
+                                    PreferenceSection::Images => {
+                                        self.render_image_directory(page, cx)
+                                    }
+                                    PreferenceSection::Advanced => {
+                                        section_panel(text("settings.advanced"))
+                                            .child(text("settings.no_advanced_options"))
+                                            .into_any_element()
+                                    }
+                                    PreferenceSection::Plugins => {
+                                        self.render_plugin_preferences(cx)
+                                    }
+                                    PreferenceSection::Mermaid => {
+                                        self.render_diagram_preferences(cx)
+                                    }
+                                    PreferenceSection::Export => div()
+                                        .child(self.render_export_preferences(cx))
+                                        .children(self.render_pdf_margins(cx))
+                                        .into_any_element(),
+                                    PreferenceSection::Math => self.render_formula_preferences(cx),
+                                    PreferenceSection::Highlight => {
+                                        self.render_highlight_settings(cx)
+                                    }
+                                }
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_highlight_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let text = |key| label(&self.copy.translator, key);
+        let settings = self.preferences.settings.effective();
+        use HighlightThemeChoice::{Fixed, FollowApp};
+        let themes = [
+            ("settings.follow_app", FollowApp),
+            ("settings.github", Fixed(ThemeFamily::GitHub)),
+            ("settings.notion", Fixed(ThemeFamily::Notion)),
+            ("settings.vue", Fixed(ThemeFamily::Vue)),
+            ("settings.feishu", Fixed(ThemeFamily::Feishu)),
+        ];
+        let modes = [
+            ("settings.follow_app", HighlightModeChoice::FollowApp),
+            ("settings.light", HighlightModeChoice::Light),
+            ("settings.dark", HighlightModeChoice::Dark),
+            ("settings.sepia", HighlightModeChoice::Sepia),
+        ];
+        div()
+            .id("highlight-settings")
+            .mt_6()
+            .pt_5()
+            .border_t_1()
+            .border_color(rgb(tokens::BORDER))
+            .child(div().text_xl().child(text("settings.highlight")))
+            .child(
+                div()
+                    .child(
+                        div()
+                            .mt_3()
+                            .text_sm()
+                            .child(text("settings.highlight_theme")),
+                    )
+                    .child(
+                        div()
+                            .id("highlight-themes")
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(themes.into_iter().map(|(key, choice)| {
+                                settings_button(
+                                    key,
+                                    text(key),
+                                    Some(
+                                        self.preferences
+                                            .settings()
+                                            .highlight
+                                            .installed_theme
+                                            .is_none()
+                                            && choice == settings.highlight.code_theme,
+                                    ),
+                                    cx.listener(move |this, _, window, cx| {
+                                        let mut candidate = this.preferences.settings.clone();
+                                        candidate.highlight.code_theme = Some(choice);
+                                        candidate.highlight.installed_theme = None;
+                                        this.save_preferences(candidate, window, cx);
+                                    }),
+                                )
+                            }))
+                            .children(self.themes.installed_packages().map(|package| {
+                                let manifest = package.manifest();
+                                let id = manifest.id().to_owned();
+                                let selected = self
+                                    .preferences
+                                    .settings()
+                                    .highlight
+                                    .installed_theme
+                                    .as_ref()
+                                    .is_some_and(|selection| selection.id() == id);
+                                settings_button(
+                                    "fixed-installed-code",
+                                    SharedString::from(manifest.name().to_owned()),
+                                    Some(selected),
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.select_installed_code_theme(&id, window, cx);
+                                    }),
+                                )
+                                .id(SharedString::from(manifest.id().to_owned()))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .mt_3()
+                            .text_sm()
+                            .child(text("settings.highlight_mode")),
+                    )
+                    .child(
+                        div()
+                            .id("highlight-modes")
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(modes.into_iter().map(|(key, choice)| {
+                                settings_button(
+                                    key,
+                                    text(key),
+                                    Some(choice == settings.highlight.code_mode),
+                                    cx.listener(move |this, _, window, cx| {
+                                        let mut candidate = this.preferences.settings.clone();
+                                        candidate.highlight.code_mode = Some(choice);
+                                        this.save_preferences(candidate, window, cx);
+                                    }),
+                                )
+                            })),
+                    ),
+            )
+            .child(self.reset_button(Section::Highlight, cx))
+            .into_any_element()
+    }
+
+    fn render_theme_tools(&self, cx: &mut Context<Self>) -> AnyElement {
+        let text = |key| label(&self.copy.translator, key);
+        div()
+            .mt_6()
+            .pt_5()
+            .border_t_1()
+            .border_color(rgb(tokens::BORDER))
+            .child(div().text_xl().child(text("theme.menu")))
+            .child(
+                div()
+                    .mt_2()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(settings_button(
+                        "settings-import-theme",
+                        text("theme.import_package"),
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.import_theme_package(&ImportThemePackage, window, cx);
+                        }),
+                    ))
+                    .child(settings_button(
+                        "settings-open-theme-folder",
+                        text("theme.open_directory"),
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.open_theme_directory(&OpenThemeDirectory, window, cx);
+                        }),
+                    ))
+                    .child(settings_button(
+                        "settings-refresh-themes",
+                        text("theme.refresh"),
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.refresh_themes(&RefreshThemes, window, cx);
+                        }),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn theme_notice(&self) -> Option<AnyElement> {
+        let key = self
+            .state
+            .feedback
+            .filter(|key| key.starts_with("theme."))?;
+        let message = label(&self.copy.translator, key);
+        Some(div().mt_3().text_sm().child(message).into_any_element())
+    }
+
+    fn render_source_threshold(&self, page: &SettingsPage, cx: &mut Context<Self>) -> AnyElement {
+        let text = |key| label(&self.copy.translator, key);
+        let editor = self.preferences.settings.effective().editor;
+        div()
+            .mt_6()
+            .pt_5()
+            .border_t_1()
+            .border_color(rgb(tokens::BORDER))
+            .child(div().text_xl().child(text("settings.editor")))
+            .child(self.setting_switch(
+                "settings.body_wrap",
+                editor.body_wrap,
+                SettingsField::BodyWrap,
+                cx,
+            ))
+            .child(self.setting_switch(
+                "settings.source_wrap",
+                editor.source_wrap,
+                SettingsField::SourceWrap,
+                cx,
+            ))
+            .child(self.setting_switch(
+                "settings.code_wrap",
+                editor.code_wrap,
+                SettingsField::CodeWrap,
+                cx,
+            ))
+            .child(
+                div()
+                    .mt_3()
+                    .text_sm()
+                    .child(text("settings.source_threshold")),
+            )
+            .child(
+                div()
+                    .mt_2()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(page.threshold.clone())
+                    .child(settings_button(
+                        "settings-apply-source-threshold",
+                        text("settings.apply_threshold"),
+                        None,
+                        cx.listener(|this, _, window, cx| this.submit_source_threshold(window, cx)),
+                    )),
+            )
+            .child(self.reset_button(Section::Editor, cx))
+            .when(page.threshold_invalid, |row| {
+                row.child(
+                    div()
+                        .mt_2()
+                        .text_sm()
+                        .text_color(rgb(tokens::ALERT_CAUTION))
+                        .child(text("settings.invalid_threshold")),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn submit_source_threshold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = &mut self.preferences.page else {
+            return;
+        };
+        let field = page.threshold.read(cx);
+        if field.is_composing() {
+            return;
+        }
+        let Ok(bytes) = field.committed().trim().parse::<u64>() else {
+            page.threshold_invalid = true;
+            cx.notify();
+            return;
+        };
+        if i64::try_from(bytes).is_err() {
+            page.threshold_invalid = true;
+            cx.notify();
+            return;
+        }
+        let mut candidate = self.preferences.settings.clone();
+        candidate.editor.large_document_source_threshold_bytes = Some(bytes);
+        self.save_preferences(candidate, window, cx);
+    }
+
+    fn refresh_source_threshold_field(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &mut self.preferences.page else {
+            return;
+        };
+        let bytes = self
+            .preferences
+            .settings
+            .effective()
+            .editor
+            .large_document_source_threshold_bytes;
+        page.threshold_invalid = false;
+        page.threshold.update(cx, |field, cx| {
+            field.set_value(bytes.to_string().into(), cx)
+        });
+        cx.notify();
+    }
+
+    fn render_plugin_preferences(&self, cx: &mut Context<Self>) -> AnyElement {
+        let overrides = self.preferences.settings.effective().plugins;
+        section_panel(label(&self.copy.translator, "settings.plugins"))
+            .children(
+                [
+                    (
+                        "settings.plugin_mermaid",
+                        overrides.mermaid,
+                        SettingsField::MermaidEnabled,
+                    ),
+                    (
+                        "settings.plugin_table",
+                        overrides.table,
+                        SettingsField::TableEnabled,
+                    ),
+                    (
+                        "settings.plugin_export",
+                        overrides.export,
+                        SettingsField::ExportEnabled,
+                    ),
+                    (
+                        "settings.plugin_math",
+                        overrides.math,
+                        SettingsField::MathEnabled,
+                    ),
+                    (
+                        "settings.plugin_highlight",
+                        overrides.highlight,
+                        SettingsField::HighlightEnabled,
+                    ),
+                    (
+                        "settings.plugin_image_preview",
+                        overrides.image_preview,
+                        SettingsField::ImagePreviewEnabled,
+                    ),
+                ]
+                .map(|(key, enabled, field)| self.setting_switch(key, enabled, field, cx)),
+            )
+            .child(self.reset_button(Section::Plugins, cx))
+            .into_any_element()
+    }
+
+    fn render_formula_preferences(&self, cx: &mut Context<Self>) -> AnyElement {
+        let translator = &self.copy.translator;
+        section_panel(label(translator, "formula.menu"))
+            .child(action_choices(self.formula_settings.options(translator)))
+            .children(self.render_formula_color(cx))
+            .child(self.reset_button(Section::Formula, cx))
+            .into_any_element()
+    }
+
+    fn render_diagram_preferences(&self, cx: &mut Context<Self>) -> AnyElement {
+        let translator = &self.copy.translator;
+        section_panel(label(translator, "diagram.menu"))
+            .child(action_choices(self.diagram_settings.options(translator)))
+            .child(self.reset_button(Section::Diagram, cx))
+            .into_any_element()
+    }
+
+    pub(super) fn reset_button(&self, section: Section, cx: &mut Context<Self>) -> AnyElement {
+        settings_button(
+            "reset-settings-section",
+            label(&self.copy.translator, "settings.reset_section"),
+            None,
+            cx.listener(move |this, _, window, cx| {
+                let mut candidate = this.preferences.settings.clone();
+                candidate.reset_section(section);
+                if candidate == this.preferences.settings {
+                    match section {
+                        Section::Editor => this.refresh_source_threshold_field(cx),
+                        Section::Images => this.refresh_image_directory_field(cx),
+                        _ => {}
+                    }
+                }
+                this.save_preferences(candidate, window, cx);
+            }),
+        )
+        .mt_4()
+        .into_any_element()
+    }
+
+    fn setting_switch(
+        &self,
+        key: &'static str,
+        enabled: bool,
+        field: SettingsField,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let translator = &self.copy.translator;
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .mt_2()
+            .child(label(translator, key))
+            .child(
+                settings_button(
+                    key,
+                    label(
+                        translator,
+                        if enabled {
+                            "settings.enabled"
+                        } else {
+                            "settings.disabled"
+                        },
+                    ),
+                    Some(enabled),
+                    cx.listener(move |this, _, window, cx| {
+                        let mut candidate = this.preferences.settings.clone();
+                        let value = Some(!enabled);
+                        match field {
+                            SettingsField::BodyWrap => candidate.editor.body_wrap = value,
+                            SettingsField::SourceWrap => candidate.editor.source_wrap = value,
+                            SettingsField::CodeWrap => candidate.editor.code_wrap = value,
+                            SettingsField::MermaidEnabled => candidate.plugins.mermaid = value,
+                            SettingsField::TableEnabled => candidate.plugins.table = value,
+                            SettingsField::ExportEnabled => candidate.plugins.export = value,
+                            SettingsField::MathEnabled => candidate.plugins.math = value,
+                            SettingsField::HighlightEnabled => candidate.plugins.highlight = value,
+                            SettingsField::ImagePreviewEnabled => {
+                                candidate.plugins.image_preview = value
+                            }
+                            _ => return,
+                        }
+                        this.save_preferences(candidate, window, cx);
+                    }),
+                )
+                .aria_label(label(translator, key)),
+            )
+            .into_any_element()
+    }
+
+    fn render_image_directory(&self, page: &SettingsPage, cx: &mut Context<Self>) -> AnyElement {
+        let text = |key| label(&self.copy.translator, key);
+        section_panel(text("settings.images"))
+            .child(div().text_sm().child(text("settings.image_directory")))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(page.image_directory.clone())
+                    .child(settings_button(
+                        "apply-image-directory",
+                        text("settings.apply"),
+                        None,
+                        cx.listener(|this, _, window, cx| this.submit_image_directory(window, cx)),
+                    )),
+            )
+            .when(page.image_directory_invalid, |row| {
+                row.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(tokens::ALERT_CAUTION))
+                        .child(text("settings.invalid_image_directory")),
+                )
+            })
+            .child(self.reset_button(Section::Images, cx))
+            .into_any_element()
+    }
+
+    fn submit_image_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = &mut self.preferences.page else {
+            return;
+        };
+        let field = page.image_directory.read(cx);
+        if field.is_composing() {
+            return;
+        }
+        let directory = field.committed().to_string();
+        if image_settings(&directory).is_none() {
+            page.image_directory_invalid = true;
+            cx.notify();
+            return;
+        }
+        let mut candidate = self.preferences.settings.clone();
+        candidate.images.directory = Some(directory);
+        self.save_preferences(candidate, window, cx);
+    }
+
+    fn refresh_image_directory_field(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &mut self.preferences.page else {
+            return;
+        };
+        let directory = self.preferences.settings.effective().images.directory;
+        page.image_directory_invalid = false;
+        page.image_directory
+            .update(cx, |field, cx| field.set_value(directory.into(), cx));
+    }
+
+    pub(super) fn save_preferences(
+        &mut self,
+        candidate: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preferences.task.is_some() || self.preferences.settings == candidate {
+            return;
+        }
+        let locale = crate::native::startup_locale(
+            candidate.effective().general.language,
+            self.preferences.system_locale,
+            false,
+        )
+        .0;
+        let copy = if locale == self.copy.translator.locale() {
+            None
+        } else {
+            let Ok(copy) = Translator::embedded(locale)
+                .map_err(|error| error.to_string())
+                .and_then(NativeWindowCopy::new)
+            else {
+                self.setting_write_failed(cx);
+                return;
+            };
+            Some(copy)
+        };
+        let Some(store) = self.preferences.store.take() else {
+            self.setting_write_failed(cx);
+            return;
+        };
+        let baseline = self.preferences.baseline.take();
+        let current = self.preferences.settings.clone();
+        let worker = cx.background_executor().spawn(async move {
+            let baseline = baseline.or_else(|| matching_baseline(&store, &current, &candidate));
+            let result = baseline
+                .as_ref()
+                .map(|baseline| store.save(baseline, &candidate));
+            let baseline = match result {
+                Some(
+                    Ok(SettingsWrite::PublishedUncertain) | Err(SettingsStoreError::TargetChanged),
+                ) => None,
+                _ => baseline,
+            };
+            (store, baseline, candidate, result)
+        });
+        self.preferences.task = Some(cx.spawn_in(window, async move |weak, cx| {
+            let (store, baseline, candidate, result) = worker.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.preferences.task = None;
+                this.preferences.store = Some(store);
+                match result {
+                    Some(Ok(SettingsWrite::Saved(saved))) => {
+                        this.preferences.baseline = Some(*saved);
+                        this.publish_preferences(candidate, copy, window, cx);
+                        if this.state.feedback == Some("settings.save_failed") {
+                            this.state.feedback = None;
+                        }
+                    }
+                    _ => {
+                        this.preferences.baseline = baseline;
+                        this.setting_write_failed(cx);
+                    }
+                }
+                this.update_menu(cx);
+                this.persist_theme_reselections(window, cx);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn publish_preferences(
+        &mut self,
+        candidate: Settings,
+        copy: Option<NativeWindowCopy>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let threshold_changed = self
+            .preferences
+            .settings
+            .editor
+            .large_document_source_threshold_bytes
+            != candidate.editor.large_document_source_threshold_bytes;
+        let theme_identity_changed = self.preferences.settings.appearance.installed_theme
+            != candidate.appearance.installed_theme
+            || self.preferences.settings.highlight.installed_theme
+                != candidate.highlight.installed_theme;
+        let previous_settings = std::mem::replace(&mut self.preferences.settings, candidate);
+        let previous = previous_settings.effective();
+        self.publish_theme_preferences(&previous_settings);
+        if threshold_changed {
+            self.state.set_large_document_source_threshold(
+                self.preferences
+                    .settings
+                    .effective()
+                    .editor
+                    .large_document_source_threshold_bytes,
+            );
+            self.refresh_source_threshold_field(cx);
+        }
+        let effective = self.preferences.settings.effective();
+        if effective.images != previous.images {
+            if let Some(settings) = image_settings(&effective.images.directory) {
+                let _ = self.state.session.configure_image_settings(settings);
+            }
+            self.refresh_image_directory_field(cx);
+        }
+        if theme_identity_changed
+            || effective.highlight != previous.highlight
+            || effective.appearance != previous.appearance
+        {
+            self.content_plugins.highlight = effective.highlight;
+            self.content_plugins.app_theme = effective.appearance.theme;
+            self.content_plugins.app_mode =
+                super::effective_content_mode(effective.appearance.mode, window.appearance());
+            self.plugins.advance_theme_generation();
+        }
+        self.document_export
+            .apply_preferences(self.preferences.settings.export);
+        self.formula_settings
+            .apply_preferences(self.preferences.settings.formula);
+        self.diagram_settings
+            .apply_preferences(&self.preferences.settings.diagram);
+        if effective.plugins != previous.plugins {
+            self.content_plugins.plugins = effective.plugins;
+            let generation = self
+                .plugins
+                .publish_enabled(crate::enabled_capabilities(effective.plugins));
+            if effective.plugins.image_preview != previous.plugins.image_preview {
+                self.apply_preview_enabled(effective.plugins.image_preview, generation, window, cx);
+            }
+            if previous.plugins.export && !effective.plugins.export {
+                self.cancel_export_wait(&super::document_export::CancelExportWait, window, cx);
+                self.invalidate_document_export();
+                self.dismiss_pdf_margins(window, cx);
+            }
+            if previous.plugins.math && !effective.plugins.math {
+                self.dismiss_formula_color(window, cx);
+            }
+            if let Some(page) = &mut self.preferences.page
+                && !PreferenceSection::visible(&self.preferences.settings)
+                    .contains(&page.active_section)
+            {
+                page.active_section = PreferenceSection::Plugins;
+                page.sections.scroll_to_top_of_item(5);
+                page.focus.focus(window, cx);
+            }
+        }
+        let autosave = effective.general.autosave;
+        if self.autosave_enabled != autosave {
+            self.autosave_enabled = autosave;
+            if autosave {
+                self.note_document_activity(window, cx);
+            } else {
+                self.autosave_task = None;
+                if let Some(document) = self.state.session.document_mut() {
+                    document.cancel_autosave();
+                }
+            }
+        }
+        if let Some(copy) = copy {
+            if let Some((panel, _)) = &self.find_panel {
+                panel.update(cx, |panel, cx| {
+                    panel.set_translator(copy.translator.clone(), cx)
+                });
+            }
+            if let Some(page) = &self.preferences.page {
+                let placeholder = label(&copy.translator, "settings.source_threshold");
+                page.threshold
+                    .update(cx, |field, cx| field.set_placeholder(placeholder, cx));
+                let placeholder = label(&copy.translator, "settings.image_directory");
+                page.image_directory
+                    .update(cx, |field, cx| field.set_placeholder(placeholder, cx));
+            }
+            self.copy = copy;
+            self.invalidate_statistics();
+            self.refresh_statistics(window, cx);
+        }
+    }
+
+    fn setting_write_failed(&mut self, cx: &mut Context<Self>) {
+        self.state.feedback = Some("settings.save_failed");
+        cx.notify();
+    }
+}
+
+/// 新操作可重新观察磁盘。外部写入的其它覆盖绝不被本会话旧快照覆盖。
+fn matching_baseline(
+    store: &SettingsStore,
+    current: &Settings,
+    candidate: &Settings,
+) -> Option<SettingsRead> {
+    let observed = store.load().ok()?;
+    let matches = observed.settings().map_or_else(
+        || *current == Settings::default(),
+        |load| load.issues.is_empty() && (&load.settings == current || &load.settings == candidate),
+    );
+    matches.then_some(observed)
+}
+
+pub(super) fn image_settings(directory: &str) -> Option<crate::document::ImageSettings> {
+    use crate::document::{ImageDirectory, ImageSettings};
+    let path = std::path::Path::new(directory);
+    let directory = if path.is_absolute() {
+        ImageDirectory::Absolute(path.to_path_buf())
+    } else {
+        ImageDirectory::Relative(directory.to_owned())
+    };
+    let settings = ImageSettings { directory };
+    settings.validate().ok()?;
+    Some(settings)
+}
+
+fn section_panel(title: SharedString) -> gpui::Div {
+    div()
+        .mt_6()
+        .pt_5()
+        .border_t_1()
+        .border_color(rgb(tokens::BORDER))
+        .child(div().text_xl().child(title))
+}
+
+pub(super) fn action_choices(items: Vec<gpui::MenuItem>) -> AnyElement {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .children(items.into_iter().enumerate().filter_map(|(index, item)| {
+            let gpui::MenuItem::Action {
+                name,
+                action,
+                checked,
+                disabled,
+                ..
+            } = item
+            else {
+                return None;
+            };
+            Some(
+                settings_button(
+                    "setting-action",
+                    name,
+                    Some(checked),
+                    move |_, window, cx| {
+                        if !disabled {
+                            window.dispatch_action(action.boxed_clone(), cx);
+                        }
+                    },
+                )
+                .id(index),
+            )
+        }))
+        .into_any_element()
+}
+
+pub(super) fn settings_button(
+    id: &'static str,
+    label: SharedString,
+    selected: Option<bool>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .focusable()
+        .tab_stop(true)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .when_some(selected, |button, selected| button.aria_selected(selected))
+        .flex()
+        .items_center()
+        .h(px(30.0))
+        .px_3()
+        .text_sm()
+        .border_1()
+        .border_color(rgba(tokens::TRANSPARENT_BORDER))
+        .rounded_md()
+        .cursor_pointer()
+        .hover(|style| style.bg(rgba(tokens::HOVER)))
+        .focus(|style| style.border_color(rgb(tokens::ACCENT)))
+        .when(selected == Some(true), |button| {
+            button
+                .bg(rgba(tokens::ACCENT_SOFT))
+                .text_color(rgb(tokens::ACCENT))
+        })
+        .on_click(on_click)
+        .child(label)
+}

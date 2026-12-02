@@ -136,6 +136,7 @@ impl ReadonlySession {
         let prepared = prepare(document, &parsed)?;
         document.parsed = parsed;
         document.parsed_identity = identity;
+        self.publish_parse_downgrades();
         Ok((Applied, Some(prepared)))
     }
 }
@@ -240,6 +241,98 @@ mod tests {
                 .document()
                 .is_some_and(ReadonlyDocument::is_parse_current)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn downgrade_summary_accepts_current_parse_and_ignores_late_results()
+    -> Result<(), Box<dyn Error>> {
+        use aline_markdown::DiagnosticKind::BudgetExceeded;
+
+        let mut session = open("# 标题\n\n正文", ParseBudget::m0().with_max_nodes(0))?;
+        assert_eq!(session.downgrade_categories(), &[BudgetExceeded]);
+        let late = session.begin_parse_refresh()?.run();
+
+        let document = session.document_mut().ok_or("应有已打开文档")?;
+        document.switch_mode(EditorMode::Source)?;
+        let identity = document.input_identity()?;
+        document.core.type_selection(&identity, "新", 1)?;
+        assert!(session.downgrade_categories().is_empty());
+        assert!(matches!(
+            session.accept_parse_refresh(late),
+            ParseRefreshDisposition::Stale
+        ));
+        assert!(session.downgrade_categories().is_empty());
+
+        refresh(&mut session)?;
+        assert_eq!(session.downgrade_categories(), &[BudgetExceeded]);
+        let document = session.document_mut().ok_or("应有已打开文档")?;
+        document.core.commit_open_block(2)?;
+        refresh(&mut session)?;
+        assert_eq!(session.downgrade_categories(), &[BudgetExceeded]);
+        // 关闭前撤回编辑，保留只读加载夹具的无写盘行为。
+        let document = session.document_mut().ok_or("应有已打开文档")?;
+        document.core.undo()?;
+        let late = session.begin_parse_refresh()?.run();
+        assert_eq!(
+            session.close_window(),
+            super::super::CloseDisposition::Closed
+        );
+        assert!(session.downgrade_categories().is_empty());
+        assert!(matches!(
+            session.accept_parse_refresh(late),
+            ParseRefreshDisposition::Stale
+        ));
+        assert!(session.downgrade_categories().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn downgrade_summary_uses_only_current_identity_and_bounds_distinct_categories()
+    -> Result<(), Box<dyn Error>> {
+        use aline_markdown::DiagnosticKind::{BudgetExceeded, RawFallback};
+
+        let session = open("正文", ParseBudget::m0())?;
+        let other = open("同版本的另一文档", ParseBudget::m0())?;
+        let document = session.document().ok_or("应有已打开文档")?;
+        let other_document = other.document().ok_or("应有第二个文档")?;
+        let mut summary =
+            super::super::DowngradeSummary::new(super::super::PARSE_DOWNGRADE_CAPACITY);
+        summary.publish_parse(
+            document.core(),
+            &document.parsed_identity,
+            [RawFallback, RawFallback, BudgetExceeded, RawFallback].into_iter(),
+        );
+        assert_eq!(
+            summary.categories(document.core()),
+            &[RawFallback, BudgetExceeded]
+        );
+        summary.publish_parse(
+            document.core(),
+            &other_document.parsed_identity,
+            [BudgetExceeded].into_iter(),
+        );
+        assert_eq!(
+            summary.categories(document.core()),
+            &[RawFallback, BudgetExceeded]
+        );
+        assert!(summary.categories(other_document.core()).is_empty());
+
+        let mut limited = super::super::DowngradeSummary::new(1);
+        limited.publish_parse(
+            document.core(),
+            &document.parsed_identity,
+            [RawFallback, RawFallback, BudgetExceeded].into_iter(),
+        );
+        assert_eq!(limited.categories(document.core()), &[RawFallback]);
+        limited.clear();
+        assert!(limited.categories(document.core()).is_empty());
+        summary.publish_parse(
+            document.core(),
+            &document.parsed_identity,
+            std::iter::empty(),
+        );
+        assert!(summary.categories(document.core()).is_empty());
         Ok(())
     }
 

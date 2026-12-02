@@ -12,6 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use aline_markdown::{BlockKind, CancelToken, ParseBudget, ParseConfig, Parsed, ProtectionKind};
 use aline_source::{AtomicFailureKind, IoBudget, SourceBaseline, StorageBudget};
 
+#[cfg(any(test, target_os = "macos"))]
+use super::diagnostics::{DowngradeSummary, PARSE_DOWNGRADE_CAPACITY};
 use super::doc_core::PreparedMigration;
 use super::persistence::{
     CloseBlocker, CloseStatus, ExternalApplyResult, ExternalCheckCommand, ExternalCheckCompletion,
@@ -32,12 +34,12 @@ use super::{
 use aline_buffer::{PatchBudget, ReloadOutcome, SrcSelection, TextSnapshot};
 use aline_edit::{
     EditBudget, EditCommand, EditContext, EditMode, EditRefusal, PlanOutcome, RereadFailure,
-    SourceEdit, plan_change,
+    SourceEdit, plan_change, validate_visual_insertion,
 };
 use aline_markdown::parse_with_cancel;
 use aline_source::Cancellation;
 
-#[cfg(test)]
+#[cfg(any(test, target_os = "macos"))]
 use super::ImageSettingsError;
 use super::persistence::WriteKind;
 use super::recovery::{MAX_RESOURCE_BYTES, MAX_RESOURCE_COUNT};
@@ -46,7 +48,7 @@ use super::{
     ImageSettings, MigrationCompletion, MigrationError, ResourceCatalog, ResourceCleanupJob,
     ResourceError, ResourceMigration, ResourceMigrationJob, TempResource, TempRoot, locator_spans,
 };
-use crate::media::sniff_format;
+use crate::media::{BODY_IMAGE_BUDGET, MediaError, probe_image};
 mod autosave;
 mod read;
 mod recovered;
@@ -262,6 +264,8 @@ pub(crate) enum ImageInsertError {
     UnsupportedFormat,
     /// 源字节超过插入上限。
     TooLarge,
+    /// 当前可视化选区触及保护内容。
+    Protected,
     /// 资产或临时资源写入失败；本次新建材料已撤回。
     Write,
     /// 引用提交被编辑协议拒绝；已写入材料已撤回。
@@ -438,6 +442,50 @@ impl ReadonlyDocument {
     pub const fn is_editable(&self) -> bool {
         self.editable
     }
+    /// 只解析当前文档已登记的临时定位值。Markdown 内容不能指定临时磁盘路径。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn temporary_image_path(&self, destination: &str) -> Option<PathBuf> {
+        let catalog = self.resources.as_ref()?;
+        let entry = catalog
+            .entries()
+            .iter()
+            .find(|entry| entry.locator == destination)?;
+        self.core
+            .resources()
+            .contains(&entry.reference)
+            .then(|| catalog.directory().join(&entry.file_name))
+    }
+
+    /// 只返回当前文档目录中、且已出现在冻结快照中的临时资源。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn export_temporary_images(
+        &self,
+        snapshot: &super::CurrentSnapshot,
+    ) -> std::collections::BTreeMap<String, PathBuf> {
+        self.resources
+            .as_ref()
+            .filter(|_| snapshot.document_id() == self.core.document_id())
+            .into_iter()
+            .flat_map(|catalog| {
+                catalog
+                    .entries()
+                    .iter()
+                    .filter(|entry| {
+                        snapshot
+                            .resources()
+                            .iter()
+                            .any(|reference| reference == &entry.reference)
+                    })
+                    .map(|entry| {
+                        (
+                            entry.locator.clone(),
+                            catalog.directory().join(&entry.file_name),
+                        )
+                    })
+            })
+            .collect()
+    }
+
     /// 冻结当前文档快照，使用本次打开时注入的文本预算。
     pub fn current_snapshot(&mut self) -> Result<super::CurrentSnapshot, DocError> {
         self.core.current_snapshot(self.limits.text())
@@ -481,17 +529,37 @@ impl ReadonlyDocument {
         if !self.editable {
             return Err(ImageInsertError::NotEditable);
         }
-        let Some(format) = sniff_format(bytes) else {
-            return Err(ImageInsertError::UnsupportedFormat);
-        };
         if bytes.len() > MAX_RESOURCE_BYTES
             || u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes
         {
             return Err(ImageInsertError::TooLarge);
         }
+        let format = probe_image(bytes, BODY_IMAGE_BUDGET)
+            .map_err(|error| match error {
+                MediaError::SourceTooLarge { .. }
+                | MediaError::PixelLimit { .. }
+                | MediaError::DecodedLimit { .. }
+                | MediaError::FrameLimit { .. } => ImageInsertError::TooLarge,
+                _ => ImageInsertError::UnsupportedFormat,
+            })?
+            .format;
         let identity = self
             .input_identity()
             .map_err(|_| ImageInsertError::Reference)?;
+        if self.core.composition().is_some() {
+            return Err(ImageInsertError::Reference);
+        }
+        let snapshot = self
+            .current_snapshot()
+            .map_err(|_| ImageInsertError::Reference)?;
+        let target = snapshot.selection().range();
+        self.validate_insertion_target(snapshot.text(), &target)
+            .map_err(|error| match error {
+                DocError::Edit(
+                    EditRefusal::ProtectedRange { .. } | EditRefusal::HtmlBoundary { .. },
+                ) => ImageInsertError::Protected,
+                _ => ImageInsertError::Reference,
+            })?;
         let extension = format.extension();
         let stem = image_stem(display_name);
         let alt = image_alt_text(&stem);
@@ -580,30 +648,19 @@ impl ReadonlyDocument {
         let snapshot = self.current_snapshot()?;
         let selection = snapshot.selection().clone();
         let source = snapshot.full_text(self.limits.text())?;
-        let parsed_local;
-        let parsed =
-            if self.is_parse_current() && self.parsed.snapshot().id() == snapshot.text().id() {
-                &self.parsed
-            } else {
-                let cancel = CancelToken::new();
-                match parse_with_cancel(
-                    snapshot.text(),
-                    self.parsed.config(),
-                    self.parse_budget,
-                    &cancel,
-                ) {
-                    Ok(parsed) => {
-                        parsed_local = parsed;
-                        &parsed_local
-                    }
-                    Err(_) => {
-                        return Err(DocError::Edit(EditRefusal::RereadFailed {
-                            reason: RereadFailure::Parse,
-                            cause: None,
-                        }));
-                    }
-                }
-            };
+        let range = snapshot
+            .text()
+            .src_range(edit.range().clone())
+            .map_err(DocError::Buffer)?;
+        let parsed = Self::parsed_for_insertion(
+            &self.parsed,
+            self.is_parse_current(),
+            self.parse_budget,
+            snapshot.text(),
+        )?;
+        if self.core.mode() == EditorMode::Visual {
+            validate_visual_insertion(&parsed, &range).map_err(DocError::Edit)?;
+        }
         // 结果长度按替换后的实际字节估算：先减被替换范围，再加替换文本。
         let output = source
             .len()
@@ -619,7 +676,7 @@ impl ReadonlyDocument {
         let context = EditContext::new(EditMode::Source);
         match plan_change(
             snapshot.text(),
-            parsed,
+            &parsed,
             &selection,
             &context,
             &command,
@@ -628,12 +685,48 @@ impl ReadonlyDocument {
             Ok(PlanOutcome::Changed(plan)) => {
                 let prepared = self
                     .core
-                    .prepare_migration_change(identity, parsed, &plan, now_millis)?;
+                    .prepare_migration_change(identity, &parsed, &plan, now_millis)?;
                 self.core.publish_migration_change_outcome(prepared)
             }
             Ok(PlanOutcome::Unchanged(_)) => Ok(CommitOutcome::Unchanged),
             Err(error) => Err(DocError::Edit(error)),
         }
+    }
+
+    fn validate_insertion_target(
+        &self,
+        snapshot: &TextSnapshot,
+        target: &aline_buffer::SrcRange,
+    ) -> Result<(), DocError> {
+        if self.core.mode() == EditorMode::Visual {
+            let parsed = Self::parsed_for_insertion(
+                &self.parsed,
+                self.is_parse_current(),
+                self.parse_budget,
+                snapshot,
+            )?;
+            validate_visual_insertion(&parsed, target).map_err(DocError::Edit)?;
+        }
+        Ok(())
+    }
+
+    fn parsed_for_insertion<'a>(
+        adopted: &'a Parsed,
+        adopted_current: bool,
+        budget: ParseBudget,
+        snapshot: &TextSnapshot,
+    ) -> Result<std::borrow::Cow<'a, Parsed>, DocError> {
+        if adopted_current && adopted.snapshot().id() == snapshot.id() {
+            return Ok(std::borrow::Cow::Borrowed(adopted));
+        }
+        parse_with_cancel(snapshot, adopted.config(), budget, &CancelToken::new())
+            .map(std::borrow::Cow::Owned)
+            .map_err(|_| {
+                DocError::Edit(EditRefusal::RereadFailed {
+                    reason: RereadFailure::Parse,
+                    cause: None,
+                })
+            })
     }
 
     /// 写入一条临时图片并登记到 `DocCore`，不插入 Markdown、不改选区与历史。
@@ -1114,7 +1207,6 @@ impl ReadonlyDocument {
                         &source,
                         &history,
                         directory,
-                        &self.image_settings,
                         self.limits.text(),
                     )
                 })
@@ -1372,7 +1464,6 @@ impl ReadonlyDocument {
                                         source,
                                         &history,
                                         directory,
-                                        &self.image_settings,
                                         self.limits.text(),
                                     )
                                 })
@@ -2470,6 +2561,8 @@ pub struct ReadonlySession {
     limits: ReadonlyOpenLimits,
     pending: Option<PendingOpen>,
     document: Option<ReadonlyDocument>,
+    #[cfg(any(test, target_os = "macos"))]
+    downgrades: DowngradeSummary,
     alive: bool,
     /// 下一次打开可编辑文档时注入的恢复配置；打开期间不可更改。
     recovery: Option<RecoveryConfig>,
@@ -2491,6 +2584,8 @@ impl ReadonlySession {
             limits,
             pending: None,
             document: None,
+            #[cfg(any(test, target_os = "macos"))]
+            downgrades: DowngradeSummary::new(PARSE_DOWNGRADE_CAPACITY),
             alive: true,
             recovery: None,
             retired_recoveries: Vec::new(),
@@ -2500,18 +2595,18 @@ impl ReadonlySession {
         }
     }
 
-    /// 测试专用：注入下一次打开使用的图片目录设置；文档打开期间拒绝更改。
-    #[cfg(test)]
+    /// 发布已验证的图片目录设置。在途迁移持有自己的配置快照。
+    #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn configure_image_settings(
         &mut self,
         settings: ImageSettings,
     ) -> Result<(), ImageSettingsError> {
-        if self.document.is_some() {
-            return Err(ImageSettingsError::DocumentOpen);
-        }
         settings
             .validate()
             .map_err(|_| ImageSettingsError::Invalid)?;
+        if let Some(document) = self.document.as_mut() {
+            document.image_settings = settings.clone();
+        }
         self.image_settings = settings;
         Ok(())
     }
@@ -2533,6 +2628,16 @@ impl ReadonlySession {
     pub fn document(&self) -> Option<&ReadonlyDocument> {
         self.document.as_ref()
     }
+
+    /// 返回当前文档工作版本已采纳的降级类别，供原生反馈消费。
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn downgrade_categories(&self) -> &[aline_markdown::DiagnosticKind] {
+        self.document
+            .as_ref()
+            .filter(|document| document.is_parse_current())
+            .map_or(&[], |document| self.downgrades.categories(&document.core))
+    }
+
     /// 借用当前 Ready 的受检导航/模式能力。
     pub fn document_mut(&mut self) -> Option<&mut ReadonlyDocument> {
         self.document.as_mut()
@@ -2693,7 +2798,7 @@ impl ReadonlySession {
                         self.retired_cleanups.push(job);
                     }
                 }
-                self.document = Some(document);
+                self.install_document(document);
                 Ok((OpenDisposition::Applied, Some(prepared)))
             }
             Err(OpenError::Cancelled) => Ok((OpenDisposition::Cancelled, None)),
@@ -2747,6 +2852,8 @@ impl ReadonlySession {
         };
         self.cancel_pending();
         self.document = None;
+        #[cfg(any(test, target_os = "macos"))]
+        self.downgrades.clear();
         Ok(close_value)
     }
 
@@ -2765,6 +2872,29 @@ impl ReadonlySession {
         self.alive = false;
         CloseDisposition::Closed
     }
+
+    fn install_document(&mut self, document: ReadonlyDocument) {
+        #[cfg(any(test, target_os = "macos"))]
+        self.downgrades.clear();
+        self.document = Some(document);
+        self.publish_parse_downgrades();
+    }
+
+    fn publish_parse_downgrades(&mut self) {
+        #[cfg(any(test, target_os = "macos"))]
+        if let Some(document) = self.document.as_ref() {
+            self.downgrades.publish_parse(
+                &document.core,
+                &document.parsed_identity,
+                document
+                    .parsed
+                    .diagnostics()
+                    .iter()
+                    .map(|diagnostic| diagnostic.kind()),
+            );
+        }
+    }
+
     fn cancel_pending(&mut self) {
         if let Some(pending) = self.pending.take() {
             pending.cancel.cancel();

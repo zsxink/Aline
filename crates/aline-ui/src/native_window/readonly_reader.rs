@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use aline_buffer::{Affinity, SrcOffset, SrcRange};
 use aline_markdown::{
@@ -17,19 +18,17 @@ use aline_markdown::{
 };
 use aline_plugin::{CodeSpan, HighlightOutcome};
 use gpui::{
-    AnyElement, App, Bounds, Div, Font, FontFallbacks, FontStyle, FontWeight, ImageSource,
-    ListAlignment, ListOffset, ListSizingBehavior, ListState, MouseButton, ObjectFit, Pixels,
-    Point, Role, SharedString, StrikethroughStyle, StyledText, TextAlign, TextRun, UnderlineStyle,
-    Window, canvas, div, fill, img, list, point, prelude::*, px, rgb, rgba, size,
+    AnyElement, App, Bounds, Div, Font, FontFallbacks, FontStyle, FontWeight, ListAlignment,
+    ListOffset, ListSizingBehavior, ListState, MouseButton, ObjectFit, Pixels, Point, Role,
+    SharedString, StrikethroughStyle, StyledText, TextAlign, TextRun, UnderlineStyle, Window,
+    canvas, div, fill, img, list, point, prelude::*, px, rgb, rgba, size,
 };
 
-use super::code_palette::CodePalette;
-use super::editable_input::InputRowLayout;
-use super::geometry::{
-    BODY_FONT_SIZE, BODY_LINE_HEIGHT, ContentMetrics, SCROLLBAR_WIDTH, content_metrics,
-};
+use super::asset_preview::{AssetPreview, InlineMathId, PreviewKey};
+use super::editable_input::{ContainerInput, InputRowLayout, SourceInputSite};
+use super::geometry::{ContentMetrics, SCROLLBAR_WIDTH, content_metrics};
 use super::readonly_content::{
-    Block, ContentLabel, ContentRow, GrayKind, Leaf, LeafKind, ListMarker, TableCell,
+    Block, ContentLabel, ContentRow, GrayKind, Leaf, LeafKind, ListMarker, TableCell, TableRow,
     footnote_definition_target, footnote_reference_target,
 };
 use super::readonly_hit::{HitError, HitTarget, PreparedLayout};
@@ -37,28 +36,24 @@ use super::readonly_layout::{
     LayoutCache, LayoutEnvironment, LayoutError, LayoutKey, LayoutToken, ReaderIndex, RestoreState,
     SourceAnchor,
 };
-use super::tokens;
-use crate::fonts::FontEnvironment;
+use super::theme_style::{NativeTheme, TextAppearance, TextRole, heading_key};
+use super::tokens::{self, CodePalette};
+
 use crate::{DocumentId, EditorMode, InputIdentity, ReadonlyDocument};
+
+mod inline_math;
 
 const MAX_ROWS: usize = 1_000_000;
 const MAX_ITEM_BYTES: usize = 64 * 1024;
 const HEIGHT_CACHE_CAPACITY: usize = 256;
 
 /// 代码字体；与源码视图使用同一族名。
+#[cfg(test)]
 const CODE_FONT: &str = "Menlo";
-
-/// 代码字号与行高（原型 `pre code` 13px / 1.6）。
-const CODE_FONT_SIZE: f32 = 13.0;
-const CODE_LINE_HEIGHT: f32 = 20.8;
 
 /// 代码块内边距（原型 `pre` 18px 20px）。
 const CODE_PADDING_X: f32 = 20.0;
 const CODE_PADDING_Y: f32 = 18.0;
-
-/// 表格字号与行高（原型 `.editor table` 14px / 1.65）。
-const TABLE_FONT_SIZE: f32 = 14.0;
-const TABLE_LINE_HEIGHT: f32 = 23.1;
 
 /// 表格单元格内边距（原型 `th, td` 9px 13px）。
 const CELL_PADDING_X: f32 = 13.0;
@@ -85,6 +80,9 @@ pub(super) struct ContentCopy {
     pub(super) front_matter: SharedString,
     pub(super) footnote: SharedString,
     pub(super) toc_empty: SharedString,
+    code_language: SharedString,
+    plain_code: SharedString,
+    copy_code: [SharedString; 3],
     alerts: [SharedString; 5],
 }
 
@@ -94,12 +92,18 @@ impl ContentCopy {
         front_matter: SharedString,
         footnote: SharedString,
         toc_empty: SharedString,
+        code_language: SharedString,
+        plain_code: SharedString,
+        copy_code: [SharedString; 3],
         alerts: [SharedString; 5],
     ) -> Self {
         Self {
             front_matter,
             footnote,
             toc_empty,
+            code_language,
+            plain_code,
+            copy_code,
             alerts,
         }
     }
@@ -125,6 +129,7 @@ struct RunBase {
     fallbacks: Option<FontFallbacks>,
     /// 行内代码片段的背景；`None` 时沿用内容主题代码表面。
     code_surface: Option<u32>,
+    theme: NativeTheme,
 }
 
 /// 行内样式叠加后的文本 run；`text` 是该行的完整绘制文字。
@@ -189,40 +194,68 @@ fn push_leaf(
     }
     let style = leaf.style;
     let weight = if style.bold {
-        FontWeight::BOLD
+        {
+            let configured = base
+                .theme
+                .content_weight(&["inline", "strong", "weight"], FontWeight::BOLD);
+            FontWeight(configured.0.max(base.weight.0))
+        }
     } else {
         base.weight
     };
     let italic = style.italic;
-    let family = if style.code || style.math {
-        SharedString::from(CODE_FONT)
-    } else {
-        base.family.clone()
-    };
-    let color = if style.link
-        || matches!(leaf.kind, LeafKind::FootnoteReference)
-        || matches!(leaf.kind, LeafKind::TaskMarker { .. })
-    {
-        tokens::ACCENT
+    let code = (style.code || style.math).then(|| base.theme.text(TextRole::Code).font);
+    let (family, fallbacks) = code.map_or_else(
+        || (base.family.clone(), base.fallbacks.clone()),
+        |font| (font.family, font.fallbacks),
+    );
+    let color = if style.link || matches!(leaf.kind, LeafKind::FootnoteReference) {
+        base.theme
+            .content(&["inline", "link", "color"], tokens::ACCENT)
+    } else if matches!(leaf.kind, LeafKind::TaskMarker { .. }) {
+        base.theme.content(&["task", "accent"], tokens::ACCENT)
     } else if style.math
         || style.image
         || matches!(
             leaf.kind,
-            LeafKind::Math | LeafKind::Image | LeafKind::Unsupported
+            LeafKind::InlineMath | LeafKind::DisplayMath | LeafKind::Image | LeafKind::Unsupported
         )
     {
-        tokens::SECONDARY
+        base.theme.content(&["colors", "muted"], tokens::SECONDARY)
+    } else if style.code {
+        base.theme
+            .content(&["inline", "codeSpan", "color"], base.color)
+    } else if style.bold {
+        base.theme
+            .content(&["inline", "strong", "color"], base.color)
+    } else if style.italic {
+        base.theme
+            .content(&["inline", "emphasis", "color"], base.color)
+    } else if style.strike {
+        base.theme
+            .content(&["inline", "strike", "color"], base.color)
     } else {
         base.color
     };
     let background = if style.mark {
         Some(rgb(tokens::MARK_SURFACE).into())
     } else if style.code {
-        Some(rgb(base.code_surface.unwrap_or(tokens::CODE_SURFACE)).into())
+        Some(
+            rgb(base.code_surface.unwrap_or_else(|| {
+                base.theme
+                    .content(&["inline", "codeSpan", "background"], tokens::CODE_SURFACE)
+            }))
+            .into(),
+        )
     } else {
         None
     };
-    let underline = (style.link || style.underline).then_some(UnderlineStyle {
+    let underline = (style.underline
+        || style.link
+            && base
+                .theme
+                .content_flag(&["inline", "link", "underline"], true))
+    .then_some(UnderlineStyle {
         thickness: px(1.0),
         color: None,
         wavy: false,
@@ -235,7 +268,7 @@ fn push_leaf(
         len: slice.len(),
         font: Font {
             family,
-            fallbacks: base.fallbacks.clone(),
+            fallbacks,
             weight,
             style: if italic {
                 FontStyle::Italic
@@ -345,13 +378,13 @@ fn push_run(runs: &mut Vec<TextRun>, piece: TextRun) {
 #[derive(Clone, Copy, Default)]
 pub(super) struct ReaderPluginState {
     /// 高亮调色板；`None` 表示高亮关闭，代码块回退内容主题。
-    pub(super) code_palette: Option<&'static CodePalette>,
+    pub(super) code_palette: Option<CodePalette>,
     /// 表格增强开关；关闭只移除悬停插入按钮。
     pub(super) table_enhancements: bool,
 }
 
 /// 标题字号与行高（原型 `.editor h1..h6`，行高 1.35）。
-fn heading_metrics(level: u8) -> (f32, f32) {
+pub(super) fn heading_metrics(level: u8) -> (f32, f32) {
     match level {
         1 => (32.0, 43.2),
         2 => (24.0, 32.4),
@@ -451,11 +484,95 @@ fn gutter_width(text: &str) -> f32 {
     GUTTER_DIGIT_WIDTH * digits as f32 + GUTTER_GAP + 4.0
 }
 
+/// 子文本保持实际布局宽度，横滚不修改逻辑行或绘制映射。
+pub(super) fn wrapping_text(
+    id: &'static str,
+    text: AnyElement,
+    wrap: bool,
+    layout: PreparedLayout,
+    bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+) -> gpui::Stateful<gpui::Div> {
+    let text = div()
+        .child(text)
+        .on_children_prepainted(move |actual, _, _| {
+            layout.mark_prepainted();
+            bounds.set(actual.first().copied());
+        });
+    let container = div().id(id).flex_1().min_w_0();
+    if wrap {
+        container.whitespace_normal().child(text)
+    } else {
+        container
+            .flex()
+            .items_start()
+            .whitespace_nowrap()
+            .child(text.flex_none())
+            .overflow_x_scroll()
+            .restrict_scroll_to_axis()
+    }
+}
+
+/// 每个逻辑行号锚定实际代码布局中的首个字形，软换行不重复编号。
+fn wrapped_numbers(
+    starts: Vec<(usize, usize)>,
+    layout: PreparedLayout,
+    appearance: TextAppearance,
+    color: u32,
+) -> impl IntoElement {
+    canvas(
+        move |_, _, _| (),
+        move |bounds, (), window, cx| {
+            for (drawn_byte, number) in &starts {
+                let Ok(Some(position)) = layout.position_for_index(*drawn_byte) else {
+                    continue;
+                };
+                let text = SharedString::from(number.to_string());
+                let shaped = window.text_system().shape_line(
+                    text.clone(),
+                    px(appearance.size),
+                    &[TextRun {
+                        len: text.len(),
+                        font: appearance.font.clone(),
+                        color: rgb(color).into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }],
+                    None,
+                );
+                let origin = point(bounds.right() - px(GUTTER_GAP) - shaped.width, position.y);
+                let _ = shaped.paint(
+                    origin,
+                    px(appearance.height),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 fn table_align(align: TableAlignment) -> TextAlign {
     match align {
         TableAlignment::None | TableAlignment::Left => TextAlign::Left,
         TableAlignment::Center => TextAlign::Center,
         TableAlignment::Right => TextAlign::Right,
+    }
+}
+
+fn alert_key(kind: AlertKind) -> &'static str {
+    match kind {
+        AlertKind::Note => "note",
+        AlertKind::Tip => "tip",
+        AlertKind::Important => "important",
+        AlertKind::Warning => "warning",
+        AlertKind::Caution => "caution",
     }
 }
 
@@ -502,10 +619,10 @@ impl RowGeometry {
         }
     }
 
-    fn matches(&self, document: &ReadonlyDocument) -> bool {
+    fn matches_viewport_anchor(&self, document: &ReadonlyDocument) -> bool {
         match self {
             Self::Reading(_, _) => true,
-            Self::Input(input) => input.matches(document),
+            Self::Input(input) => input.matches_viewport_anchor(document),
         }
     }
 
@@ -542,6 +659,7 @@ type NavigateCallback = dyn Fn(SourceNavigationTarget, &mut Window, &mut App);
 pub(super) enum ContextTarget {
     /// 正文文字；菜单提供新增链接与插入图片。
     Text,
+    Diagram(PreviewKey),
     /// 正文图片；携带引用目标原文。
     Image(SharedString),
 }
@@ -626,6 +744,8 @@ pub(super) struct ReaderSurface {
     generation: u64,
     index: ReaderIndex,
     list: ListState,
+    /// 需要用同一个输入区显示的阅读行；列表只保留这组的首行。
+    folded_rows: Option<Range<usize>>,
     mode: EditorMode,
     heights: Rc<RefCell<LayoutCache>>,
     rendered: Rc<Cell<usize>>,
@@ -633,9 +753,9 @@ pub(super) struct ReaderSurface {
     measured: Rc<RefCell<VecDeque<MeasuredRow>>>,
     restores: Rc<RefCell<RestoreState>>,
     metrics: Cell<ContentMetrics>,
-    font: Font,
+    theme: NativeTheme,
     /// 正文图片入口缓存；未注入预算时恒为空，只显示替代文字。
-    images: RefCell<super::body_image_cache::BodyImageCache>,
+    images: Rc<RefCell<super::body_image_cache::BodyImageCache>>,
     /// 代码块语法跨度，按块首源码偏移缓存；`None` 表示语言未知或解析失败。
     code_spans: RefCell<BTreeMap<usize, Option<Rc<Vec<CodeSpan>>>>>,
     alive: Rc<Cell<bool>>,
@@ -685,6 +805,7 @@ impl ReaderSurface {
             generation,
             index,
             list,
+            folded_rows: None,
             mode,
             heights: Rc::new(RefCell::new(LayoutCache::new(HEIGHT_CACHE_CAPACITY))),
             rendered: Rc::new(Cell::new(0)),
@@ -692,8 +813,10 @@ impl ReaderSurface {
             measured: Rc::new(RefCell::new(VecDeque::new())),
             restores,
             metrics: Cell::new(default_metrics()),
-            font: Font::default(),
-            images: RefCell::new(super::body_image_cache::BodyImageCache::new(media_budget)),
+            theme: NativeTheme::default(),
+            images: Rc::new(RefCell::new(super::body_image_cache::BodyImageCache::new(
+                media_budget,
+            ))),
             code_spans: RefCell::new(BTreeMap::new()),
             alive: Rc::new(Cell::new(true)),
             hint_width: Rc::new(Cell::new(None)),
@@ -705,19 +828,24 @@ impl ReaderSurface {
         document: &ReadonlyDocument,
         window: &Window,
         metrics: ContentMetrics,
-        font: &FontEnvironment,
+        theme: &NativeTheme,
     ) -> Result<bool, LayoutError> {
         self.index.check(document.parsed())?;
         self.metrics.set(metrics);
-        self.font = font.font();
+        self.theme = theme.clone();
         let mode = document.core().mode();
+        let appearance = self.theme.text(if mode == EditorMode::Source {
+            TextRole::Source
+        } else {
+            TextRole::Body
+        });
         let environment = LayoutEnvironment::new(
             metrics.text_width,
             window.scale_factor(),
-            font.generation(),
-            true,
-            BODY_FONT_SIZE,
-            BODY_LINE_HEIGHT,
+            theme.generation,
+            appearance.wrap,
+            appearance.size,
+            appearance.height,
         )?;
         let key = LayoutKey::new(document, mode, environment);
         let mut reset = false;
@@ -733,7 +861,11 @@ impl ReaderSurface {
             // 提示；该提示会被实际测量高度替换，且只影响像素跳转与滚动条比例。
             // 新阅读面已按初始模式构建列表，第一次校验布局键时无需重建。
             if has_layout || self.mode != mode {
-                self.list.reset(self.index.row_count(mode));
+                if self.mode != mode {
+                    self.folded_rows = None;
+                }
+                let count = self.index.row_count(mode);
+                self.list.reset(list_row(self.folded_rows.as_ref(), count));
             }
             if let Some(anchor) = anchor {
                 let target = self
@@ -744,7 +876,9 @@ impl ReaderSurface {
                     .borrow()
                     .token()
                     .ok_or(LayoutError::StaleInput)?;
-                self.restores.borrow_mut().begin(anchor, target, token)?;
+                let target = list_row(self.folded_rows.as_ref(), target);
+                let content = content_row(self.folded_rows.as_ref(), target);
+                self.restores.borrow_mut().begin(anchor, content, token)?;
                 self.list.scroll_to(ListOffset {
                     item_ix: target,
                     offset_in_item: px(0.0),
@@ -791,26 +925,58 @@ impl ReaderSurface {
     pub(super) fn schedule_height_hint(&self, window: &mut Window, cx: &mut App) {
         let list = self.list.clone();
         let alive = self.alive.clone();
+        let row_height = self.estimated_row_height();
+        let heights = self.heights.clone();
+        let token = heights.borrow().token();
         window.defer(cx, move |window, _| {
-            if alive.get() {
-                list.with_uniform_item_height(px(BODY_LINE_HEIGHT));
+            if alive.get() && heights.borrow().token() == token {
+                list.with_uniform_item_height(px(row_height));
                 window.refresh();
             }
         });
+    }
+    fn estimated_row_height(&self) -> f32 {
+        self.theme.text(self.normal_text_role()).height
+    }
+
+    fn normal_text_role(&self) -> TextRole {
+        if self.mode == EditorMode::Source {
+            TextRole::Source
+        } else {
+            TextRole::Body
+        }
+    }
+
+    pub(super) fn input_appearance(&self, row: usize, table_cell: bool) -> TextAppearance {
+        let role = if table_cell {
+            TextRole::Table
+        } else if self.mode == EditorMode::Visual {
+            self.index
+                .content_row(row)
+                .map_or(TextRole::Body, |content| {
+                    if matches!(content.block, Block::Code { .. }) {
+                        TextRole::Code
+                    } else {
+                        content.heading.map_or(TextRole::Body, TextRole::Heading)
+                    }
+                })
+        } else {
+            TextRole::Source
+        };
+        self.theme.text(role)
     }
     fn capture_viewport_anchor(
         &self,
         document: &ReadonlyDocument,
     ) -> Result<SourceAnchor, LayoutError> {
         let top = self.list.logical_scroll_top();
-        let row = top
-            .item_ix
+        let row = content_row(self.folded_rows.as_ref(), top.item_ix)
             .min(self.index.row_count(self.mode).saturating_sub(1));
         let token = self.heights.borrow().token();
         if let Some(measured) = self.measured.borrow().iter().rev().find(|measured| {
             measured.row == row
                 && Some(measured.token) == token
-                && measured.geometry.matches(document)
+                && measured.geometry.matches_viewport_anchor(document)
         }) {
             let viewport_top = self
                 .rail_bounds
@@ -894,7 +1060,7 @@ impl ReaderSurface {
             .row_for_anchor(document.parsed(), self.mode, &anchor)?;
         self.cancel_restore();
         self.list.scroll_to(ListOffset {
-            item_ix: row,
+            item_ix: list_row(self.folded_rows.as_ref(), row),
             offset_in_item: px(0.0),
         });
         #[cfg(debug_assertions)]
@@ -912,6 +1078,65 @@ impl ReaderSurface {
             .ok()
     }
 
+    /// 只在当前输入投影就绪后，用输入区替换容器的所有阅读行。
+    pub(super) fn prepare_container_input(
+        &mut self,
+        document: &mut ReadonlyDocument,
+        active: Option<&SourceInputSite>,
+    ) -> Option<ContainerInput> {
+        let input = ContainerInput::new(document, &self.index, active);
+        let next = input.as_ref().map(|input| input.rows.clone());
+        if self.folded_rows == next {
+            return input;
+        }
+        // 保留待恢复的源码位置。若视口顶部落在将被替换的容器内，改用输入区的
+        // 字形几何恢复原位置，避免点击较长列表的后部时跳回标记行。
+        let top = content_row(
+            self.folded_rows.as_ref(),
+            self.list.logical_scroll_top().item_ix,
+        );
+        let mut anchor = self.restores.borrow().pending().map(|target| target.anchor);
+        if anchor.is_none()
+            && document.is_parse_current()
+            && (next.as_ref().is_some_and(|rows| rows.contains(&top))
+                || self
+                    .folded_rows
+                    .as_ref()
+                    .is_some_and(|rows| rows.contains(&top)))
+        {
+            anchor = self.capture_viewport_anchor(document).ok();
+        }
+        self.cancel_restore();
+        let restore = anchor.zip(self.layout_token()).and_then(|(anchor, token)| {
+            let target = self
+                .index
+                .row_for_anchor(document.parsed(), self.mode, &anchor)
+                .ok()?;
+            let row = list_row(next.as_ref(), target);
+            self.restores
+                .borrow_mut()
+                .begin(anchor, content_row(next.as_ref(), row), token)
+                .ok()?;
+            Some(row)
+        });
+        if let Some(old) = self.folded_rows.take() {
+            self.list.splice(old.start..old.start + 1, old.len());
+        }
+        if let Some(rows) = &next {
+            self.list.splice(rows.clone(), 1);
+        }
+        self.folded_rows = next;
+        // 同一次开块或关块可能保持 Parsed 身份。清除旧行的几何，等待当前帧测量。
+        self.measured.borrow_mut().clear();
+        if let Some(row) = restore {
+            self.list.scroll_to(ListOffset {
+                item_ix: row,
+                offset_in_item: px(0.0),
+            });
+        }
+        input
+    }
+
     pub(super) fn wrap_input_row(
         &self,
         document: &ReadonlyDocument,
@@ -919,24 +1144,30 @@ impl ReaderSurface {
         input: AnyElement,
         geometry: InputRowLayout,
         on_context: Rc<ContextCallback>,
+        code: Option<(SharedString, AnyElement)>,
     ) -> AnyElement {
         let metrics = self.metrics.get();
         let last_row = self.index.row_count(self.mode).saturating_sub(1);
         let outer = div().w_full().flex().justify_center().child(
             div()
+                .relative()
                 .w_full()
                 .max_w(px(metrics.column_width))
                 .px(px(metrics.padding_x))
                 .pt(px(if row == 0 { metrics.padding_top } else { 0.0 }))
-                .pb(px(if row == last_row {
-                    metrics.padding_bottom
-                } else {
-                    0.0
-                }))
-                .font_family(CODE_FONT)
-                .text_size(px(BODY_FONT_SIZE))
-                .whitespace_normal()
-                .child(input),
+                .pb(px(
+                    if list_row(self.folded_rows.as_ref(), row)
+                        == list_row(self.folded_rows.as_ref(), last_row)
+                    {
+                        metrics.padding_bottom
+                    } else {
+                        0.0
+                    },
+                ))
+                .child(input)
+                .when_some(code, |row, (group, controls)| {
+                    row.group(group).child(controls)
+                }),
         );
         // 输入行使用自身的受检投影、实际文本布局及 bounds，不能把块内第 N 行
         // 的源码锚点按整个块首结算。旧输入身份或旧布局 token 不参与恢复。
@@ -974,6 +1205,115 @@ impl ReaderSurface {
         spans
     }
 
+    pub(super) fn top_content_row(&self) -> usize {
+        content_row(
+            self.folded_rows.as_ref(),
+            self.list.logical_scroll_top().item_ix,
+        )
+    }
+
+    pub(super) fn diagram_at(
+        &self,
+        document: &ReadonlyDocument,
+        src_off: usize,
+    ) -> Option<PreviewKey> {
+        let parsed = document.parsed();
+        let offset = parsed.snapshot().src_offset(src_off).ok()?;
+        let anchor = SourceAnchor::new(parsed, offset, Affinity::After, 0.).ok()?;
+        let row = self
+            .index
+            .row_for_anchor(parsed, EditorMode::Visual, &anchor)
+            .ok()?;
+        let content = self.index.content_row(row)?;
+        if matches!(&content.block, Block::Code { info, .. } if info.split_whitespace().next() == Some("mermaid"))
+        {
+            Some(PreviewKey::block(row))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn asset_renderer(
+        &self,
+        row: usize,
+        context: &super::asset_preview::PreviewContext,
+    ) -> Option<crate::render_worker::AssetRenderer> {
+        use crate::render_worker::AssetRenderer;
+        let content = self.index.content_row(row)?;
+        match &content.block {
+            Block::Code { info, .. } if info.split_whitespace().next() == Some("mermaid") => {
+                Some(context.mermaid())
+            }
+            Block::Text { leaves } if matches!(leaves.as_slice(), [leaf] if leaf.kind == LeafKind::DisplayMath) => {
+                Some(AssetRenderer::Formula)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn asset_source(
+        &self,
+        document: &ReadonlyDocument,
+        row: usize,
+        context: &super::asset_preview::PreviewContext,
+        maximum: u64,
+    ) -> Option<(crate::render_worker::AssetRenderer, Option<String>)> {
+        use crate::render_worker::AssetRenderer;
+        let renderer = self.asset_renderer(row, context)?;
+        let projection = self
+            .index
+            .projection(document.parsed(), EditorMode::Visual, row, MAX_ITEM_BYTES)
+            .ok()?;
+        let text = projection.drawn_text().trim();
+        let source = match renderer {
+            AssetRenderer::Formula | AssetRenderer::FormulaLightInk => {
+                text.strip_prefix("$$")?.strip_suffix("$$")?.trim()
+            }
+            AssetRenderer::Mermaid(_) => text,
+        };
+        let within_limit = u64::try_from(source.len()).is_ok_and(|length| length <= maximum);
+        Some((
+            renderer,
+            (within_limit && !source.is_empty()).then(|| source.to_owned()),
+        ))
+    }
+
+    pub(super) fn inline_formulas<'a>(
+        &'a self,
+        document: &'a ReadonlyDocument,
+        row: usize,
+    ) -> impl Iterator<Item = (PreviewKey, Option<&'a str>)> {
+        let (leaves, table_rows): (&[Leaf], &[TableRow]) =
+            match self.index.content_row(row).map(|content| &content.block) {
+                Some(Block::Text { leaves }) => (leaves, &[]),
+                Some(Block::Table {
+                    rows,
+                    truncated: false,
+                    ..
+                }) => (&[], rows),
+                _ => (&[], &[]),
+            };
+        let projection = document.parsed().projection();
+        leaves
+            .iter()
+            .chain(
+                table_rows
+                    .iter()
+                    .flat_map(|row| row.cells.iter())
+                    .flat_map(|cell| &cell.leaves),
+            )
+            .filter_map(move |leaf| {
+                let key = inline_math_key(projection, row, leaf)?;
+                let body = projection
+                    .drawn_text()
+                    .get(leaf.drawn.clone())?
+                    .strip_prefix('$')
+                    .and_then(|literal| literal.strip_suffix('$'))
+                    .map(str::trim);
+                Some((key, body.filter(|body| !body.is_empty())))
+            })
+    }
+
     #[expect(clippy::too_many_arguments, reason = "行渲染共享文档、文案和窗口回调")]
     pub(super) fn render_row(
         &self,
@@ -999,10 +1339,16 @@ impl ReaderSurface {
         ) + 'static,
         on_navigate: impl Fn(SourceNavigationTarget, &mut Window, &mut App) + 'static,
         on_context: Rc<ContextCallback>,
+        on_code: super::code_controls::CodeControls,
+        preview: Option<AnyElement>,
+        assets: &AssetPreview,
+        window: &Window,
+        cx: &App,
     ) -> AnyElement {
         self.rendered.set(self.rendered.get().saturating_add(1));
         if self.mode == EditorMode::Source {
-            return self.render_source_row(document, row, failure, on_hit, on_context);
+            return self
+                .render_source_row(document, row, failure, copy, on_hit, on_context, on_code);
         }
         self.render_visual_row(
             document,
@@ -1015,14 +1361,21 @@ impl ReaderSurface {
             Rc::new(on_hit),
             Rc::new(on_navigate),
             on_context,
+            on_code,
+            preview,
+            assets,
+            window,
+            cx,
         )
     }
 
+    #[expect(clippy::too_many_arguments, reason = "源码行共用命中与代码块操作回调")]
     fn render_source_row(
         &self,
         document: &mut ReadonlyDocument,
         row: usize,
         failure: SharedString,
+        copy: &ContentCopy,
         on_hit: impl Fn(
             &HitTarget,
             Result<Result<usize, usize>, HitError>,
@@ -1032,8 +1385,11 @@ impl ReaderSurface {
             &mut App,
         ) + 'static,
         on_context: Rc<ContextCallback>,
+        on_code: super::code_controls::CodeControls,
     ) -> AnyElement {
         let metrics = self.metrics.get();
+        let appearance = self.theme.text(TextRole::Source);
+        let caret_color = self.theme.content(&["colors", "caret"], tokens::LINK);
         let projection = self
             .index
             .projection(document.parsed(), self.mode, row, MAX_ITEM_BYTES);
@@ -1082,6 +1438,7 @@ impl ReaderSurface {
         let last_row = self.index.row_count(self.mode).saturating_sub(1);
         let element_id =
             SharedString::from(format!("reader-row-{}-{source_start}", self.generation));
+        let code_controls = self.source_code_controls(document, row, copy, on_code);
         let content = div()
             .relative()
             .w_full()
@@ -1093,24 +1450,26 @@ impl ReaderSurface {
             } else {
                 0.0
             }))
-            .min_h(px(BODY_LINE_HEIGHT))
-            .text_size(px(BODY_FONT_SIZE))
-            .line_height(px(BODY_LINE_HEIGHT))
-            .whitespace_normal()
-            .font_family(CODE_FONT)
-            .child(styled)
-            .on_children_prepainted(move |bounds, _, _| {
-                mark_prepared.mark_prepainted();
-                bounds_cell.set(bounds.first().copied());
-            })
+            .min_h(px(appearance.height))
+            .text_size(px(appearance.size))
+            .line_height(px(appearance.height))
+            .font(appearance.font.clone())
+            .text_color(rgb(appearance.color))
+            .child(wrapping_text(
+                "source-text-scroll",
+                styled.into_any_element(),
+                appearance.wrap,
+                mark_prepared,
+                bounds_cell,
+            ))
             .children(caret.map(|caret| {
                 canvas(
                     move |_, _, _| (),
                     move |_, (), window, _| {
                         if let Ok(Some(point)) = caret_prepared.position_for_index(caret) {
                             window.paint_quad(fill(
-                                Bounds::new(point, size(px(1.5), px(BODY_LINE_HEIGHT))),
-                                rgb(tokens::LINK),
+                                Bounds::new(point, size(px(1.5), px(appearance.height))),
+                                rgb(caret_color),
                             ));
                         }
                     },
@@ -1119,7 +1478,10 @@ impl ReaderSurface {
                 .top_0()
                 .left_0()
                 .size_full()
-            }));
+            }))
+            .when_some(code_controls, |row, (group, controls)| {
+                row.group(group).child(controls)
+            });
         let outer = div().w_full().flex().justify_center().child(content);
         let outer = self.measured_row(
             outer,
@@ -1158,6 +1520,68 @@ impl ReaderSurface {
             .into_any_element()
     }
 
+    /// 源码保持逐行原文，块首行复用可视化代码控件和正文投影。
+    pub(super) fn source_code_controls(
+        &self,
+        document: &mut ReadonlyDocument,
+        row: usize,
+        copy: &ContentCopy,
+        controls: super::code_controls::CodeControls,
+    ) -> Option<(SharedString, AnyElement)> {
+        if self.mode != EditorMode::Source {
+            return None;
+        }
+        let block_row = self.index.code_starting_on_source_row(row)?;
+        let content = self.index.content_row(block_row)?;
+        let Block::Code { info, .. } = &content.block else {
+            return None;
+        };
+        let projection = self
+            .index
+            .projection(
+                document.parsed(),
+                EditorMode::Visual,
+                block_row,
+                MAX_ITEM_BYTES,
+            )
+            .ok()?;
+        let target =
+            super::code_controls::LanguageTarget::new(document, content.source.clone(), info)?;
+        let editable = document.is_editable();
+        let group = SharedString::from(format!("source-code-{}-{row}", self.generation));
+        Some((
+            group.clone(),
+            div()
+                .absolute()
+                .right(px(6.))
+                .top(px(if row == 0 {
+                    self.metrics.get().padding_top
+                } else {
+                    1.
+                }))
+                .w(px(260.))
+                .h(px(self.theme.text(TextRole::Source).height))
+                .when(editable, |row| {
+                    row.child(super::code_controls::language_button(
+                        target.clone(),
+                        group.clone(),
+                        info,
+                        copy.code_language.clone(),
+                        copy.plain_code.clone(),
+                        controls.dispatch.clone(),
+                    ))
+                })
+                .child(super::code_controls::copy_button(
+                    target,
+                    group,
+                    SharedString::from(projection.drawn_text().to_owned()),
+                    &copy.copy_code,
+                    controls,
+                ))
+                .into_any_element(),
+        ))
+    }
+
     /// 解析本行图片叶子；未注入预算时返回空，行内只保留替代文字。
     ///
     /// 返回引用目标原文与已通过入口校验的图片；右键菜单需要目标本身。
@@ -1165,9 +1589,10 @@ impl ReaderSurface {
         &self,
         document: &ReadonlyDocument,
         leaves: &[Leaf],
+        window: &Window,
+        cx: &App,
     ) -> Vec<(SharedString, Rc<super::body_image_cache::RenderableImage>)> {
         let directory = document.path().parent().unwrap_or(Path::new(""));
-        let mut cache = self.images.borrow_mut();
         let mut images = Vec::new();
         for leaf in leaves {
             if leaf.kind != LeafKind::Image {
@@ -1176,7 +1601,18 @@ impl ReaderSurface {
             let Some(destination) = leaf.destination.as_deref() else {
                 continue;
             };
-            if let Some(image) = cache.resolve(destination, directory) {
+            let temporary = destination
+                .starts_with("aline-temp:")
+                .then(|| document.temporary_image_path(destination))
+                .flatten();
+            if let Some(image) = super::body_image_cache::BodyImageCache::request(
+                &self.images,
+                destination,
+                directory,
+                temporary,
+                window,
+                cx,
+            ) {
                 images.push((SharedString::from(destination), image));
             }
         }
@@ -1196,6 +1632,11 @@ impl ReaderSurface {
         on_hit: Rc<HitCallback>,
         on_navigate: Rc<NavigateCallback>,
         on_context: Rc<ContextCallback>,
+        on_code: super::code_controls::CodeControls,
+        preview: Option<AnyElement>,
+        assets: &AssetPreview,
+        window: &Window,
+        cx: &App,
     ) -> AnyElement {
         let metrics = self.metrics.get();
         let Some(content) = self.index.content_row(row) else {
@@ -1208,7 +1649,33 @@ impl ReaderSurface {
             .index
             .projection(document.parsed(), EditorMode::Visual, row, MAX_ITEM_BYTES)
             .ok();
-        let (top, bottom) = block_spacing(content);
+        let (old_top, old_bottom) = block_spacing(content);
+        let (top, bottom) = if let Some(level) = content.heading {
+            let key = heading_key(level);
+            (
+                self.theme
+                    .content_number(&["headings", key, "marginBefore"], old_top),
+                self.theme
+                    .content_number(&["headings", key, "marginAfter"], old_bottom),
+            )
+        } else if content.drawn.is_none()
+            && matches!(&content.block, Block::Text { leaves } if leaves.is_empty())
+        {
+            (0.0, 0.0)
+        } else {
+            let after = match &content.block {
+                Block::Text { .. } if content.list_depth > 0 => "listItemGap",
+                Block::Text { .. } if content.quote_depth == 0 && content.gray.is_none() => {
+                    "paragraphAfter"
+                }
+                _ => "blockAfter",
+            };
+            (
+                self.theme
+                    .content_number(&["spacing", "blockBefore"], old_top),
+                self.theme.content_number(&["spacing", after], old_bottom),
+            )
+        };
         let quote = content.quote_depth > 0;
         let alert = content.alert;
         let heading = content.heading;
@@ -1235,26 +1702,26 @@ impl ReaderSurface {
             _ => None,
         };
         let base_offset = content.drawn.as_ref().map_or(0, |drawn| drawn.start);
-        let (font_size, line_height) =
-            heading.map_or((BODY_FONT_SIZE, BODY_LINE_HEIGHT), heading_metrics);
-        let mut base_color = if gray || (quote && alert.is_none()) {
-            tokens::SECONDARY
+        let text_appearance = self
+            .theme
+            .text(heading.map_or(TextRole::Body, TextRole::Heading));
+        let (font_size, line_height) = (text_appearance.size, text_appearance.height);
+        let base_color = if gray {
+            self.theme
+                .content(&["readOnlyBlock", "color"], tokens::SECONDARY)
+        } else if quote && alert.is_none() {
+            self.theme
+                .content(&["blockquote", "color"], tokens::SECONDARY)
         } else {
-            tokens::TEXT
+            text_appearance.color
         };
-        if heading == Some(6) {
-            base_color = tokens::SECONDARY;
-        }
         let base = RunBase {
-            weight: if heading.is_some() {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
-            },
+            weight: text_appearance.font.weight,
             color: base_color,
-            family: self.font.family.clone(),
-            fallbacks: self.font.fallbacks.clone(),
+            family: text_appearance.font.family.clone(),
+            fallbacks: text_appearance.font.fallbacks.clone(),
             code_surface: None,
+            theme: self.theme.clone(),
         };
         let text_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
         let mut geometry: Option<(Projection, PreparedLayout)> = None;
@@ -1276,14 +1743,28 @@ impl ReaderSurface {
                 let prepared = PreparedLayout::new(styled.layout().clone());
                 let mark_prepared = prepared.clone();
                 let bounds_cell = text_bounds.clone();
-                let text_wrap = div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(styled)
-                    .on_children_prepainted(move |bounds, _, _| {
-                        mark_prepared.mark_prepainted();
-                        bounds_cell.set(bounds.first().copied());
-                    });
+                let text_element = match &projection {
+                    Some(projection) => inline_math::with_inline_math(
+                        styled,
+                        inline_math_images(
+                            assets,
+                            row,
+                            leaves,
+                            document.parsed().projection(),
+                            projection,
+                            base_offset,
+                        ),
+                        None,
+                    ),
+                    None => styled.into_any_element(),
+                };
+                let text_wrap = wrapping_text(
+                    "body-text-scroll",
+                    text_element,
+                    text_appearance.wrap,
+                    mark_prepared,
+                    bounds_cell,
+                );
                 if let Some(projection) = projection.clone() {
                     geometry = Some((projection, prepared));
                 }
@@ -1296,9 +1777,15 @@ impl ReaderSurface {
                     .flex()
                     .items_start()
                     .when_some(label, |line, label| line.child(footnote_label(label, copy)))
-                    .when_some(marker, |line, marker| line.child(marker_chip(marker)))
+                    .when_some(marker, |line, marker| {
+                        line.child(marker_chip(
+                            marker,
+                            self.theme
+                                .content(&["list", "markerColor"], tokens::SECONDARY),
+                        ))
+                    })
                     .child(text_wrap);
-                let images = self.row_images(document, leaves);
+                let images = self.row_images(document, leaves, window, cx);
                 if images.is_empty() {
                     line.into_any_element()
                 } else {
@@ -1326,17 +1813,26 @@ impl ReaderSurface {
                         .into_any_element()
                 }
             }
-            Block::Code {
-                info,
-                lines,
-                leaves,
-            } => {
+            Block::Code { info, lines, .. } => {
+                let control_target = projection.as_ref().and_then(|_| {
+                    super::code_controls::LanguageTarget::new(
+                        document,
+                        content.source.clone(),
+                        info,
+                    )
+                });
+                let language = control_target.clone().filter(|_| document.is_editable());
                 let palette = plugins.code_palette;
                 // 调色板统一接管代码表面、默认文字与逐 run 背景；关闭时
                 // 完全沿用内容主题，行号与编辑能力不受影响。
+                let code_text = self.theme.text(TextRole::Code);
+                let code_color =
+                    |field, fallback| self.theme.content(&["codeBlock", field], fallback);
                 let code_base = RunBase {
-                    color: palette.map_or(base.color, |palette| palette.color),
-                    code_surface: palette.map(|palette| palette.background),
+                    color: palette.map_or(code_text.color, |palette| palette.color),
+                    weight: code_text.font.weight,
+                    family: code_text.font.family.clone(),
+                    fallbacks: code_text.font.fallbacks.clone(),
                     ..base.clone()
                 };
                 let text = projection
@@ -1348,54 +1844,62 @@ impl ReaderSurface {
                     _ => None,
                 };
                 let runs = if projection.is_some() {
-                    let runs = build_runs(&text, base_offset, leaves, &code_base);
+                    // 围栏内文字只有提供者语义色，行内代码色不能覆盖独立配色。
+                    let runs = build_runs(&text, base_offset, &[], &code_base);
                     match (spans.as_deref(), palette) {
                         (Some(spans), Some(palette)) => {
-                            apply_syntax_colors(&runs, &text, spans, palette)
+                            apply_syntax_colors(&runs, &text, spans, &palette)
                         }
                         _ => runs,
                     }
                 } else {
                     Vec::new()
                 };
-                let styled = styled_text(text, runs);
+                let styled = styled_text(text.clone(), runs);
                 let prepared = PreparedLayout::new(styled.layout().clone());
                 let mark_prepared = prepared.clone();
                 let bounds_cell = text_bounds.clone();
                 let gutter = visible_gutter(projection.is_some(), lines).map(|numbers| {
-                    div()
+                    let width = gutter_width(&numbers);
+                    let color = palette.map_or(
+                        code_color("lineNumberColor", tokens::SECONDARY),
+                        |palette| palette.line_number_color,
+                    );
+                    let background = palette.map_or(
+                        code_color("lineNumberBackground", tokens::CODE_SURFACE),
+                        |palette| palette.line_number_background,
+                    );
+                    let column = div()
                         .flex_none()
-                        .w(px(gutter_width(&numbers)))
-                        .pr(px(12.0))
-                        .text_align(TextAlign::Right)
-                        .font_family(SharedString::from(CODE_FONT))
-                        .text_color(rgb(
-                            palette.map_or(tokens::SECONDARY, |palette| palette.line_number_color)
+                        .w(px(width))
+                        .font(code_text.font.clone())
+                        .bg(rgb(background));
+                    if code_text.wrap {
+                        let starts = std::iter::once(0)
+                            .chain(text.match_indices('\n').map(|(index, _)| index + 1))
+                            .zip(lines.iter().map(CodeLine::number))
+                            .collect::<Vec<_>>();
+                        column.relative().self_stretch().child(wrapped_numbers(
+                            starts,
+                            prepared.clone(),
+                            code_text.clone(),
+                            color,
                         ))
-                        .when_some(palette, |gutter, palette| {
-                            gutter.bg(rgb(palette.line_number_background))
-                        })
-                        .child(StyledText::new(SharedString::from(numbers)))
+                    } else {
+                        column
+                            .pr(px(GUTTER_GAP))
+                            .text_align(TextAlign::Right)
+                            .text_color(rgb(color))
+                            .child(StyledText::new(SharedString::from(numbers)))
+                    }
                 });
-                let scroller = div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_nowrap()
-                    // 块布局会把 nowrap 文本拉回容器宽，横向可滚动范围永远是零；
-                    // 行布局 + 不收缩的文本子项让滚动内容保持单行全宽的固有尺寸。
-                    .items_start()
-                    .child(div().flex_none().child(styled))
-                    .on_children_prepainted(move |bounds, _, _| {
-                        mark_prepared.mark_prepainted();
-                        bounds_cell.set(bounds.first().copied());
-                    })
-                    .id(SharedString::from(format!(
-                        "code-scroll-{}-{source_start}",
-                        self.generation
-                    )))
-                    .overflow_x_scroll()
-                    .restrict_scroll_to_axis();
+                let scroller = wrapping_text(
+                    "code-text-scroll",
+                    styled.into_any_element(),
+                    code_text.wrap,
+                    mark_prepared,
+                    bounds_cell,
+                );
                 if let Some(projection) = projection.clone() {
                     geometry = Some((projection, prepared));
                 }
@@ -1404,29 +1908,49 @@ impl ReaderSurface {
                     .and_then(|(token, projection)| {
                         HitTarget::new(document, token, projection).ok()
                     });
+                let group =
+                    SharedString::from(format!("code-controls-{}-{source_start}", self.generation));
                 div()
+                    .relative()
+                    .group(group.clone())
                     .w_full()
-                    .bg(rgb(
-                        palette.map_or(tokens::CODE_SURFACE, |palette| palette.background)
-                    ))
+                    .bg(rgb(palette.map_or(
+                        code_color("background", tokens::CODE_SURFACE),
+                        |palette| palette.background,
+                    )))
                     .border_1()
-                    .border_color(rgb(palette.map_or(tokens::BORDER, |palette| palette.border)))
-                    .rounded_md()
-                    .px(px(CODE_PADDING_X))
-                    .py(px(CODE_PADDING_Y))
-                    .font_family(SharedString::from(CODE_FONT))
-                    .text_size(px(CODE_FONT_SIZE))
-                    .line_height(px(CODE_LINE_HEIGHT))
-                    .when(!info.is_empty(), |code| {
-                        code.child(
-                            div()
-                                .mb(px(6.0))
-                                .text_size(px(12.0))
-                                .text_color(rgb(palette.map_or(tokens::SECONDARY, |palette| {
-                                    palette.line_number_color
-                                })))
-                                .child(SharedString::from(info.clone())),
-                        )
+                    .border_color(rgb(palette
+                        .map_or(code_color("border", tokens::BORDER), |palette| {
+                            palette.border
+                        })))
+                    .rounded(px(self.theme.content_number(&["codeBlock", "radius"], 6.0)))
+                    .px(px(self
+                        .theme
+                        .content_number(&["codeBlock", "paddingX"], CODE_PADDING_X)))
+                    .py(px(self
+                        .theme
+                        .content_number(&["codeBlock", "paddingY"], CODE_PADDING_Y)))
+                    .font(code_text.font)
+                    .text_size(px(code_text.size))
+                    .line_height(px(code_text.height))
+                    .when_some(language, |code, target| {
+                        code.child(super::code_controls::language_button(
+                            target,
+                            group.clone(),
+                            info,
+                            copy.code_language.clone(),
+                            copy.plain_code.clone(),
+                            on_code.dispatch.clone(),
+                        ))
+                    })
+                    .when_some(control_target, |code, target| {
+                        code.child(super::code_controls::copy_button(
+                            target,
+                            group,
+                            text,
+                            &copy.copy_code,
+                            on_code,
+                        ))
                     })
                     .child(
                         div()
@@ -1473,7 +1997,9 @@ impl ReaderSurface {
                         .flex_col()
                         .rounded_md()
                         .border_1()
-                        .border_color(rgb(tokens::BORDER))
+                        .border_color(rgb(self
+                            .theme
+                            .content(&["table", "border"], tokens::BORDER)))
                         .group(hover_group.clone());
                     for (index, table_row) in rows.iter().enumerate() {
                         let last_cell = table_row.cells.len().saturating_sub(1);
@@ -1487,9 +2013,18 @@ impl ReaderSurface {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .px(px(CELL_PADDING_X))
-                                        .py(px(CELL_PADDING_Y))
-                                        .bg(rgb(tokens::CODE_SURFACE))
+                                        .px(px(self.theme.content_number(
+                                            &["table", "cellPaddingX"],
+                                            CELL_PADDING_X,
+                                        )))
+                                        .py(px(self.theme.content_number(
+                                            &["table", "cellPaddingY"],
+                                            CELL_PADDING_Y,
+                                        )))
+                                        .bg(rgb(self.theme.content(
+                                            &["table", "headerBackground"],
+                                            tokens::CODE_SURFACE,
+                                        )))
                                         .child(input.element),
                                 );
                                 continue;
@@ -1550,6 +2085,7 @@ impl ReaderSurface {
                                     ))
                                 }),
                                 insert_column,
+                                (row, assets),
                             ));
                         }
                         if plugins.table_enhancements
@@ -1595,7 +2131,9 @@ impl ReaderSurface {
                     if entries.is_empty() {
                         list = list.child(
                             div()
-                                .text_color(rgb(tokens::SECONDARY))
+                                .text_color(rgb(self
+                                    .theme
+                                    .content(&["readOnlyBlock", "color"], tokens::SECONDARY)))
                                 .child(copy.toc_empty.clone()),
                         );
                     }
@@ -1638,9 +2176,14 @@ impl ReaderSurface {
                     }
                     div()
                         .w_full()
-                        .bg(rgb(tokens::CODE_SURFACE))
+                        .bg(rgb(self.theme.content(
+                            &["readOnlyBlock", "background"],
+                            tokens::CODE_SURFACE,
+                        )))
                         .border_1()
-                        .border_color(rgb(tokens::BORDER))
+                        .border_color(rgb(self
+                            .theme
+                            .content(&["readOnlyBlock", "border"], tokens::BORDER)))
                         .rounded_md()
                         .px(px(20.0))
                         .py(px(16.0))
@@ -1652,24 +2195,41 @@ impl ReaderSurface {
             }
             Block::Rule => div()
                 .w_full()
-                .child(div().h(px(3.0)).w_full().bg(rgb(tokens::BORDER)))
+                .child(
+                    div()
+                        .h(px(3.0))
+                        .w_full()
+                        .bg(rgb(self.theme.content(&["rule", "color"], tokens::BORDER))),
+                )
                 .into_any_element(),
             Block::FrontMatter => div()
                 .w_full()
-                .bg(rgb(tokens::CODE_SURFACE))
+                .bg(rgb(self.theme.content(
+                    &["readOnlyBlock", "background"],
+                    tokens::CODE_SURFACE,
+                )))
                 .border_1()
-                .border_color(rgb(tokens::BORDER))
+                .border_color(rgb(self
+                    .theme
+                    .content(&["readOnlyBlock", "border"], tokens::BORDER)))
                 .rounded_md()
                 .px(px(16.0))
                 .py(px(12.0))
                 .text_size(px(13.0))
-                .text_color(rgb(tokens::SECONDARY))
+                .text_color(rgb(self
+                    .theme
+                    .content(&["readOnlyBlock", "color"], tokens::SECONDARY)))
                 .child(copy.front_matter.clone())
                 .into_any_element(),
         };
         let last_row = row + 1 == self.index.row_count(EditorMode::Visual);
         let left_padding = metrics.padding_x
-            + if quote { QUOTE_PADDING } else { 0.0 }
+            + if quote {
+                self.theme
+                    .content_number(&["spacing", "quotePadding"], QUOTE_PADDING)
+            } else {
+                0.0
+            }
             + LIST_INDENT * f32::from(list_depth);
         let content = div()
             .relative()
@@ -1683,14 +2243,38 @@ impl ReaderSurface {
             } else {
                 bottom
             }))
-            .min_h(px(BODY_LINE_HEIGHT))
+            .min_h(px(line_height))
+            .font(text_appearance.font)
+            .text_align(text_appearance.alignment)
+            .text_color(rgb(base_color))
             .text_size(px(font_size))
             .line_height(px(line_height))
             .whitespace_normal()
             .when(quote, |content| {
                 content
                     .border_l_4()
-                    .border_color(rgb(alert.map_or(tokens::BORDER, alert_color)))
+                    .bg(rgb(alert.map_or_else(
+                        || {
+                            self.theme
+                                .content(&["blockquote", "background"], tokens::SURFACE)
+                        },
+                        |kind| {
+                            self.theme.content(
+                                &["callout", alert_key(kind), "background"],
+                                tokens::SURFACE,
+                            )
+                        },
+                    )))
+                    .border_color(rgb(alert.map_or_else(
+                        || {
+                            self.theme
+                                .content(&["blockquote", "lineColor"], tokens::BORDER)
+                        },
+                        |kind| {
+                            self.theme
+                                .content(&["callout", alert_key(kind), "border"], alert_color(kind))
+                        },
+                    )))
             })
             .when(heading.is_some_and(|level| level <= 2), |content| {
                 content.border_b_1().border_color(rgb(tokens::BORDER))
@@ -1700,11 +2284,14 @@ impl ReaderSurface {
                     div()
                         .mb(px(8.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(alert_color(kind)))
+                        .text_color(rgb(self
+                            .theme
+                            .content(&["callout", alert_key(kind), "color"], alert_color(kind))))
                         .child(copy.alert(kind)),
                 )
             })
-            .child(block);
+            .child(block)
+            .children(preview);
         let element_id =
             SharedString::from(format!("reader-row-{}-{source_start}", self.generation));
         let click_prepared = geometry.as_ref().map(|(_, prepared)| prepared.clone());
@@ -1791,25 +2378,52 @@ impl ReaderSurface {
         on_hit: Rc<HitCallback>,
         table_target: Option<(aline_edit::TableTarget, &SrcRange)>,
         insert_button: Option<AnyElement>,
+        (row, assets): (usize, &AssetPreview),
     ) -> AnyElement {
         let projection = cell_projection(document.parsed(), cell);
         let text = table_cell_text(projection.as_ref(), &cell.drawn, failure);
+        let text_appearance = self.theme.text(TextRole::Table);
         let base = RunBase {
             weight: if head {
-                FontWeight::SEMIBOLD
+                self.theme
+                    .content_weight(&["table", "headerWeight"], FontWeight::SEMIBOLD)
             } else {
-                FontWeight::NORMAL
+                text_appearance.font.weight
             },
-            color: tokens::TEXT,
-            family: self.font.family.clone(),
-            fallbacks: self.font.fallbacks.clone(),
+            color: if head {
+                self.theme
+                    .content(&["table", "headerColor"], text_appearance.color)
+            } else {
+                text_appearance.color
+            },
+            family: text_appearance.font.family.clone(),
+            fallbacks: text_appearance.font.fallbacks.clone(),
             code_surface: None,
+            theme: self.theme.clone(),
         };
         let runs = build_runs(&text, cell.drawn.start, &cell.leaves, &base);
         let styled = styled_text(text, runs);
+        let images = projection.as_ref().map_or_else(Vec::new, |projection| {
+            inline_math_images(
+                assets,
+                row,
+                &cell.leaves,
+                document.parsed().projection(),
+                projection,
+                cell.drawn.start,
+            )
+        });
         let prepared = PreparedLayout::new(styled.layout().clone());
+        let (prepared, alignment) =
+            if images.is_empty() || table_align(cell.align) == TextAlign::Left {
+                (prepared, None)
+            } else {
+                let prepared = prepared.with_inline_math_alignment();
+                (prepared.clone(), Some(prepared))
+            };
         let mark_prepared = prepared.clone();
         let click_prepared = prepared.clone();
+        let text_element = inline_math::with_inline_math(styled, images, alignment);
         let cache = self.heights.clone();
         let hit = token.and_then(|token| {
             let projection = projection.or_else(|| {
@@ -1835,16 +2449,31 @@ impl ReaderSurface {
         let mut element = div()
             .flex_1()
             .min_w_0()
-            .px(px(CELL_PADDING_X))
-            .py(px(CELL_PADDING_Y))
+            .px(px(self
+                .theme
+                .content_number(&["table", "cellPaddingX"], CELL_PADDING_X)))
+            .py(px(self
+                .theme
+                .content_number(&["table", "cellPaddingY"], CELL_PADDING_Y)))
             .text_align(table_align(cell.align))
-            .text_size(px(TABLE_FONT_SIZE))
-            .line_height(px(TABLE_LINE_HEIGHT))
-            .border_color(rgb(tokens::BORDER))
+            .text_size(px(text_appearance.size))
+            .line_height(px(text_appearance.height))
+            .border_color(rgb(self
+                .theme
+                .content(&["table", "border"], tokens::BORDER)))
             .when(!last_cell, |cell| cell.border_r_1())
             .when(!last_row, |cell| cell.border_b_1())
-            .when(head || shaded, |cell| cell.bg(rgb(tokens::CODE_SURFACE)))
-            .child(styled)
+            .bg(rgb(if head {
+                self.theme
+                    .content(&["table", "headerBackground"], tokens::CODE_SURFACE)
+            } else if shaded && self.theme.content_flag(&["table", "zebra"], true) {
+                self.theme
+                    .content(&["table", "alternateBackground"], tokens::CODE_SURFACE)
+            } else {
+                self.theme
+                    .content(&["table", "cellBackground"], tokens::SURFACE)
+            }))
+            .child(text_element)
             .on_children_prepainted(move |_, _, _| mark_prepared.mark_prepainted());
         if let Some(target) = hit {
             if let Some((cell, _)) = table_target {
@@ -1896,6 +2525,7 @@ impl ReaderSurface {
         let restore_list = self.list.clone();
         let restore_alive = self.alive.clone();
         let restore_cache = self.heights.clone();
+        let restore_list_row = list_row(self.folded_rows.as_ref(), row);
         let viewport_bounds = self.rail_bounds.clone();
         outer.on_children_prepainted(move |bounds, window, cx| {
             let Some(item_bounds) = bounds.first().copied() else {
@@ -1984,7 +2614,7 @@ impl ReaderSurface {
                         .is_some()
                     {
                         restore_list.scroll_to(ListOffset {
-                            item_ix: row,
+                            item_ix: restore_list_row,
                             offset_in_item: offset.max(px(0.0)),
                         });
                         #[cfg(debug_assertions)]
@@ -2000,7 +2630,7 @@ impl ReaderSurface {
 
     pub(super) fn render(
         &self,
-        render_row: impl FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static,
+        mut render_row: impl FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static,
     ) -> AnyElement {
         let bounds = self.rail_bounds.clone();
         let rail_list = self.list.clone();
@@ -2009,15 +2639,21 @@ impl ReaderSurface {
         let click_bounds = self.rail_bounds.clone();
         let move_list = self.list.clone();
         let move_bounds = self.rail_bounds.clone();
+        let folded_rows = self.folded_rows.clone();
+        let height_hint = self.estimated_row_height();
+        let rail_color = self.theme.chrome("surface", tokens::SCROLLBAR_RAIL);
+        let thumb_color = self.theme.chrome("muted", tokens::SCROLLBAR_THUMB);
         div()
             .flex()
             .size_full()
             .min_h_0()
             .child(
-                list(self.list.clone(), render_row)
-                    .with_sizing_behavior(ListSizingBehavior::Auto)
-                    .flex_1()
-                    .h_full(),
+                list(self.list.clone(), move |row, window, cx| {
+                    render_row(content_row(folded_rows.as_ref(), row), window, cx)
+                })
+                .with_sizing_behavior(ListSizingBehavior::Auto)
+                .flex_1()
+                .h_full(),
             )
             .child(
                 div()
@@ -2050,11 +2686,9 @@ impl ReaderSurface {
                                 let width = f32::from(window.viewport_size().width);
                                 if hint_width.get() != Some(width) {
                                     hint_width.set(Some(width));
-                                    rail_list
-                                        .clone()
-                                        .with_uniform_item_height(px(BODY_LINE_HEIGHT));
+                                    rail_list.clone().with_uniform_item_height(px(height_hint));
                                 }
-                                window.paint_quad(fill(rail, rgb(tokens::SCROLLBAR_RAIL)));
+                                window.paint_quad(fill(rail, rgb(rail_color)));
                                 let height = f32::from(rail.size.height);
                                 let maximum =
                                     f32::from(rail_list.max_offset_for_scrollbar().y).max(0.0);
@@ -2072,7 +2706,7 @@ impl ReaderSurface {
                                     point(rail.left() + px(3.0), rail.top() + px(top)),
                                     size(px(6.0), px(thumb_height)),
                                 );
-                                window.paint_quad(fill(thumb, rgb(tokens::SCROLLBAR_THUMB)));
+                                window.paint_quad(fill(thumb, rgb(thumb_color)));
                             },
                         )
                         .size_full(),
@@ -2109,6 +2743,7 @@ impl ReaderSurface {
     pub(super) fn report(&self) {
         let heights = self.heights.borrow();
         let top = self.list.logical_scroll_top();
+        let top_row = content_row(self.folded_rows.as_ref(), top.item_ix);
         eprintln!(
             "m1-layout mode={:?} rows={} rendered={} height_cache={}/{} top_row={} top_height_cached={} measured_rows={}",
             self.mode,
@@ -2116,8 +2751,8 @@ impl ReaderSurface {
             self.rendered.get(),
             heights.len(),
             HEIGHT_CACHE_CAPACITY,
-            top.item_ix,
-            heights.height(top.item_ix).is_some(),
+            top_row,
+            heights.height(top_row).is_some(),
             self.measured.borrow().len()
         );
         eprintln!(
@@ -2127,6 +2762,57 @@ impl ReaderSurface {
             self.list.item_count()
         );
     }
+}
+
+/// 阅读索引中的从属行共用输入区的列表位置。
+fn list_row(fold: Option<&Range<usize>>, content_row: usize) -> usize {
+    match fold {
+        Some(rows) if rows.contains(&content_row) => rows.start,
+        Some(rows) if content_row >= rows.end => content_row - (rows.len() - 1),
+        _ => content_row,
+    }
+}
+
+/// 列表位置恢复为真正渲染的阅读行索引；合并位置对应容器首行。
+fn content_row(fold: Option<&Range<usize>>, list_row: usize) -> usize {
+    match fold {
+        Some(rows) if list_row > rows.start => list_row + (rows.len() - 1),
+        _ => list_row,
+    }
+}
+
+fn inline_math_key(projection: &Projection, row: usize, leaf: &Leaf) -> Option<PreviewKey> {
+    if leaf.kind != LeafKind::InlineMath {
+        return None;
+    }
+    let range = projection.drawn_range(leaf.drawn.clone()).ok()?;
+    Some(PreviewKey::inline(row, InlineMathId::new(&range)))
+}
+
+fn inline_math_images(
+    assets: &AssetPreview,
+    row: usize,
+    leaves: &[Leaf],
+    document: &Projection,
+    local: &Projection,
+    base_drawn_off: usize,
+) -> Vec<inline_math::InlineMathImage> {
+    leaves
+        .iter()
+        .filter_map(|leaf| {
+            let key = inline_math_key(document, row, leaf)?;
+            let asset = assets.inline_image(key)?;
+            let start = leaf.drawn.start.checked_sub(base_drawn_off)?;
+            let end = leaf.drawn.end.checked_sub(base_drawn_off)?;
+            let range = local.drawn_range(start..end).ok()?;
+            Some(inline_math::InlineMathImage {
+                range,
+                image: Arc::clone(&asset.image),
+                dimensions: asset.size,
+                background: asset.background,
+            })
+        })
+        .collect()
 }
 
 /// 表格单元格投影：只覆盖该单元格的绘制范围，映射仍回到同一源码快照。
@@ -2182,13 +2868,10 @@ fn body_image_element(
     destination: SharedString,
     on_context: Rc<ContextCallback>,
 ) -> AnyElement {
-    use super::body_image_cache::{RenderableSource, fitted_size};
+    use super::body_image_cache::fitted_size;
 
     let (width, height) = fitted_size(image.dimensions(), max_width);
-    let source: ImageSource = match image.source() {
-        RenderableSource::Local(path) => path.clone().into(),
-        RenderableSource::Data(data) => data.clone().into(),
-    };
+    let source = image.source();
     div()
         .w_full()
         .flex()
@@ -2213,13 +2896,13 @@ fn body_image_element(
         .into_any_element()
 }
 
-fn marker_chip(marker: ListMarker) -> AnyElement {
+fn marker_chip(marker: ListMarker, color: u32) -> AnyElement {
     div()
         .flex_none()
         .w(px(MARKER_WIDTH))
         .pr(px(8.0))
         .text_align(TextAlign::Right)
-        .text_color(rgb(tokens::SECONDARY))
+        .text_color(rgb(color))
         .child(SharedString::from(marker_text(marker)))
         .into_any_element()
 }
@@ -2262,6 +2945,131 @@ mod tests {
     use super::*;
 
     #[test]
+    fn asset_source_preserves_formula_body_and_mermaid_code()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::asset_preview::PreviewContext;
+        use super::super::editable_input::tests::session;
+        use crate::render_worker::{AssetRenderer, BuiltinDiagramTheme};
+        use aline_app_core::AppearanceMode;
+        use aline_buffer::HistoryBudget;
+
+        let source = "$x$\n\n$$\\frac{x}{y}$$\n\n```mermaid\nflowchart TD\n  A --> B\n```\n";
+        let mut loaded = session(source, HistoryBudget::new(8, 4096), EditorMode::Visual)?;
+        let document = loaded.document_mut().ok_or("没有文档")?;
+        let reader = ReaderSurface::new(document, 1, None, None)?;
+        let context =
+            PreviewContext::current(document, 1, 1, AppearanceMode::Dark).ok_or("预览上下文")?;
+        let actual = (0..reader.index.row_count(EditorMode::Visual))
+            .filter_map(|row| reader.asset_source(document, row, &context, 1024))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            vec![
+                (AssetRenderer::Formula, Some(r"\frac{x}{y}".to_owned())),
+                (
+                    AssetRenderer::Mermaid(BuiltinDiagramTheme::Dark),
+                    Some("flowchart TD\n  A --> B".into())
+                ),
+            ]
+        );
+        let rejected = (0..reader.index.row_count(EditorMode::Visual))
+            .filter_map(|row| reader.asset_source(document, row, &context, 1))
+            .collect::<Vec<_>>();
+        assert_eq!(rejected.len(), 2);
+        assert!(rejected.iter().all(|(_, source)| source.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn dense_paragraphs_and_tables_exceed_the_same_inline_preview_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::asset_preview::INLINE_PER_ROW;
+        use super::super::editable_input::tests::session;
+        use aline_buffer::HistoryBudget;
+
+        for markdown in [
+            "$x$ $x$ $x$ $x$ $x$ $x$ $x$ $x$ $x$",
+            "| 公式 |\n| --- |\n| $x$ $x$ $x$ $x$ $x$ $x$ $x$ $x$ $x$ |",
+        ] {
+            let mut loaded = session(markdown, HistoryBudget::new(8, 4096), EditorMode::Visual)?;
+            let document = loaded.document_mut().ok_or("没有文档")?;
+            let reader = ReaderSurface::new(document, 1, None, None)?;
+            assert!((0..reader.index.row_count(EditorMode::Visual)).any(|row| {
+                reader
+                    .inline_formulas(document, row)
+                    .nth(INLINE_PER_ROW)
+                    .is_some()
+            }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inline_source_plan_keeps_distinct_math_targets_and_ignores_literal_code()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::editable_input::tests::session;
+        use aline_buffer::HistoryBudget;
+
+        let source = "前 $x$ **$\\frac{1}{2}$** 后 `$code$`\n\n| 值 |\n| --- |\n| $z$ |\n";
+        let mut loaded = session(source, HistoryBudget::new(8, 4096), EditorMode::Visual)?;
+        let document = loaded.document_mut().ok_or("没有文档")?;
+        let reader = ReaderSurface::new(document, 1, None, None)?;
+        let formulas: Vec<_> = (0..reader.index.row_count(EditorMode::Visual))
+            .flat_map(|row| reader.inline_formulas(document, row))
+            .collect();
+        assert_eq!(
+            formulas.iter().map(|(_, body)| *body).collect::<Vec<_>>(),
+            [Some("x"), Some(r"\frac{1}{2}"), Some("z")]
+        );
+        for (offset, (key, _)) in formulas.iter().enumerate() {
+            assert!(formulas[offset + 1..].iter().all(|(other, _)| key != other));
+        }
+        let snapshot = document.parsed().snapshot();
+        let full = snapshot.src_range(0..source.len())?;
+        assert_eq!(
+            snapshot.slice(&full, aline_buffer::TextBudget::new(4096))?,
+            source
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn opening_a_loose_quoted_list_replaces_its_rows_and_leaves_neighbors_visible()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::editable_input::tests::session;
+        use aline_buffer::{HistoryBudget, SrcSelection};
+
+        const SOURCE: &str = "> 1. 第一个\n>\n> 2. 第二个\n\n相邻正文";
+        let mut state = session(SOURCE, HistoryBudget::new(8, 4096), EditorMode::Visual)?;
+        let document = state.document_mut().ok_or("没有文档")?;
+        let mut reader = ReaderSurface::new(document, 1, None, None)?;
+        let initial_count = reader.list.item_count();
+        let input = reader
+            .prepare_container_input(document, None)
+            .ok_or("没有引用列表输入区")?;
+        assert_eq!(input.rows, 0..2);
+        assert_eq!(reader.list.item_count(), initial_count - 1);
+        assert_eq!(content_row(reader.folded_rows.as_ref(), 0), 0);
+        assert_eq!(content_row(reader.folded_rows.as_ref(), 1), 2);
+        assert_eq!(list_row(reader.folded_rows.as_ref(), 1), 0);
+        assert_eq!(list_row(reader.folded_rows.as_ref(), 2), 1);
+
+        let identity = document.input_identity()?;
+        let current = document.current_snapshot()?;
+        let neighbor = current
+            .text()
+            .src_offset(SOURCE.find("相邻正文").ok_or("没有相邻正文")?)?;
+        let selection = SrcSelection::new(neighbor.clone(), neighbor)?;
+        assert!(document.open_visual_at(&identity, &selection)?);
+        assert!(reader.prepare_container_input(document, None).is_none());
+        assert_eq!(reader.list.item_count(), initial_count);
+        assert_eq!(content_row(reader.folded_rows.as_ref(), 1), 1);
+        assert_eq!(document.core().buffer_text()?, SOURCE);
+        assert_eq!(document.core().history_node_count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn body_image_element_ids_are_stable_and_unique_per_image() {
         // GPUI 只给带元素 id 的多帧图片请求动画帧；id 每帧必须相同（否则
         // 动画状态每帧重建、永远停在首帧），同一行多张图片之间必须不同。
@@ -2281,82 +3089,6 @@ mod tests {
             body_image_element_id(240, 0),
             "不同行的图片不得共用 id"
         );
-    }
-
-    #[test]
-    fn body_images_resolve_only_when_a_budget_is_injected() -> Result<(), Box<dyn std::error::Error>>
-    {
-        use crate::{
-            DocLimits, ReadonlyFileAccess, ReadonlyFileInput, ReadonlyOpenLimits, ReadonlySession,
-        };
-        use aline_buffer::{HistoryBudget, LineIndexBudget, TextBudget};
-        use aline_markdown::{ParseBudget, ParseConfig};
-        use aline_source::StorageBudget;
-        use std::{io::Cursor, path::Path, path::PathBuf};
-
-        struct File(Vec<u8>);
-        impl ReadonlyFileAccess for File {
-            type Reader = Cursor<Vec<u8>>;
-            fn open(&self, _: &Path) -> std::io::Result<ReadonlyFileInput<Self::Reader>> {
-                Ok(ReadonlyFileInput::new(
-                    Cursor::new(self.0.clone()),
-                    self.0.len() as u64,
-                    true,
-                ))
-            }
-        }
-        let samples =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fixtures/m4-v03/samples");
-        let mut session = ReadonlySession::new(
-            ReadonlyOpenLimits::new(
-                StorageBudget::new(4096),
-                DocLimits::new(
-                    TextBudget::new(4096),
-                    LineIndexBudget::new(128),
-                    HistoryBudget::new(8, 4096),
-                ),
-                ParseConfig::m0(),
-                ParseBudget::m0(),
-            )
-            .with_editing(),
-        );
-        let request = session.request_open()?;
-        let job = session
-            .accept_selection(&request, Some(vec![samples.join("fixture.md")]))?
-            .ok_or("没有打开任务")?;
-        session.accept_open(job.read_with(&File(b"![alt](plain.png)\n".to_vec())));
-        let document = session.document_mut().ok_or("没有文档")?;
-        let leaves = [
-            Leaf {
-                drawn: 1..4,
-                style: InlineStyle::default(),
-                kind: LeafKind::Image,
-                destination: Some(Rc::from("plain.png")),
-            },
-            Leaf {
-                drawn: 5..6,
-                style: InlineStyle::default(),
-                kind: LeafKind::Image,
-                destination: Some(Rc::from("https://example.test/a.png")),
-            },
-        ];
-
-        let unbudgeted = ReaderSurface::new(document, 1, None, None)?;
-        assert!(
-            unbudgeted.row_images(document, &leaves).is_empty(),
-            "未注入预算时不得解码或读取任何图片"
-        );
-
-        let budget = crate::media::MediaBudget::new(1 << 20, 1 << 24, 1 << 28, 8);
-        let budgeted = ReaderSurface::new(document, 1, None, Some(budget))?;
-        let images = budgeted.row_images(document, &leaves);
-        assert_eq!(images.len(), 1, "远程图片不得进入渲染列表");
-        assert_eq!(images[0].0.as_ref(), "plain.png");
-        assert_eq!(
-            images[0].1.dimensions(),
-            crate::media::ImageDimensions::new(2, 2)
-        );
-        Ok(())
     }
 
     #[test]
@@ -2473,6 +3205,7 @@ mod tests {
             family: SharedString::from("TestFamily"),
             fallbacks: None,
             code_surface: None,
+            theme: NativeTheme::default(),
         }
     }
 
@@ -2797,6 +3530,7 @@ mod tests {
             family: SharedString::from(CODE_FONT),
             fallbacks: None,
             code_surface: None,
+            theme: NativeTheme::default(),
         };
         let mut runs = Vec::new();
         assert!(push_leaf(&mut runs, "x", 0..1, &leaf, &plain));

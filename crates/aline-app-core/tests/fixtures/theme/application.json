@@ -1,0 +1,82 @@
+{
+  "common": {
+    "typography": {
+      "uiFamilies": [
+        "Base",
+        "system-ui"
+      ],
+      "uiSize": 12,
+      "uiWeight": 400
+    },
+    "colors": {
+      "window": "#102030",
+      "surface": "#102030",
+      "sidebar": "#102030",
+      "toolbar": "#102030",
+      "tabBar": "#102030",
+      "statusBar": "#102030",
+      "menu": "#102030",
+      "input": "#102030",
+      "text": "#102030",
+      "muted": "#102030",
+      "accent": "#102030",
+      "border": "#102030",
+      "selection": "#102030",
+      "hover": "#102030",
+      "focus": "#102030",
+      "danger": "#102030"
+    },
+    "window": {
+      "backgroundOpacity": 1.0
+    },
+    "icons": {
+      "style": "outline",
+      "strokeWidth": 12,
+      "default": "#102030",
+      "muted": "#102030",
+      "accent": "#102030",
+      "active": "#102030",
+      "disabled": "#102030",
+      "danger": "#102030"
+    },
+    "fileTree": {
+      "folderClosed": {
+        "style": "outline",
+        "color": "#102030"
+      },
+      "folderOpen": {
+        "style": "outline",
+        "color": "#102030"
+      },
+      "markdownFile": {
+        "style": "outline",
+        "color": "#102030"
+      },
+      "imageFile": {
+        "style": "outline",
+        "color": "#102030"
+      },
+      "otherFile": {
+        "style": "outline",
+        "color": "#102030"
+      }
+    }
+  },
+  "modes": {
+    "light": {
+      "colors": {
+        "text": "#112233"
+      }
+    },
+    "dark": {
+      "colors": {
+        "text": "#556677"
+      }
+    },
+    "sepia": {
+      "colors": {
+        "text": "#99AABB"
+      }
+    }
+  }
+}

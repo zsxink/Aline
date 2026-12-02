@@ -23,7 +23,7 @@ code_wrap = true
 large_document_source_threshold_bytes = 8388608
 
 [images]
-directory = "../assets images"
+directory = "./assets images"
 
 [plugins]
 mermaid = false
@@ -81,6 +81,9 @@ fn highlight_section_is_the_last_plugin_specific_section() {
             Section::Editor,
             Section::Images,
             Section::Plugins,
+            Section::Diagram,
+            Section::Export,
+            Section::Formula,
             Section::Highlight,
         ]
     );
@@ -89,6 +92,7 @@ fn highlight_section_is_the_last_plugin_specific_section() {
         Section::Highlight.fields(),
         [
             SettingsField::HighlightCodeTheme,
+            SettingsField::HighlightInstalledTheme,
             SettingsField::HighlightCodeMode
         ]
     );
@@ -227,6 +231,10 @@ fn wrong_highlight_section_shape_reports_each_field() {
                 reason: SettingsIssueReason::InvalidValue,
             },
             SettingsIssue {
+                field: Some(SettingsField::HighlightInstalledTheme),
+                reason: SettingsIssueReason::InvalidValue,
+            },
+            SettingsIssue {
                 field: Some(SettingsField::HighlightCodeMode),
                 reason: SettingsIssueReason::InvalidValue,
             },
@@ -250,7 +258,7 @@ fn explicit_overrides_resolve_and_round_trip() -> Result<(), Box<dyn std::error:
         effective.editor.large_document_source_threshold_bytes,
         8 * 1024 * 1024
     );
-    assert_eq!(effective.images.directory, "../assets images");
+    assert_eq!(effective.images.directory, "./assets images");
     assert!(!effective.plugins.mermaid);
     assert!(!effective.plugins.export);
     assert!(effective.plugins.table);
@@ -369,7 +377,7 @@ fn section_reset_clears_only_that_section() {
     assert_eq!(settings.appearance.theme, Some(ThemeFamily::Vue));
     assert_eq!(
         settings.images.directory.as_deref(),
-        Some("../assets images")
+        Some("./assets images")
     );
     assert_eq!(settings.plugins.mermaid, Some(false));
     let effective = settings.effective();

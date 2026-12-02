@@ -1,0 +1,170 @@
+{
+  "common": {
+    "typography": {
+      "uiFamilies": [
+        "system-ui"
+      ],
+      "uiSize": 14,
+      "uiWeight": 400
+    },
+    "window": {
+      "backgroundOpacity": 1.0
+    },
+    "icons": {
+      "style": "outline",
+      "strokeWidth": 1.5
+    }
+  },
+  "modes": {
+    "light": {
+      "colors": {
+        "window": "#FFFFFF",
+        "surface": "#FFFFFF",
+        "menu": "#FFFFFF",
+        "input": "#FFFFFF",
+        "sidebar": "#FFFFFF",
+        "toolbar": "#FFFFFF",
+        "tabBar": "#FFFFFF",
+        "statusBar": "#FFFFFF",
+        "text": "#1F2328",
+        "muted": "#59636E",
+        "accent": "#0969DA",
+        "border": "#D1D9E0",
+        "selection": "#F6F8FA",
+        "hover": "#F6F8FA",
+        "focus": "#0969DA",
+        "danger": "#CF222E"
+      },
+      "icons": {
+        "default": "#1F2328",
+        "muted": "#59636E",
+        "accent": "#0969DA",
+        "active": "#0969DA",
+        "disabled": "#59636E",
+        "danger": "#CF222E"
+      },
+      "fileTree": {
+        "folderClosed": {
+          "style": "outline",
+          "color": "#59636E"
+        },
+        "folderOpen": {
+          "style": "outline",
+          "color": "#0969DA"
+        },
+        "markdownFile": {
+          "style": "outline",
+          "color": "#0969DA"
+        },
+        "imageFile": {
+          "style": "outline",
+          "color": "#59636E"
+        },
+        "otherFile": {
+          "style": "outline",
+          "color": "#59636E"
+        }
+      }
+    },
+    "dark": {
+      "colors": {
+        "window": "#0D1117",
+        "surface": "#0D1117",
+        "menu": "#0D1117",
+        "input": "#0D1117",
+        "sidebar": "#161B22",
+        "toolbar": "#161B22",
+        "tabBar": "#161B22",
+        "statusBar": "#161B22",
+        "text": "#F0F6FC",
+        "muted": "#9198A1",
+        "accent": "#79C0FF",
+        "border": "#3D444D",
+        "selection": "#161B22",
+        "hover": "#161B22",
+        "focus": "#79C0FF",
+        "danger": "#FF7B72"
+      },
+      "icons": {
+        "default": "#F0F6FC",
+        "muted": "#9198A1",
+        "accent": "#79C0FF",
+        "active": "#79C0FF",
+        "disabled": "#9198A1",
+        "danger": "#FF7B72"
+      },
+      "fileTree": {
+        "folderClosed": {
+          "style": "outline",
+          "color": "#9198A1"
+        },
+        "folderOpen": {
+          "style": "outline",
+          "color": "#79C0FF"
+        },
+        "markdownFile": {
+          "style": "outline",
+          "color": "#79C0FF"
+        },
+        "imageFile": {
+          "style": "outline",
+          "color": "#9198A1"
+        },
+        "otherFile": {
+          "style": "outline",
+          "color": "#9198A1"
+        }
+      }
+    },
+    "sepia": {
+      "colors": {
+        "window": "#F7F1E3",
+        "surface": "#F7F1E3",
+        "menu": "#F7F1E3",
+        "input": "#F7F1E3",
+        "sidebar": "#EEE8DA",
+        "toolbar": "#EEE8DA",
+        "tabBar": "#EEE8DA",
+        "statusBar": "#EEE8DA",
+        "text": "#302F2B",
+        "muted": "#6B665B",
+        "accent": "#956D32",
+        "border": "#DED7C8",
+        "selection": "#EEE8DA",
+        "hover": "#EEE8DA",
+        "focus": "#956D32",
+        "danger": "#CF222E"
+      },
+      "icons": {
+        "default": "#302F2B",
+        "muted": "#6B665B",
+        "accent": "#956D32",
+        "active": "#956D32",
+        "disabled": "#6B665B",
+        "danger": "#CF222E"
+      },
+      "fileTree": {
+        "folderClosed": {
+          "style": "outline",
+          "color": "#6B665B"
+        },
+        "folderOpen": {
+          "style": "outline",
+          "color": "#956D32"
+        },
+        "markdownFile": {
+          "style": "outline",
+          "color": "#956D32"
+        },
+        "imageFile": {
+          "style": "outline",
+          "color": "#6B665B"
+        },
+        "otherFile": {
+          "style": "outline",
+          "color": "#6B665B"
+        }
+      }
+    }
+  }
+}

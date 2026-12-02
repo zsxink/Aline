@@ -10,7 +10,7 @@ use std::sync::Arc;
 use gpui::{Div, Image, ImageFormat, ObjectFit, SharedString, div, img, prelude::*, px, rgb};
 
 use super::geometry::{STATUSBAR_HEIGHT, TOOLBAR_HEIGHT};
-use super::tokens;
+use super::{theme_style::NativeTheme, tokens};
 
 /// 应用内品牌图标；与 `docs/assets/app-icon/aline.png` 同一文件，按目标尺寸缩放。
 const BRAND_ICON: &[u8] = include_bytes!("../../../../docs/assets/app-icon/aline.png");
@@ -21,7 +21,7 @@ pub(super) fn brand_icon() -> Arc<Image> {
 }
 
 /// 工具栏行：固定高度、左右内边距、下边框。
-pub(super) fn toolbar_row() -> Div {
+pub(super) fn toolbar_row(theme: &NativeTheme) -> Div {
     div()
         .h(px(TOOLBAR_HEIGHT))
         .w_full()
@@ -29,9 +29,9 @@ pub(super) fn toolbar_row() -> Div {
         .items_center()
         .gap_2()
         .px_3()
-        .bg(rgb(tokens::SURFACE))
+        .bg(rgb(theme.chrome("toolbar", tokens::SURFACE)))
         .border_b_1()
-        .border_color(rgb(tokens::BORDER))
+        .border_color(rgb(theme.chrome("border", tokens::BORDER)))
         .overflow_hidden()
 }
 
@@ -47,7 +47,7 @@ pub(super) fn content_row() -> Div {
 }
 
 /// 状态栏行：固定高度、左右内边距、上边框、次级文字。
-pub(super) fn status_row() -> Div {
+pub(super) fn status_row(theme: &NativeTheme) -> Div {
     div()
         .h(px(STATUSBAR_HEIGHT))
         .w_full()
@@ -55,11 +55,11 @@ pub(super) fn status_row() -> Div {
         .items_center()
         .gap_4()
         .px_3()
-        .bg(rgb(tokens::SURFACE))
+        .bg(rgb(theme.chrome("statusBar", tokens::SURFACE)))
         .border_t_1()
-        .border_color(rgb(tokens::BORDER))
+        .border_color(rgb(theme.chrome("border", tokens::BORDER)))
         .text_xs()
-        .text_color(rgb(tokens::SECONDARY))
+        .text_color(rgb(theme.chrome("muted", tokens::SECONDARY)))
         .overflow_hidden()
 }
 
@@ -80,7 +80,6 @@ pub(super) fn brand(icon: Arc<Image>, name: SharedString) -> Div {
             div()
                 .text_size(px(15.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(tokens::TEXT))
                 .child(name),
         )
 }

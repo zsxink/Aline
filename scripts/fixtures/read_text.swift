@@ -1,5 +1,5 @@
 // 用法：read_text <image.png> [language ...]
-// 用系统 Vision 文本识别读取图片文字，按识别结果输出 JSON：{"lines":[...]}
+// 用系统 Vision 读取图片文字，输出识别行与每行中心的归一化截图坐标。
 // 只读取传入图片，不访问其它文件；语言缺省为 zh-Hans 与 en-US。
 import Foundation
 import ImageIO
@@ -30,7 +30,10 @@ do {
     FileHandle.standardError.write("vision failed: \(error)\n".data(using: .utf8)!)
     exit(4)
 }
-let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-let payload: [String: Any] = ["lines": lines]
+let regions = (request.results ?? []).compactMap { item -> [String: Any]? in
+    guard let text = item.topCandidates(1).first?.string else { return nil }
+    return ["text": text, "x": item.boundingBox.midX, "y": 1 - item.boundingBox.midY]
+}
+let payload: [String: Any] = ["lines": regions.compactMap { $0["text"] }, "regions": regions]
 let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
 FileHandle.standardOutput.write(data)

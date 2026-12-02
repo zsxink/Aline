@@ -93,6 +93,7 @@ pub struct PluginTaskKey {
     request: RequestId,
     capability: CapabilityId,
     plugin_generation: u64,
+    independent_diagram: bool,
     document: DocumentId,
     version: WorkingVersion,
     theme_generation: u64,
@@ -217,6 +218,8 @@ impl Provider for HostedProvider {
 pub struct PluginGate {
     registry: Registry,
     lifecycle: Lifecycle,
+    mermaid_generation: u64,
+    asset_generation: u64,
     theme_generation: u64,
     resource_generation: u64,
     next_request: u64,
@@ -228,6 +231,8 @@ impl PluginGate {
         Self {
             registry: Registry::new(),
             lifecycle: Lifecycle::new(),
+            mermaid_generation: 1,
+            asset_generation: 1,
             theme_generation: 1,
             resource_generation: 1,
             next_request: 1,
@@ -242,9 +247,7 @@ impl PluginGate {
     /// 空注册表并登记 V1 内置提供者；能力仍全关，须再发布启用集合。
     ///
     /// 已登记图片预览、代码语言高亮与表格增强：它们的计算都归宿主侧，
-    /// 提供者不产生意图。Mermaid、导出与公式在各自任务接线时补登记，
-    /// 未登记前调用 [`check_capability`](Self::check_capability) 返回
-    /// `UnknownCapability`。
+    /// 提供者不产生意图。Mermaid、导出与公式由宿主调度及发布。
     pub fn with_builtin_providers() -> Result<Self, RegistrationError> {
         let mut gate = Self::new();
         gate.register(Box::new(HostedProvider::new(
@@ -259,17 +262,54 @@ impl PluginGate {
             "builtin.table",
             CapabilityId::TABLE,
         )))?;
+        gate.register(Box::new(HostedProvider::new(
+            "builtin.math",
+            CapabilityId::MATH,
+        )))?;
+        gate.register(Box::new(HostedProvider::new(
+            "builtin.mermaid",
+            CapabilityId::MERMAID,
+        )))?;
+        gate.register(Box::new(HostedProvider::new(
+            "builtin.export",
+            CapabilityId::EXPORT,
+        )))?;
         Ok(gate)
     }
 
     /// 发布有效启用集合；集合变化才推进插件代次。
     pub fn publish_enabled(&mut self, enabled: EnabledCapabilities) -> u64 {
+        let changed = |capability| {
+            self.lifecycle.enabled().contains(capability) != enabled.contains(capability)
+        };
+        let mermaid_changed = changed(CapabilityId::MERMAID);
+        if mermaid_changed || changed(CapabilityId::MATH) {
+            self.asset_generation = self.asset_generation.saturating_add(1);
+        }
+        if mermaid_changed {
+            self.mermaid_generation = self.mermaid_generation.saturating_add(1);
+        }
         self.lifecycle.apply(enabled)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) const fn mermaid_generation(&self) -> u64 {
+        self.mermaid_generation
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn asset_generation(&self) -> u64 {
+        self.asset_generation
     }
 
     /// 当前插件代次。
     pub fn plugin_generation(&self) -> u64 {
         self.lifecycle.generation()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) const fn theme_generation(&self) -> u64 {
+        self.theme_generation
     }
 
     /// 推进主题来源代次；真实主题服务在 5.x 接入后调用。
@@ -301,6 +341,23 @@ impl PluginGate {
         capability: CapabilityId,
         document: &DocCore,
     ) -> Result<PluginTaskKey, PluginGateError> {
+        self.begin_bound_task(capability, document, false)
+    }
+
+    /// 为 PL-01 独立 Mermaid 资产冻结资格。只追踪 Mermaid 自身启停，不受文档导出开关影响。
+    pub fn begin_diagram_task(
+        &mut self,
+        document: &DocCore,
+    ) -> Result<PluginTaskKey, PluginGateError> {
+        self.begin_bound_task(CapabilityId::MERMAID, document, true)
+    }
+
+    fn begin_bound_task(
+        &mut self,
+        capability: CapabilityId,
+        document: &DocCore,
+        independent_diagram: bool,
+    ) -> Result<PluginTaskKey, PluginGateError> {
         if !document.is_document_alive() {
             return Err(PluginGateError::ClosedTarget);
         }
@@ -310,7 +367,12 @@ impl PluginGate {
         Ok(PluginTaskKey {
             request,
             capability,
-            plugin_generation: self.lifecycle.generation(),
+            plugin_generation: if independent_diagram {
+                self.mermaid_generation
+            } else {
+                self.lifecycle.generation()
+            },
+            independent_diagram,
             document: document.document_id().clone(),
             version: document.version(),
             theme_generation: self.theme_generation,
@@ -318,15 +380,11 @@ impl PluginGate {
         })
     }
 
-    /// 采纳已完成结果：按固定顺序复验身份与代次，全部通过才派发提供者。
-    ///
-    /// 拒绝是纯校验，不修改文档、选区、历史或既有目标。
-    pub fn adopt(
+    pub(crate) fn validate_task(
         &self,
         task: &PluginTaskKey,
         document: &DocCore,
-        input: RequestInput,
-    ) -> Result<DispatchOutcome, PluginGateError> {
+    ) -> Result<(), PluginGateError> {
         if document.document_id() != &task.document {
             return Err(PluginGateError::WrongDocument);
         }
@@ -336,7 +394,11 @@ impl PluginGate {
         if document.version() != task.version {
             return Err(PluginGateError::StaleWorkingVersion);
         }
-        let current_generation = self.lifecycle.generation();
+        let current_generation = if task.independent_diagram {
+            self.mermaid_generation
+        } else {
+            self.lifecycle.generation()
+        };
         if current_generation != task.plugin_generation {
             return Err(PluginGateError::StalePluginGeneration {
                 expected: task.plugin_generation,
@@ -356,8 +418,25 @@ impl PluginGate {
                 current: self.resource_generation,
             });
         }
-        let request =
-            HostRequest::new(task.request, task.capability, task.plugin_generation, input);
+        Ok(())
+    }
+
+    /// 采纳已完成结果：按固定顺序复验身份与代次，全部通过才派发提供者。
+    ///
+    /// 拒绝是纯校验，不修改文档、选区、历史或既有目标。
+    pub fn adopt(
+        &self,
+        task: &PluginTaskKey,
+        document: &DocCore,
+        input: RequestInput,
+    ) -> Result<DispatchOutcome, PluginGateError> {
+        self.validate_task(task, document)?;
+        let request = HostRequest::new(
+            task.request,
+            task.capability,
+            self.lifecycle.generation(),
+            input,
+        );
         dispatch(&self.registry, &self.lifecycle, &request).map_err(PluginGateError::Dispatch)
     }
 }

@@ -3,6 +3,10 @@
 //! 这里只保存**用户显式覆盖**：`None` 表示沿用默认值，因此升级时可以调整
 //! 默认值而不覆盖用户选择。窗口布局是各窗口独立状态，不属于全局设置。
 
+use super::theme::InstalledThemeSelection;
+
+use super::provider_options::{DiagramOverrides, ExportOverrides, FormulaOverrides};
+
 /// 大文档自动进入源码视图的默认阈值：4 MiB。
 pub const DEFAULT_LARGE_DOCUMENT_SOURCE_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -216,18 +220,27 @@ pub enum Section {
     Images,
     /// 插件开关（插件专属设置另立分区，见 `Highlight`）。
     Plugins,
+    /// Mermaid 专属设置。
+    Diagram,
+    /// 导出专属设置。
+    Export,
+    /// 公式专属设置。
+    Formula,
     /// 代码语言高亮（插件专属分区，位于设置页底部）。
     Highlight,
 }
 
 impl Section {
     /// 全部分区，按设置页顺序。
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::General,
         Self::Appearance,
         Self::Editor,
         Self::Images,
         Self::Plugins,
+        Self::Diagram,
+        Self::Export,
+        Self::Formula,
         Self::Highlight,
     ];
 
@@ -240,6 +253,9 @@ impl Section {
             Self::Images => "images",
             Self::Plugins => "plugins",
             Self::Highlight => "highlight",
+            Self::Diagram => "diagram",
+            Self::Export => "export",
+            Self::Formula => "formula",
         }
     }
 
@@ -247,7 +263,11 @@ impl Section {
     pub const fn fields(self) -> &'static [SettingsField] {
         match self {
             Self::General => &[SettingsField::Language, SettingsField::Autosave],
-            Self::Appearance => &[SettingsField::Theme, SettingsField::Mode],
+            Self::Appearance => &[
+                SettingsField::Theme,
+                SettingsField::AppearanceInstalledTheme,
+                SettingsField::Mode,
+            ],
             Self::Editor => &[
                 SettingsField::BodyWrap,
                 SettingsField::SourceWrap,
@@ -263,8 +283,20 @@ impl Section {
                 SettingsField::HighlightEnabled,
                 SettingsField::ImagePreviewEnabled,
             ],
+            Self::Diagram => &[SettingsField::DiagramColor],
+            Self::Export => &[
+                SettingsField::ExportPaper,
+                SettingsField::ExportOrientation,
+                SettingsField::ExportMargins,
+                SettingsField::ExportWordTypography,
+                SettingsField::ExportWordCode,
+                SettingsField::ExportHtmlStyled,
+                SettingsField::ExportHtmlCopyImages,
+            ],
+            Self::Formula => &[SettingsField::FormulaBackground],
             Self::Highlight => &[
                 SettingsField::HighlightCodeTheme,
+                SettingsField::HighlightInstalledTheme,
                 SettingsField::HighlightCodeMode,
             ],
         }
@@ -280,6 +312,8 @@ pub enum SettingsField {
     Autosave,
     /// 内容主题家族。
     Theme,
+    /// 已安装内容主题的身份及失效记录。
+    AppearanceInstalledTheme,
     /// 外观模式。
     Mode,
     /// 正文自动换行。
@@ -304,8 +338,28 @@ pub enum SettingsField {
     HighlightEnabled,
     /// 图片预览开关。
     ImagePreviewEnabled,
+    /// 图表配色。
+    DiagramColor,
+    /// PDF 纸型。
+    ExportPaper,
+    /// PDF 方向。
+    ExportOrientation,
+    /// PDF 页边距。
+    ExportMargins,
+    /// Word 文档排版。
+    ExportWordTypography,
+    /// Word 代码样式。
+    ExportWordCode,
+    /// HTML 包含样式。
+    ExportHtmlStyled,
+    /// HTML 复制图片。
+    ExportHtmlCopyImages,
+    /// 公式背景。
+    FormulaBackground,
     /// 代码高亮的代码主题维度。
     HighlightCodeTheme,
+    /// 固定的已安装代码主题及失效记录。
+    HighlightInstalledTheme,
     /// 代码高亮的高亮模式维度。
     HighlightCodeMode,
 }
@@ -317,6 +371,7 @@ impl SettingsField {
             Self::Language => "language",
             Self::Autosave => "autosave",
             Self::Theme => "theme",
+            Self::AppearanceInstalledTheme | Self::HighlightInstalledTheme => "installed_theme",
             Self::Mode => "mode",
             Self::BodyWrap => "body_wrap",
             Self::SourceWrap => "source_wrap",
@@ -329,6 +384,15 @@ impl SettingsField {
             Self::MathEnabled => "math",
             Self::HighlightEnabled => "highlight",
             Self::ImagePreviewEnabled => "image_preview",
+            Self::DiagramColor => "color",
+            Self::ExportPaper => "paper",
+            Self::ExportOrientation => "orientation",
+            Self::ExportMargins => "margins",
+            Self::ExportWordTypography => "word_typography",
+            Self::ExportWordCode => "word_code",
+            Self::ExportHtmlStyled => "html_styled",
+            Self::ExportHtmlCopyImages => "html_copy_images",
+            Self::FormulaBackground => "background",
             Self::HighlightCodeTheme => "code_theme",
             Self::HighlightCodeMode => "code_mode",
         }
@@ -338,7 +402,7 @@ impl SettingsField {
     pub const fn section(self) -> Section {
         match self {
             Self::Language | Self::Autosave => Section::General,
-            Self::Theme | Self::Mode => Section::Appearance,
+            Self::Theme | Self::AppearanceInstalledTheme | Self::Mode => Section::Appearance,
             Self::BodyWrap
             | Self::SourceWrap
             | Self::CodeWrap
@@ -350,7 +414,18 @@ impl SettingsField {
             | Self::MathEnabled
             | Self::HighlightEnabled
             | Self::ImagePreviewEnabled => Section::Plugins,
-            Self::HighlightCodeTheme | Self::HighlightCodeMode => Section::Highlight,
+            Self::DiagramColor => Section::Diagram,
+            Self::ExportPaper
+            | Self::ExportOrientation
+            | Self::ExportMargins
+            | Self::ExportWordTypography
+            | Self::ExportWordCode
+            | Self::ExportHtmlStyled
+            | Self::ExportHtmlCopyImages => Section::Export,
+            Self::FormulaBackground => Section::Formula,
+            Self::HighlightCodeTheme | Self::HighlightInstalledTheme | Self::HighlightCodeMode => {
+                Section::Highlight
+            }
         }
     }
 }
@@ -369,6 +444,8 @@ pub struct GeneralOverrides {
 pub struct AppearanceOverrides {
     /// 内容主题家族覆盖。
     pub theme: Option<ThemeFamily>,
+    /// 已安装内容主题；存在时优先于内置家族。
+    pub installed_theme: Option<InstalledThemeSelection>,
     /// 外观模式覆盖。
     pub mode: Option<AppearanceMode>,
 }
@@ -415,6 +492,8 @@ pub struct PluginOverrides {
 pub struct HighlightOverrides {
     /// 代码主题维度覆盖。
     pub code_theme: Option<HighlightThemeChoice>,
+    /// 固定的已安装代码主题；存在时优先于内置选择。
+    pub installed_theme: Option<InstalledThemeSelection>,
     /// 高亮模式维度覆盖。
     pub code_mode: Option<HighlightModeChoice>,
 }
@@ -432,6 +511,12 @@ pub struct Settings {
     pub images: ImageOverrides,
     /// 插件开关覆盖。
     pub plugins: PluginOverrides,
+    /// Mermaid 选项。
+    pub diagram: DiagramOverrides,
+    /// 导出选项。
+    pub export: ExportOverrides,
+    /// 公式选项。
+    pub formula: FormulaOverrides,
     /// 代码语言高亮覆盖。
     pub highlight: HighlightOverrides,
 }
@@ -443,6 +528,7 @@ impl Settings {
             SettingsField::Language => self.general.language.is_some(),
             SettingsField::Autosave => self.general.autosave.is_some(),
             SettingsField::Theme => self.appearance.theme.is_some(),
+            SettingsField::AppearanceInstalledTheme => self.appearance.installed_theme.is_some(),
             SettingsField::Mode => self.appearance.mode.is_some(),
             SettingsField::BodyWrap => self.editor.body_wrap.is_some(),
             SettingsField::SourceWrap => self.editor.source_wrap.is_some(),
@@ -457,7 +543,17 @@ impl Settings {
             SettingsField::MathEnabled => self.plugins.math.is_some(),
             SettingsField::HighlightEnabled => self.plugins.highlight.is_some(),
             SettingsField::ImagePreviewEnabled => self.plugins.image_preview.is_some(),
+            SettingsField::DiagramColor => self.diagram.color.is_some(),
+            SettingsField::ExportPaper => self.export.paper.is_some(),
+            SettingsField::ExportOrientation => self.export.orientation.is_some(),
+            SettingsField::ExportMargins => self.export.margins.is_some(),
+            SettingsField::ExportWordTypography => self.export.word_typography.is_some(),
+            SettingsField::ExportWordCode => self.export.word_code.is_some(),
+            SettingsField::ExportHtmlStyled => self.export.html_styled.is_some(),
+            SettingsField::ExportHtmlCopyImages => self.export.html_copy_images.is_some(),
+            SettingsField::FormulaBackground => self.formula.background.is_some(),
             SettingsField::HighlightCodeTheme => self.highlight.code_theme.is_some(),
+            SettingsField::HighlightInstalledTheme => self.highlight.installed_theme.is_some(),
             SettingsField::HighlightCodeMode => self.highlight.code_mode.is_some(),
         }
     }
@@ -470,6 +566,9 @@ impl Settings {
             Section::Editor => self.editor = EditorOverrides::default(),
             Section::Images => self.images = ImageOverrides::default(),
             Section::Plugins => self.plugins = PluginOverrides::default(),
+            Section::Diagram => self.diagram = DiagramOverrides::default(),
+            Section::Export => self.export = ExportOverrides::default(),
+            Section::Formula => self.formula = FormulaOverrides::default(),
             Section::Highlight => self.highlight = HighlightOverrides::default(),
         }
     }
@@ -483,7 +582,11 @@ impl Settings {
                 autosave: self.general.autosave.unwrap_or(defaults.general.autosave),
             },
             appearance: EffectiveAppearance {
-                theme: self.appearance.theme.unwrap_or(defaults.appearance.theme),
+                theme: if self.appearance.installed_theme.is_some() {
+                    ThemeFamily::GitHub
+                } else {
+                    self.appearance.theme.unwrap_or(defaults.appearance.theme)
+                },
                 mode: self.appearance.mode.unwrap_or(defaults.appearance.mode),
             },
             editor: EffectiveEditor {
@@ -517,10 +620,13 @@ impl Settings {
                     .unwrap_or(defaults.plugins.image_preview),
             },
             highlight: EffectiveHighlight {
-                code_theme: self
-                    .highlight
-                    .code_theme
-                    .unwrap_or(defaults.highlight.code_theme),
+                code_theme: if self.highlight.installed_theme.is_some() {
+                    HighlightThemeChoice::Fixed(ThemeFamily::GitHub)
+                } else {
+                    self.highlight
+                        .code_theme
+                        .unwrap_or(defaults.highlight.code_theme)
+                },
                 code_mode: self
                     .highlight
                     .code_mode

@@ -60,6 +60,24 @@ pub(crate) struct TextField {
 impl EventEmitter<TextFieldEvent> for TextField {}
 
 impl TextField {
+    #[expect(dead_code, reason = "文本框焦点句柄待查找面板与设置面板的焦点迁移接入")]
+    pub(super) fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    pub(super) fn set_value(&mut self, value: SharedString, cx: &mut Context<Self>) {
+        self.selection = 0..value.len();
+        self.text = value;
+        self.composition = None;
+        self.geometry = None;
+        cx.notify();
+    }
+
+    pub(super) fn set_placeholder(&mut self, placeholder: SharedString, cx: &mut Context<Self>) {
+        self.placeholder = placeholder;
+        cx.notify();
+    }
+
     pub(crate) fn new(
         id: &'static str,
         placeholder: SharedString,

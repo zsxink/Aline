@@ -82,6 +82,10 @@ pub enum FsError {
 
 /// 已创建并完整写入、但尚未发布的 staging 文件。
 pub struct StagedFile {
+    #[cfg(target_os = "macos")]
+    parent: FileIdentity,
+    #[cfg(target_os = "macos")]
+    _file: File,
     path: PathBuf,
     identity: FileIdentity,
     len_bytes: u64,
@@ -259,7 +263,7 @@ pub fn try_lock_exclusive(file: &File) -> Result<(), FsError> {
 pub fn create_staging(directory: &Path, prefix: &str, bytes: &[u8]) -> Result<StagedFile, FsError> {
     #[cfg(target_os = "macos")]
     {
-        ordinary_metadata(directory, true)?;
+        let parent = verify_ordinary_directory(directory)?;
         if prefix.is_empty() || prefix.contains('/') {
             return Err(FsError::InvalidPath);
         }
@@ -272,29 +276,27 @@ pub fn create_staging(directory: &Path, prefix: &str, bytes: &[u8]) -> Result<St
                 .open(&candidate)
             {
                 Ok(mut file) => {
-                    // 写入/同步/取元数据任一失败时尽力删除本次创建的 staging，
-                    // 不给后续发布留下无主半成品。
-                    let staged = (|| -> Result<StagedFile, FsError> {
-                        file.write_all(bytes)
-                            .map_err(|error| map_io(FsOperation::CreateStaging, &error))?;
-                        file.sync_all()
-                            .map_err(|error| map_io(FsOperation::CreateStaging, &error))?;
-                        let metadata = file
-                            .metadata()
-                            .map_err(|error| map_io(FsOperation::Metadata, &error))?;
-                        Ok(StagedFile {
-                            path: candidate.clone(),
-                            identity: identity_of(&metadata),
-                            len_bytes: bytes.len() as u64,
-                        })
-                    })();
-                    match staged {
-                        Ok(staged) => return Ok(staged),
-                        Err(error) => {
-                            let _ = fs::remove_file(&candidate);
-                            return Err(error);
-                        }
+                    let identity = file
+                        .metadata()
+                        .map(|metadata| identity_of(&metadata))
+                        .map_err(|error| map_io(FsOperation::Metadata, &error))?;
+                    let prepared =
+                        verify_staging_path(&candidate, parent, identity).and_then(|()| {
+                            file.write_all(bytes)
+                                .and_then(|()| file.sync_all())
+                                .map_err(|error| map_io(FsOperation::CreateStaging, &error))
+                        });
+                    if let Err(error) = prepared {
+                        let _ = remove_staging_path(&candidate, parent, identity);
+                        return Err(error);
                     }
+                    return Ok(StagedFile {
+                        parent,
+                        _file: file,
+                        path: candidate,
+                        identity,
+                        len_bytes: bytes.len() as u64,
+                    });
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(map_io(FsOperation::CreateStaging, &error)),
@@ -324,6 +326,7 @@ pub fn publish_staged_new(staged: &StagedFile, target: &Path) -> Result<FileIden
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(map_io(FsOperation::Metadata, &error)),
         }
+        verify_staging_path(&staged.path, staged.parent, staged.identity)?;
         fs::hard_link(&staged.path, target)
             .map_err(|error| map_io(FsOperation::Publish, &error))?;
         let identity = file_identity(target)?;
@@ -344,13 +347,36 @@ pub fn publish_staged_new(staged: &StagedFile, target: &Path) -> Result<FileIden
 pub fn discard_staging(staged: StagedFile) -> Result<(), FsError> {
     #[cfg(target_os = "macos")]
     {
-        fs::remove_file(&staged.path).map_err(|error| map_io(FsOperation::Remove, &error))
+        remove_staging_path(&staged.path, staged.parent, staged.identity)
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = staged;
         Err(FsError::UnsupportedPlatform)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn verify_staging_path(
+    path: &Path,
+    parent: FileIdentity,
+    identity: FileIdentity,
+) -> Result<(), FsError> {
+    let directory = path.parent().ok_or(FsError::InvalidPath)?;
+    if verify_ordinary_directory(directory)? != parent || verify_ordinary_file(path)? != identity {
+        return Err(FsError::IdentityChanged);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn remove_staging_path(
+    path: &Path,
+    parent: FileIdentity,
+    identity: FileIdentity,
+) -> Result<(), FsError> {
+    verify_staging_path(path, parent, identity)?;
+    fs::remove_file(path).map_err(|error| map_io(FsOperation::Remove, &error))
 }
 
 /// 替换恢复控制文件（例如 `next-id`），不用于用户文档；不迁移 ACL/xattr/mode。
@@ -591,6 +617,27 @@ mod tests {
         let other_path = other.path().to_path_buf();
         ok(discard_staging(other))?;
         assert!(!other_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn fs_refuses_to_publish_or_discard_replaced_staging() -> Result<(), Box<dyn Error>> {
+        let temporary = TempDir::create()?;
+        let staged = ok(create_staging(temporary.path(), "payload", b"ours"))?;
+        let staging_path = staged.path().to_path_buf();
+        fs::rename(&staging_path, temporary.path().join("moved"))?;
+        fs::write(&staging_path, b"theirs")?;
+        let target = temporary.path().join("manifest");
+        assert!(matches!(
+            publish_staged_new(&staged, &target),
+            Err(FsError::IdentityChanged)
+        ));
+        assert!(matches!(
+            discard_staging(staged),
+            Err(FsError::IdentityChanged)
+        ));
+        assert!(!target.exists());
+        assert_eq!(fs::read(staging_path)?, b"theirs");
         Ok(())
     }
 

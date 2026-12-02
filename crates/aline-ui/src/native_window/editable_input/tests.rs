@@ -84,6 +84,80 @@ fn apply(doc: &mut ReadonlyDocument, site: &InputView, edit: InputIntent) -> Res
 }
 
 #[test]
+fn container_input_covers_each_list_item_after_draft_shrinks_the_block() -> TestResult {
+    const LIST: &str = "- 第一项\n  - 子项\n- 第二项";
+    const SOURCE: &str = "- 第一项\n  - 子项\n- 第二项\n\n相邻正文";
+    let mut state = session(SOURCE, HistoryBudget::new(8, 4096), EditorMode::Visual)?;
+    let document = state.document_mut().ok_or("没有文档")?;
+    let index = ReaderIndex::new(document, 32)?;
+    let input = ContainerInput::new(document, &index, None).ok_or("没有容器输入区")?;
+    assert_eq!(input.rows, 0..3);
+    assert_eq!(input.presentation.projection.drawn_text(), LIST);
+    assert_eq!(document.core().history_node_count(), 0);
+
+    // 在旧阅读索引仍活动时删掉两个从属项。折叠范围取旧解析，所以既不会漏出
+    // 刚删除的阅读行，也不会把相邻正文视为输入区的一部分。
+    let target = 0..LIST.encode_utf16().count();
+    apply(
+        document,
+        &input.presentation.view,
+        InputIntent::Select(target.clone()),
+    )?;
+    apply(
+        document,
+        &input.presentation.view,
+        InputIntent::Replace(Some(target), "- 新".to_owned()),
+    )?;
+    assert!(!document.is_parse_current());
+    let input = ContainerInput::new(document, &index, None).ok_or("没有草稿输入区")?;
+    assert_eq!(input.rows, 0..3);
+    assert_eq!(input.presentation.projection.drawn_text(), "- 新");
+    assert_eq!(
+        document.current_snapshot()?.full_text(TEXT)?,
+        "- 新\n\n相邻正文"
+    );
+    assert_eq!(document.core().history_node_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn closing_a_clean_list_retains_a_deep_viewport_anchor_but_rejects_input_callbacks() -> TestResult {
+    const SOURCE: &str =
+        "- 第一项\n- 第二项\n- 第三项\n- 第四项\n- 第五项\n- 第六项\n- 末项\n\n相邻正文";
+    let mut state = session(SOURCE, HistoryBudget::new(8, 4096), EditorMode::Visual)?;
+    let document = state.document_mut().ok_or("没有文档")?;
+    let index = ReaderIndex::new(document, 32)?;
+    let input = ContainerInput::new(document, &index, None).ok_or("没有列表输入区")?;
+    let identity = &input.presentation.view.identity;
+    let projection = &input.presentation.projection;
+    // 模拟滚到长输入区后部时，排版测得的「末项」首字位置。
+    let local_drawn = projection.drawn_text().find("末项").ok_or("没有末项")?;
+    let core = document.edit_core()?;
+    let close = core.prepare_native_close(identity, 1)?.run()?;
+    assert_eq!(core.publish_native_input(close)?, CommitOutcome::Unchanged);
+    assert!(!core.has_open_block());
+    assert!(!input_geometry_matches(identity, document));
+    assert!(input_viewport_anchor_matches(identity, document));
+    let anchor = index.anchor_from_local(
+        document.parsed(),
+        projection,
+        local_drawn,
+        aline_buffer::Affinity::Before,
+        3.0,
+    )?;
+    assert_eq!(
+        anchor.source().byte_offset(),
+        SOURCE.find("末项").ok_or("没有末项")?
+    );
+    assert_eq!(
+        index.row_for_anchor(document.parsed(), EditorMode::Visual, &anchor)?,
+        6
+    );
+    assert_eq!(document.core().history_node_count(), 0);
+    Ok(())
+}
+
+#[test]
 fn blank_line_input_rebinds_after_commit_before_reader_refresh() -> TestResult {
     let mut state = session("- 父\r\n", HistoryBudget::new(8, 4096), EditorMode::Visual)?;
     let document = state.document_mut().ok_or("没有文档")?;
@@ -319,12 +393,17 @@ fn input_geometry_identity_rejects_input_config_mode_and_foreign_document_change
         }
         if scenario == "document" {
             let other = session("ab", HistoryBudget::new(8, 4096), EditorMode::Source)?;
-            assert!(!input_geometry_matches(
-                &view.identity,
-                other.document().ok_or("没有文档")?
-            ));
+            let other = other.document().ok_or("没有文档")?;
+            assert!(!input_geometry_matches(&view.identity, other));
+            assert!(!input_viewport_anchor_matches(&view.identity, other));
         } else {
             assert!(!input_geometry_matches(&view.identity, doc), "{scenario}");
+            if matches!(scenario, "input" | "config") {
+                assert!(
+                    !input_viewport_anchor_matches(&view.identity, doc),
+                    "{scenario}"
+                );
+            }
         }
     }
     Ok(())

@@ -209,8 +209,7 @@ pub(crate) fn open_staging(parent: &File, path: &Path) -> Result<File, StagingOp
         Ok(()) => Ok(file),
         Err(kind) => {
             remove_created_staging(parent, path, &name, &file);
-            drop(file);
-            Err(StagingOpenFailure::created(kind))
+            Err(StagingOpenFailure::created(kind, file))
         }
     }
 }

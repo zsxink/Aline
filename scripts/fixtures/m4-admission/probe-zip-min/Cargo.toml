@@ -1,0 +1,13 @@
+[package]
+name = "m4-admission-zip-min"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+# 只读主题包所需的最小 feature 集：flate2 的默认后端（miniz_oxide），
+# 不含写侧 zopfli，也不含 bzip2/lzma/zstd/aes 等本产品不解码的算法。
+# 仅用于依赖事实核对，不构成准入。
+[dependencies]
+zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }

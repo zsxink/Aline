@@ -92,8 +92,10 @@ pub(super) enum LeafKind {
     Text,
     /// 行内代码。
     Code,
-    /// 行内或块公式原文。
-    Math,
+    /// 行内公式原文。
+    InlineMath,
+    /// 块公式原文。
+    DisplayMath,
     /// 有限 HTML 的可见文字或字面标签。
     Html,
     /// 脚注引用；点击按导航索引跳转。
@@ -829,7 +831,8 @@ impl Builder {
         let kind = match node.kind() {
             PresentationKind::Text => Some(LeafKind::Text),
             PresentationKind::Code => Some(LeafKind::Code),
-            PresentationKind::InlineMath | PresentationKind::DisplayMath => Some(LeafKind::Math),
+            PresentationKind::InlineMath => Some(LeafKind::InlineMath),
+            PresentationKind::DisplayMath => Some(LeafKind::DisplayMath),
             PresentationKind::Html => Some(LeafKind::Html),
             PresentationKind::FootnoteReference => Some(LeafKind::FootnoteReference),
             PresentationKind::TaskMarker { checked } => {
@@ -1557,7 +1560,7 @@ mod tests {
         assert!(
             rows.iter()
                 .flat_map(leaves)
-                .any(|leaf| leaf.kind == LeafKind::Math)
+                .any(|leaf| matches!(leaf.kind, LeafKind::InlineMath | LeafKind::DisplayMath))
         );
         assert!(
             rows.iter()

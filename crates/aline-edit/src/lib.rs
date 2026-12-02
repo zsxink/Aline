@@ -7,6 +7,7 @@
 
 mod block_commands;
 mod budget;
+mod code_language;
 mod command;
 mod errors;
 mod find;
@@ -25,6 +26,7 @@ mod validate;
 
 pub use block_commands::{BlockCommand, ParagraphStyle, plan_block_command, plan_task_toggle};
 pub use budget::EditBudget;
+pub use code_language::plan_code_language;
 pub use command::{EditCommand, EditContext, EditMode, GroupReason, InlineFormat, SourceEdit};
 pub use find::{
     FindBudget, FindCase, FindMatch, FindReplacement, FindResults, FindVersion, find_matches,
@@ -32,6 +34,7 @@ pub use find::{
 };
 pub use input::{RawBlockEdit, is_blank_input_anchor, plan_raw_block_input};
 pub use markdown_format::plan_markdown_format;
+pub use permissions::validate_visual_insertion;
 pub use plan::{ChangePlan, NoChangeReason, PlanOutcome, Preview, plan_change};
 pub use refusal::{BudgetKind, EditRefusal, RereadFailure};
 pub use table::{

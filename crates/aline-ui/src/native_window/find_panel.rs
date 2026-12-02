@@ -313,6 +313,20 @@ pub(super) struct FindPanel {
 impl EventEmitter<FindEvent> for FindPanel {}
 
 impl FindPanel {
+    pub(super) fn set_translator(&mut self, translator: Rc<Translator>, cx: &mut Context<Self>) {
+        if let Ok(copy) = FindCopy::new(&translator) {
+            self.query.update(cx, |query, cx| {
+                query.set_placeholder(copy.query.clone(), cx);
+            });
+            self.replacement.update(cx, |replacement, cx| {
+                replacement.set_placeholder(copy.replacement.clone(), cx);
+            });
+            self.translator = translator;
+            self.copy = copy;
+            cx.notify();
+        }
+    }
+
     fn new(translator: Rc<Translator>, copy: FindCopy, cx: &mut Context<Self>) -> Self {
         let query = cx.new(|cx| {
             TextField::new(
@@ -445,7 +459,21 @@ impl FindPanel {
         }
     }
 
-    fn is_composing(&self, cx: &App) -> bool {
+    // 查找面板的焦点查询待后续与设置面板焦点迁移一并接入（任务 5.4）。
+    #[expect(
+        dead_code,
+        reason = "查找面板焦点查询待任务 5.4 的统一设置面板焦点迁移接入"
+    )]
+    pub(super) fn focused_field(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
+        [&self.query, &self.replacement]
+            .into_iter()
+            .find_map(|field| {
+                let focus = field.read(cx).focus_handle();
+                focus.is_focused(window).then(|| focus.clone())
+            })
+    }
+
+    pub(super) fn is_composing(&self, cx: &App) -> bool {
         self.query.read(cx).is_composing() || self.replacement.read(cx).is_composing()
     }
 

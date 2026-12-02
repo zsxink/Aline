@@ -2,6 +2,8 @@
 //! 文件写盘协调器随可编辑文档会话创建，只处理已打开目标的队列与结算。
 
 mod composition;
+#[cfg(any(test, target_os = "macos"))]
+mod diagnostics;
 mod doc_core;
 mod identity;
 mod mode;
@@ -43,12 +45,12 @@ pub(crate) use readonly_session::{AutosaveAction, OpenTimings, StageTimer, Stage
 pub(crate) use statistics::DocumentStatistics;
 
 pub(crate) use recovery::{
-    MAX_RESOURCE_BYTES, PreparedRecovery, RecoveryAction, RecoveryCloseJob, RecoveryConfig,
-    RecoveryConfigError, RecoveryDiscardCompletion, RecoveryDiscardJob, RecoveryDocumentId,
-    RecoveryGenerationStatus, RecoveryLineageDisposition, RecoveryPrepareJob, RecoveryPublishJob,
-    RecoveryResourceSource, RecoveryRestoreCompletion, RecoveryRestoreJob, RecoveryScan,
-    RecoverySettlement, RecoveryStart, RecoveryStore, RecoveryStoreError, RestoredRecovery,
-    RetireOutcome, UnavailableResources, create_default_root,
+    MAX_RESOURCE_BYTES, MAX_RESOURCE_COUNT, PreparedRecovery, RecoveryAction, RecoveryCloseJob,
+    RecoveryConfig, RecoveryConfigError, RecoveryDiscardCompletion, RecoveryDiscardJob,
+    RecoveryDocumentId, RecoveryGenerationStatus, RecoveryLineageDisposition, RecoveryPrepareJob,
+    RecoveryPublishJob, RecoveryResourceSource, RecoveryRestoreCompletion, RecoveryRestoreJob,
+    RecoveryScan, RecoverySettlement, RecoveryStart, RecoveryStore, RecoveryStoreError,
+    RestoredRecovery, RetireOutcome, UnavailableResources, create_default_root,
 };
 /// 恢复根仅由 crate 内测试直接构造；生产根接线归 4.2。
 #[cfg(test)]
@@ -72,7 +74,7 @@ pub(crate) use readonly_session::{
     AssociationCommand, AssociationOutcome, AssociationStep, SaveTargetCommand,
 };
 /// 图片目录设置的失败分类只由只读会话测试入口使用。
-#[cfg(test)]
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) use resources::ImageSettingsError;
 /// 4.2b 窗口与恢复接线将消费的资源面；接线前仅由 crate 内测试命名。
 #[allow(unused_imports)]

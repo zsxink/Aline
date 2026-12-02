@@ -455,6 +455,10 @@ class WindowDriver:
                 selected = re.search(
                     r'^\s*(\d+) text field \(selected, settable\), Value: '
                     + re.escape(name), tree, re.M)
+                if selected is None:
+                    # 某些列视图只用预览标题暴露选中项，文本域本身没有 selected 属性。
+                    selected = re.search(r'^\s*(\d+) text ' + re.escape(name) + r'\s*$',
+                                         tree, re.M)
                 if where is not None and selected is not None:
                     break
                 time.sleep(0.2)

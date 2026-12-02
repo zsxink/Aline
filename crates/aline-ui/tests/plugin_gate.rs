@@ -319,10 +319,13 @@ fn unrelated_capability_change_invalidates_in_flight_task() -> Result<(), Box<dy
 }
 
 /// 本轮已登记的内置能力：图片预览、代码高亮与表格增强。
-const REGISTERED_BUILT_INS: [CapabilityId; 3] = [
+const REGISTERED_BUILT_INS: [CapabilityId; 6] = [
     CapabilityId::IMAGE_PREVIEW,
     CapabilityId::HIGHLIGHT,
     CapabilityId::TABLE,
+    CapabilityId::MATH,
+    CapabilityId::MERMAID,
+    CapabilityId::EXPORT,
 ];
 
 #[test]
@@ -361,5 +364,40 @@ fn built_in_hosted_dispatch_returns_no_intents() -> Result<(), Box<dyn Error>> {
             "{capability:?} 的计算归宿主侧，提供者不返回意图"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn independent_mermaid_assets_survive_export_switch_but_not_mermaid_cycle()
+-> Result<(), Box<dyn Error>> {
+    let mut gate = PluginGate::with_builtin_providers()?;
+    let doc = new_doc("~~~mermaid\nflowchart LR\nA-->B\n~~~\n", 1)?;
+    for export in [false, true] {
+        for mermaid in [false, true] {
+            gate.publish_enabled(enabled_capabilities(EffectivePlugins {
+                mermaid,
+                export,
+                ..all_plugins()
+            }));
+            assert_eq!(gate.begin_diagram_task(&doc).is_ok(), mermaid);
+        }
+    }
+
+    let current = gate.begin_diagram_task(&doc)?;
+    gate.publish_enabled(enabled_capabilities(EffectivePlugins {
+        export: false,
+        ..all_plugins()
+    }));
+    assert!(gate.adopt(&current, &doc, RequestInput::None).is_ok());
+    gate.publish_enabled(enabled_capabilities(EffectivePlugins {
+        mermaid: false,
+        export: false,
+        ..all_plugins()
+    }));
+    gate.publish_enabled(enabled_capabilities(all_plugins()));
+    assert!(matches!(
+        gate.adopt(&current, &doc, RequestInput::None),
+        Err(PluginGateError::StalePluginGeneration { .. })
+    ));
     Ok(())
 }

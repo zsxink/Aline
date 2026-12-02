@@ -172,7 +172,7 @@ impl NativeDocumentWindow {
         document.navigate(&identity, &selection)?;
         let viewport_width = f32::from(window.viewport_size().width);
         let metrics = content_metrics(viewport_width, viewport_width);
-        match reader.prepare(document, window, metrics, &self.fonts) {
+        match reader.prepare(document, window, metrics, &self.appearance) {
             Ok(true) => reader.schedule_height_hint(window, cx),
             Ok(false) => {}
             Err(error) => {

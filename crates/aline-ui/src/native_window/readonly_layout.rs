@@ -11,7 +11,7 @@ use aline_app_core::{DEFAULT_LARGE_DOCUMENT_SOURCE_THRESHOLD_BYTES, LARGE_SOURCE
 use aline_buffer::{
     Affinity, LineIndex, LineIndexBudget, SnapshotId, SrcOffset, SrcRange, TextBudget,
 };
-use aline_markdown::{MappingBudget, Parsed, Projection, ProjectionId};
+use aline_markdown::{BlockKind, MappingBudget, Parsed, Projection, ProjectionId};
 
 const SOURCE_FRAGMENT_BYTES: usize = 4096;
 // 在 UTF-8 字符内部截断时，非末片最多回退三个字节。
@@ -185,6 +185,41 @@ impl ReaderIndex {
     /// 返回可视化行计划；行号来自同一 `ReaderIndex` 的虚拟顺序。
     pub(super) fn content_row(&self, row: usize) -> Option<&ContentRow> {
         self.visual.row(row)
+    }
+    /// 返回源码行上开始的代码块在可视化索引中的行号。
+    pub(super) fn code_starting_on_source_row(&self, row: usize) -> Option<usize> {
+        let line = self.source.get(row)?.byte_range();
+        let rows = self.visual.rows();
+        let index = rows.partition_point(|content| content.source.start < line.start);
+        rows.get(index)
+            .filter(|content| {
+                content.source.start < line.end && matches!(content.block, Block::Code { .. })
+            })
+            .map(|_| index)
+    }
+    /// 定位展开为多行的顶层容器；按该索引的解析快照确定从属行。
+    ///
+    /// 草稿可改变容器结束位置。阅读行仍属于原解析，因而不能用当前草稿的结束
+    /// 偏移来决定哪些阅读行被输入区覆盖。
+    pub(super) fn visual_container_rows<'a>(
+        &self,
+        parsed: &'a Parsed,
+        block_start: usize,
+    ) -> Option<(&'a SrcRange, Range<usize>)> {
+        self.check(parsed).ok()?;
+        let blocks = parsed.blocks();
+        let root = blocks
+            .binary_search_by_key(&block_start, |block| block.range().byte_range().start)
+            .ok()?;
+        let block = &blocks[root];
+        if !matches!(block.kind(), BlockKind::List | BlockKind::BlockQuote) {
+            return None;
+        }
+        let source = block.range().byte_range();
+        let rows = self.visual.rows();
+        let first = rows.partition_point(|row| row.source.start < source.start);
+        let after = rows.partition_point(|row| row.source.start < source.end);
+        (after - first > 1).then_some((block.range(), first..after))
     }
     pub(super) fn source_range(
         &self,
@@ -917,6 +952,24 @@ mod tests {
                 .drawn_text(),
             ""
         );
+        Ok(())
+    }
+
+    #[test]
+    fn source_row_controls_only_target_code_block_opening_lines() -> Result<(), Box<dyn Error>> {
+        let loaded = session(b"head\n\n> ```rust\n> a\n> ```\n\n    b\n    c\n\ntail\n")?;
+        let document = loaded.document().ok_or("document")?;
+        let index = ReaderIndex::new(document, 100)?;
+        let source_rows = (0..index.row_count(EditorMode::Source))
+            .filter(|&row| index.code_starting_on_source_row(row).is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(source_rows, vec![2, 6]);
+        for row in source_rows {
+            let visual = index.code_starting_on_source_row(row).ok_or("code row")?;
+            let projection =
+                index.projection(document.parsed(), EditorMode::Visual, visual, 4096)?;
+            assert_eq!(projection.drawn_text(), if row == 2 { "a" } else { "b\nc" });
+        }
         Ok(())
     }
 

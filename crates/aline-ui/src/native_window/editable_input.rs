@@ -55,11 +55,12 @@ use crate::{
 
 #[cfg(test)]
 use super::edit_error_key;
+use super::readonly_layout::ReaderIndex;
+use super::theme_style::{NativeTheme, TextAppearance};
 use super::{NativeDocumentWindow, PreparedLayout, SaveIntent, tokens};
 
 const MAX_INPUT_BYTES: usize = 64 * 1024;
 const MAPPING: MappingBudget = MappingBudget::new(MAX_INPUT_BYTES, MAX_INPUT_BYTES + 1);
-const LINE_HEIGHT: f32 = 25.0;
 
 /// Source 的虚拟行以该帧的绝对源码范围为入口，只接受范围内的同一局部输入。
 #[derive(Clone)]
@@ -1618,6 +1619,7 @@ struct InputGeometry {
     projection: ProjectionId,
     bounds: Bounds<Pixels>,
     layout: PreparedLayout,
+    line_height: f32,
     viewport: gpui::Size<Pixels>,
     scale: u32,
 }
@@ -1635,18 +1637,28 @@ pub(super) struct InputRowLayout {
     host: WeakEntity<NativeDocumentWindow>,
 }
 
-fn input_geometry_matches(identity: &InputIdentity, document: &ReadonlyDocument) -> bool {
+fn input_geometry_owner_matches(identity: &InputIdentity, document: &ReadonlyDocument) -> bool {
     let core = document.core();
     core.is_document_alive()
         && identity.document_id() == core.document_id()
         && identity.working_version() == core.version()
         && identity.parse_config_generation() == core.parse_config_generation()
-        && identity.request_id() == core.derived_request_id()
+}
+
+fn input_geometry_matches(identity: &InputIdentity, document: &ReadonlyDocument) -> bool {
+    input_geometry_owner_matches(identity, document)
+        && identity.request_id() == document.core().derived_request_id()
+}
+
+fn input_viewport_anchor_matches(identity: &InputIdentity, document: &ReadonlyDocument) -> bool {
+    input_geometry_owner_matches(identity, document)
+        && identity.snapshot_id() == document.parsed().snapshot().id()
 }
 
 impl InputRowLayout {
-    pub(super) fn matches(&self, document: &ReadonlyDocument) -> bool {
-        input_geometry_matches(&self.identity, document)
+    /// 关块会使输入回调失效；字节和快照仍相同时，旧几何可以换算只读滚动锚点。
+    pub(super) fn matches_viewport_anchor(&self, document: &ReadonlyDocument) -> bool {
+        input_viewport_anchor_matches(&self.identity, document)
     }
 
     pub(super) fn is_current(&self, cx: &App) -> bool {
@@ -1655,7 +1667,7 @@ impl InputRowLayout {
                 host.state
                     .session
                     .document()
-                    .is_some_and(|document| self.matches(document))
+                    .is_some_and(|document| input_geometry_matches(&self.identity, document))
             })
             .unwrap_or(false)
     }
@@ -2128,6 +2140,9 @@ impl NativeDocumentWindow {
         // 也必须靠本次结算恢复 1 秒计时。
         self.note_document_activity(window, cx);
         self.refresh_composing_input_frame(frame);
+        if let Some(outcome) = composition {
+            self.finish_export_wait(outcome, window, cx);
+        }
         // 组合自然结束后立即以该结束结果结算组合期保存等待并继续原保存意图。
         // 组合仍活动时 `composition` 必为 None，这里不会误结算。
         if let Some(outcome) = composition
@@ -2428,7 +2443,7 @@ impl NativeDocumentWindow {
         self.composing_input_frame = None;
     }
 
-    fn input_millis(&self) -> u64 {
+    pub(super) fn input_millis(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
@@ -2635,7 +2650,10 @@ impl InputHandler for DocumentInput {
             } else {
                 start.x
             };
-            Some(Bounds::new(point(x, start.y), size(width, px(LINE_HEIGHT))))
+            Some(Bounds::new(
+                point(x, start.y),
+                size(width, px(geometry.line_height)),
+            ))
         })
     }
 
@@ -2688,31 +2706,124 @@ impl InputHandler for DocumentInput {
 pub(super) fn render(
     document: &mut ReadonlyDocument,
     site: InputSite,
+    appearance: TextAppearance,
+    theme: &NativeTheme,
     focus: FocusHandle,
     cx: &Context<NativeDocumentWindow>,
 ) -> Option<(AnyElement, InputFrame, InputRowLayout)> {
-    let (_, current) = InputView::current(document)?;
-    let view = InputView::new(document, site)?;
-    let bound = view.bound(&view.identity)?;
-    let styled = StyledText::new(gpui::SharedString::from(bound.drawn_text().to_owned()));
-    let selected = bound
-        .utf16_from_source_selection(current.selection())
-        .ok()?;
-    let selected = bound.drawn_from_utf16(&selected).ok()?.byte_range();
-    let marked = InputView::marked(document, &current).and_then(|selected| {
-        let selected = bound.utf16_from_source_selection(&selected).ok()?;
-        Some(bound.drawn_from_utf16(&selected).ok()?.byte_range())
-    });
-    let caret = if current.selection().is_reversed() {
-        selected.start
-    } else {
-        selected.end
-    };
+    let (identity, current) = InputView::current(document)?;
+    let view = InputView::from_snapshot(site, identity, &current)?;
+    let presentation = InputPresentation::new(document, &current, view)?;
+    Some(render_presentation(
+        presentation,
+        appearance,
+        theme,
+        focus,
+        cx,
+    ))
+}
+
+/// 多阅读行共享一个顶层输入区。先完成输入投影，成功后阅读面才合并行。
+pub(super) struct ContainerInput {
+    pub(super) rows: Range<usize>,
+    presentation: InputPresentation,
+}
+
+impl ContainerInput {
+    pub(super) fn new(
+        document: &mut ReadonlyDocument,
+        index: &ReaderIndex,
+        active: Option<&SourceInputSite>,
+    ) -> Option<Self> {
+        if !document.core().has_open_block() || document.core().mode() != EditorMode::Visual {
+            return None;
+        }
+        let (identity, current) = InputView::current(document)?;
+        let opened = document.core().visual_block_range(&current).ok()??;
+        let (container, rows) =
+            index.visual_container_rows(document.parsed(), opened.byte_range().start)?;
+        // 使用容器范围绑定输入区，首个阅读行可能在引用或松散列表标记之后开始。
+        let site = InputSite::for_row(document, container.clone(), active)?;
+        if site.cell.is_some() {
+            return None;
+        }
+        let view = InputView::from_snapshot(site, identity, &current)?;
+        let presentation = InputPresentation::new(document, &current, view)?;
+        Some(Self { rows, presentation })
+    }
+
+    pub(super) fn render(
+        &self,
+        appearance: TextAppearance,
+        theme: &NativeTheme,
+        focus: FocusHandle,
+        cx: &Context<NativeDocumentWindow>,
+    ) -> (AnyElement, InputFrame, InputRowLayout) {
+        render_presentation(self.presentation.clone(), appearance, theme, focus, cx)
+    }
+}
+
+#[derive(Clone)]
+struct InputPresentation {
+    view: InputView,
+    projection: Projection,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    caret: usize,
+}
+
+impl InputPresentation {
+    fn new(
+        document: &ReadonlyDocument,
+        current: &CurrentSnapshot,
+        view: InputView,
+    ) -> Option<Self> {
+        let bound = view.bound(&view.identity)?;
+        let selected = bound
+            .utf16_from_source_selection(current.selection())
+            .ok()?;
+        let selected = bound.drawn_from_utf16(&selected).ok()?.byte_range();
+        let marked = InputView::marked(document, current).and_then(|selected| {
+            let selected = bound.utf16_from_source_selection(&selected).ok()?;
+            Some(bound.drawn_from_utf16(&selected).ok()?.byte_range())
+        });
+        let caret = if current.selection().is_reversed() {
+            selected.start
+        } else {
+            selected.end
+        };
+        Some(Self {
+            projection: bound.projection().clone(),
+            view,
+            selected,
+            marked,
+            caret,
+        })
+    }
+}
+
+fn render_presentation(
+    presentation: InputPresentation,
+    appearance: TextAppearance,
+    theme: &NativeTheme,
+    focus: FocusHandle,
+    cx: &Context<NativeDocumentWindow>,
+) -> (AnyElement, InputFrame, InputRowLayout) {
+    let InputPresentation {
+        view,
+        projection: input_projection,
+        selected,
+        marked,
+        caret,
+    } = presentation;
+    let styled = StyledText::new(gpui::SharedString::from(
+        input_projection.drawn_text().to_owned(),
+    ));
     let layout = PreparedLayout::new(styled.layout().clone());
     let text_bounds = Rc::new(Cell::new(None));
     let layout_bounds = text_bounds.clone();
     let row_layout = InputRowLayout {
-        projection: bound.projection().clone(),
+        projection: input_projection,
         prepared: layout.clone(),
         text_bounds,
         identity: view.identity.clone(),
@@ -2731,17 +2842,27 @@ pub(super) fn render(
     let handler_frame = frame.clone();
     let menu_frame = frame.clone();
     let menu_host = host.clone();
-    Some((
+    let line_height = appearance.height;
+    let caret_color = theme.content(&["colors", "caret"], tokens::ACCENT);
+    let mark_color = theme.content(&["colors", "marker"], tokens::ACCENT);
+    let selected_color = theme.content(&["colors", "selection"], tokens::BORDER);
+    (
         div()
             .relative()
             .w_full()
-            .min_h(px(LINE_HEIGHT))
-            .line_height(px(LINE_HEIGHT))
-            .child(styled)
-            .on_children_prepainted(move |bounds, _, _| {
-                prepainted.mark_prepainted();
-                layout_bounds.set(bounds.first().copied());
-            })
+            .min_h(px(line_height))
+            .line_height(px(line_height))
+            .font(appearance.font)
+            .text_align(appearance.alignment)
+            .text_size(px(appearance.size))
+            .text_color(rgb(appearance.color))
+            .child(super::readonly_reader::wrapping_text(
+                "editable-text-scroll",
+                styled.into_any_element(),
+                appearance.wrap,
+                prepainted,
+                layout_bounds,
+            ))
             .when(table_cell, |editor| {
                 editor.on_mouse_down(MouseButton::Right, move |event, window, cx| {
                     let _ = menu_host.update(cx, |host, cx| {
@@ -2789,12 +2910,10 @@ pub(super) fn render(
                         if !focus.is_focused(window) {
                             return;
                         }
-                        for (range, color) in marked
-                            .into_iter()
-                            .map(|range| (range, tokens::ACCENT))
-                            .chain(
+                        for (range, color) in
+                            marked.into_iter().map(|range| (range, mark_color)).chain(
                                 (selected.start != selected.end)
-                                    .then_some((selected, tokens::BORDER)),
+                                    .then_some((selected, selected_color)),
                             )
                         {
                             let start = layout.position_for_index(range.start).ok().flatten();
@@ -2805,7 +2924,10 @@ pub(super) fn render(
                                 let width = (end.x - start.x).abs();
                                 window.paint_quad(fill(
                                     Bounds::new(
-                                        point(start.x.min(end.x), start.y + px(LINE_HEIGHT - 2.0)),
+                                        point(
+                                            start.x.min(end.x),
+                                            start.y + px((line_height - 2.0).max(0.0)),
+                                        ),
                                         size(width, px(2.0)),
                                     ),
                                     rgb(color),
@@ -2814,8 +2936,8 @@ pub(super) fn render(
                         }
                         if let Ok(Some(caret)) = layout.position_for_index(caret) {
                             window.paint_quad(fill(
-                                Bounds::new(caret, size(px(1.5), px(LINE_HEIGHT))),
-                                rgb(tokens::ACCENT),
+                                Bounds::new(caret, size(px(1.5), px(line_height))),
+                                rgb(caret_color),
                             ));
                         }
                         let handler = DocumentInput {
@@ -2826,6 +2948,7 @@ pub(super) fn render(
                                 projection,
                                 bounds,
                                 layout,
+                                line_height,
                                 viewport: window.viewport_size(),
                                 scale: window.scale_factor().to_bits(),
                             }),
@@ -2841,7 +2964,7 @@ pub(super) fn render(
             .into_any_element(),
         frame,
         row_layout,
-    ))
+    )
 }
 
 #[cfg(test)]

@@ -12,10 +12,11 @@ use gpui::{
 };
 
 use super::body_image_cache::image_format;
+use super::diagram_output::{DIAGRAM_COMMANDS, DiagramCommand};
 use super::insert_dialog::InsertKind;
 use super::readonly_reader::ContextTarget;
 use super::{NativeDocumentWindow, tokens};
-use crate::body_image::{BodyImageSource, local_destination_path, resolve_body_image};
+use crate::body_image::{local_destination_path, resolve_body_image};
 use crate::document::MAX_RESOURCE_BYTES;
 use crate::image_actions::{
     ImageAction, LocalState, PlatformImageCapabilities, image_action_states,
@@ -32,6 +33,8 @@ pub(super) enum ContextCommand {
     InsertImage,
     /// 图片资源操作。
     Image(ImageAction),
+    /// 当前 Mermaid 图表的独立资产操作。
+    Diagram(DiagramCommand),
 }
 
 /// 一个菜单项。
@@ -159,8 +162,6 @@ pub(super) struct ImagePayload {
 pub(super) enum ImagePayloadError {
     /// 引用类型不支持、文件缺失或超过上限。
     Unavailable,
-    /// 读取失败。
-    Io,
 }
 
 impl fmt::Display for ImagePayloadError {
@@ -183,10 +184,7 @@ pub(super) fn load_image_payload(
     let image = resolve_body_image(destination, document_dir, Some(budget))
         .map_err(|_| ImagePayloadError::Unavailable)?;
     let format = image.format();
-    let bytes = match image.source() {
-        BodyImageSource::Local(path) => read_bounded(path, budget.max_source_bytes())?,
-        BodyImageSource::Bytes(bytes) => bytes.clone(),
-    };
+    let bytes = image.into_bytes();
     // 本地 SVG 的复制字节经过净化，名字仍取原文件名；其余按格式给出
     // `image.<ext>`，避免建议名依赖文档目标里的目录结构。
     let suggested_name = local_destination_path(destination, document_dir)
@@ -204,24 +202,9 @@ pub(super) fn load_image_payload(
     })
 }
 
-/// 以预算上限读取文件；预检后文件变大时按超限拒绝，不无限分配。
-fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, ImagePayloadError> {
-    use std::io::Read;
-
-    let file = std::fs::File::open(path).map_err(|_| ImagePayloadError::Io)?;
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|_| ImagePayloadError::Io)?;
-    if bytes.len() as u64 > limit {
-        return Err(ImagePayloadError::Unavailable);
-    }
-    Ok(bytes)
-}
-
-/// 图片操作读取预算：只收紧源字节，其余维度交给入口校验与解码器。
+/// 图片操作复用正文图片的解码预算。
 pub(super) fn image_action_budget() -> MediaBudget {
-    MediaBudget::new(MAX_RESOURCE_BYTES as u64, u64::MAX, u64::MAX, u32::MAX)
+    crate::media::BODY_IMAGE_BUDGET
 }
 
 /// 另存为建议文件名：本地引用取原文件名，其余退回 `image`。
@@ -270,12 +253,28 @@ impl NativeDocumentWindow {
         }
         let items = match &target {
             ContextTarget::Text => text_menu_items(),
+            ContextTarget::Diagram(_) => DIAGRAM_COMMANDS
+                .iter()
+                .copied()
+                .map(|command| ContextMenuItem {
+                    label_key: command.label_key(),
+                    command: ContextCommand::Diagram(command),
+                    enabled: true,
+                    reason_key: None,
+                })
+                .collect(),
             ContextTarget::Image(destination) => {
                 let directory = document.path().parent().unwrap_or(Path::new(""));
                 image_menu_items(destination, directory, MAX_RESOURCE_BYTES as u64)
             }
         };
-        if items.is_empty() {
+        if items.is_empty()
+            || (matches!(target, ContextTarget::Diagram(_))
+                && self
+                    .plugins
+                    .check_capability(aline_plugin::CapabilityId::MERMAID)
+                    .is_err())
+        {
             return;
         }
         let document_id = document.core().document_id().clone();
@@ -506,6 +505,16 @@ impl NativeDocumentWindow {
             ContextCommand::AddLink => self.open_insert_dialog(InsertKind::Link, window, cx),
             ContextCommand::InsertImage => {
                 self.open_insert_dialog(InsertKind::Image, window, cx);
+            }
+            ContextCommand::Diagram(command) => {
+                if let ContextTarget::Diagram(key) = menu.target
+                    && self.state.session.document().is_some_and(|document| {
+                        document.core().document_id() == &menu.document
+                            && document.core().version() == menu.version
+                    })
+                {
+                    self.run_diagram_command(command, Some(key), window, cx);
+                }
             }
             ContextCommand::Image(action) => {
                 if let ContextTarget::Image(destination) = menu.target {
@@ -876,7 +885,8 @@ mod tests {
     }
 
     #[test]
-    fn image_action_budget_only_caps_the_source_bytes() {
+    fn image_action_budget_uses_body_image_limits() {
+        assert_eq!(image_action_budget(), crate::media::BODY_IMAGE_BUDGET);
         assert_eq!(
             image_action_budget().max_source_bytes(),
             MAX_RESOURCE_BYTES as u64

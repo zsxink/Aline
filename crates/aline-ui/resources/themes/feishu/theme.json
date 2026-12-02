@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "feishu",
+  "name": "飞书",
+  "description": "蓝色强调与清晰的文档分区。",
+  "version": "1.0.0",
+  "files": {
+    "markdown": "markdown.json",
+    "application": "application.json",
+    "highlight": "highlight.json"
+  },
+  "previews": {
+    "light": "previews/light.png",
+    "dark": "previews/dark.png",
+    "sepia": "previews/sepia.png"
+  }
+}

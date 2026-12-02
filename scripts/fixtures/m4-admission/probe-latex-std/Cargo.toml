@@ -1,0 +1,12 @@
+[package]
+name = "m4-admission-latex-std"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+# 最小可行 feature 集：只要 SVG 输出（std），不要 png（tiny-skia）与 egui。
+# 仅用于依赖事实核对。
+[dependencies]
+latex-rust = { version = "=2.1.1", default-features = false, features = ["std"] }

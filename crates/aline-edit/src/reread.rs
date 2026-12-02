@@ -14,6 +14,8 @@ use crate::refusal::{BudgetKind, EditRefusal, RereadFailure};
 pub(crate) enum RereadContract {
     /// 手动格式化保留绘制语义、块结构和受保护原片段。
     MarkdownFormat,
+    /// 语言更改须在原容器位置保留代码正文和邻接语义。
+    CodeLanguage(crate::code_language::CodeLanguageExpectation),
     /// 段落和列表的目标种类及邻接块范围。
     Block {
         start: usize,
@@ -109,6 +111,9 @@ pub(crate) fn verify(
             crate::list_commands::verify_move(expected, before, candidate, patches, budget)
         }
         RereadContract::MarkdownFormat => crate::markdown_format::verify(before, candidate, budget),
+        RereadContract::CodeLanguage(expected) => {
+            crate::code_language::verify(expected, before, candidate)
+        }
         RereadContract::Source => Ok(()),
         RereadContract::Table(expected) => crate::table::verify_table(expected, candidate, budget),
         RereadContract::RawBlock => reject_raw_fallback(candidate),

@@ -231,47 +231,105 @@ fn prepare_checked_replace_with(
     cancellation: &Cancellation,
     open_staging: impl FnOnce(&File, &Path) -> Result<File, super::platform::StagingOpenFailure>,
 ) -> Result<PreparedReplacement, AtomicFailure> {
-    let stage = AtomicStage::Prepare;
-    let target = expected.path();
-    let no_staging = |kind| AtomicFailure::new(kind, None);
-    validate_paths(target, staging)
-        .map_err(|reason| no_staging(AtomicFailureKind::InvalidInput { reason }))?;
-    let needed = encoded.bytes().len();
-    let limit = budget.max_bytes();
-    if needed > limit {
-        return Err(no_staging(AtomicFailureKind::Budget { needed, limit }));
-    }
     let version = expected
         .storage
         .version()
         .next()
-        .map_err(|_| no_staging(AtomicFailureKind::VersionExhausted))?;
-    expected.recheck(stage, cancellation).map_err(no_staging)?;
-    check_cancel(cancellation, AtomicStage::Create).map_err(no_staging)?;
-    let mut file = open_staging(&expected.parent, staging).map_err(|failure| {
-        // 创建后失败同样携带调用方提供的路径；路径不保证仍存在，宿主需自行核对。
-        AtomicFailure::new(failure.kind, failure.created.then(|| staging.to_path_buf()))
-    })?;
-    let created = || Some(staging.to_path_buf());
-    // 独占创建可能发生在另一个目录实例中；创建只是准备，此时仍未写入文档字节。
-    expected
-        .check_parent(AtomicStage::Create)
-        .map_err(|kind| AtomicFailure::new(kind, created()))?;
-    check_staging_identity(&file, staging, AtomicStage::Create)?;
-    expected
-        .check_parent(AtomicStage::Create)
-        .map_err(|kind| AtomicFailure::new(kind, created()))?;
-    write_staging_owned(&mut file, encoded.bytes(), staging, budget, cancellation)?;
+        .map_err(|_| AtomicFailure::new(AtomicFailureKind::VersionExhausted, None))?;
+    let file = prepare_replacement_file(
+        encoded.bytes(),
+        expected,
+        staging,
+        budget,
+        cancellation,
+        open_staging,
+    )?;
     Ok(PreparedReplacement {
         prepared: PreparedAtomic {
             encoded: encoded.clone(),
-            target: target.to_path_buf(),
+            target: expected.path().to_path_buf(),
             staging: staging.to_path_buf(),
             file,
         },
         expected: expected.clone(),
         version,
     })
+}
+
+fn prepare_replacement_file(
+    bytes: &[u8],
+    expected: &ExistingTarget,
+    staging: &Path,
+    budget: IoBudget,
+    cancellation: &Cancellation,
+    open_staging: impl FnOnce(&File, &Path) -> Result<File, super::platform::StagingOpenFailure>,
+) -> Result<File, AtomicFailure> {
+    let stage = AtomicStage::Prepare;
+    let no_staging = |kind| AtomicFailure::new(kind, None);
+    validate_paths(expected.path(), staging)
+        .map_err(|reason| no_staging(AtomicFailureKind::InvalidInput { reason }))?;
+    let needed = bytes.len();
+    let limit = budget.max_bytes();
+    if needed > limit {
+        return Err(no_staging(AtomicFailureKind::Budget { needed, limit }));
+    }
+    expected.recheck(stage, cancellation).map_err(no_staging)?;
+    check_cancel(cancellation, AtomicStage::Create).map_err(no_staging)?;
+    let mut file =
+        open_staging(&expected.parent, staging).map_err(|failure| match failure.file {
+            Some(file) => AtomicFailure::new(failure.kind, Some(staging.to_path_buf()))
+                .retain_unpublished_replacement(Arc::clone(&expected.parent), file),
+            None => no_staging(failure.kind),
+        })?;
+    let created = || Some(staging.to_path_buf());
+    let write = (|| {
+        // 向 staging 写入前复验父目录与文件身份。
+        expected
+            .check_parent(AtomicStage::Create)
+            .map_err(|kind| AtomicFailure::new(kind, created()))?;
+        check_staging_identity(&file, staging, AtomicStage::Create)?;
+        expected
+            .check_parent(AtomicStage::Create)
+            .map_err(|kind| AtomicFailure::new(kind, created()))?;
+        write_staging_owned(&mut file, bytes, staging, budget, cancellation)
+    })();
+    if let Err(error) = write {
+        return Err(error.retain_unpublished_replacement(Arc::clone(&expected.parent), file));
+    }
+    Ok(file)
+}
+
+impl ExistingTarget {
+    /// 原样发布非 Markdown 产物，复用既有文档的身份与访问元数据保护。
+    ///
+    /// 目标须与观察字节及身份匹配。调用方提供同目录、尚不存在的 staging 路径，
+    /// 且在收到失败时可以清理经核验仍属于本操作的 staging。
+    pub fn replace_bytes(
+        &self,
+        bytes: &[u8],
+        staging: &Path,
+        budget: IoBudget,
+        cancellation: &Cancellation,
+    ) -> Result<(ReplacementDurability, ReplacementCleanup), AtomicFailure> {
+        let file = prepare_replacement_file(
+            bytes,
+            self,
+            staging,
+            budget,
+            cancellation,
+            open_staging_checked,
+        )?;
+        finish_replacement(
+            self,
+            bytes,
+            staging,
+            file,
+            cancellation,
+            transfer_metadata,
+            publish_existing_checked,
+            File::sync_all,
+        )
+    }
 }
 
 impl PreparedReplacement {
@@ -307,28 +365,62 @@ impl PreparedReplacement {
             encoded,
             target,
             staging,
-            mut file,
+            file,
         } = prepared;
-        let owned = |kind| AtomicFailure::new(kind, Some(staging.clone()));
+        let (durability, cleanup) = finish_replacement(
+            &expected,
+            encoded.bytes(),
+            &staging,
+            file,
+            cancellation,
+            transfer,
+            replace,
+            sync_parent,
+        )?;
+        Ok(ReplacementReceipt {
+            encoded,
+            path: target,
+            replaced_version: expected.storage.version(),
+            version,
+            durability,
+            cleanup,
+        })
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "复用同一发布流程及测试注入边界")]
+fn finish_replacement(
+    expected: &ExistingTarget,
+    bytes: &[u8],
+    staging: &Path,
+    mut file: File,
+    cancellation: &Cancellation,
+    transfer: impl FnOnce(&File, &File) -> Result<(), AtomicFailureKind>,
+    replace: impl FnOnce(&File, &File, &File, &Path, &Path, &[u8]) -> Result<(), AtomicFailureKind>,
+    sync_parent: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<(ReplacementDurability, ReplacementCleanup), AtomicFailure> {
+    let target = expected.path();
+    let result = (|| {
+        let owned = |kind| AtomicFailure::new(kind, Some(staging.to_path_buf()));
         let stage = AtomicStage::Publish;
         check_cancel(cancellation, stage).map_err(owned)?;
-        check_staging_identity(&file, &staging, stage)?;
+        check_staging_identity(&file, staging, stage)?;
         let current_target = expected.recheck(stage, cancellation).map_err(owned)?;
         check_cancel(cancellation, AtomicStage::Permissions).map_err(owned)?;
         transfer(&current_target, &file).map_err(owned)?;
         check_cancel(cancellation, AtomicStage::Sync).map_err(owned)?;
         file.sync_all()
             .map_err(|source| owned(io_failure(AtomicStage::Sync)(source)))?;
-        let staging_stamp = check_staging_identity(&file, &staging, stage)?;
+        let staging_stamp = check_staging_identity(&file, staging, stage)?;
         file.seek(SeekFrom::Start(0))
             .map_err(|source| owned(io_failure(stage)(source)))?;
-        if !matches_bytes(&mut file, encoded.bytes(), stage, Some(cancellation)).map_err(owned)? {
+        if !matches_bytes(&mut file, bytes, stage, Some(cancellation)).map_err(owned)? {
             return Err(owned(AtomicFailureKind::StagingContentChanged));
         }
         // 权限复制、同步和 staging 字节检查可能耗时，发布前复验观察。
         let latest_target = expected.recheck(stage, cancellation).map_err(owned)?;
         if !same_stamp(
-            &check_staging_identity(&file, &staging, stage)?,
+            &check_staging_identity(&file, staging, stage)?,
             &staging_stamp,
         ) {
             return Err(owned(AtomicFailureKind::StagingContentChanged));
@@ -344,15 +436,15 @@ impl PreparedReplacement {
             &expected.parent,
             &latest_target,
             &file,
-            &staging,
-            &target,
+            staging,
+            target,
             expected.storage.bytes(),
         )
         .map_err(owned)?;
-        if let Err(cause) = verify_published(&expected, &file, encoded.bytes()) {
+        if let Err(cause) = verify_published(expected, &file, bytes) {
             return Err(AtomicFailure::new(
                 AtomicFailureKind::PublishedTargetUnverified {
-                    target,
+                    target: target.to_path_buf(),
                     cause: Box::new(cause),
                 },
                 None,
@@ -364,20 +456,16 @@ impl PreparedReplacement {
         };
         // 交换后 staging 路径持有旧目标 inode；只删除身份仍是该 inode 的目录项，
         // 不改变已发布的新目标。
-        let cleanup = match cleanup_staging(&expected.parent, &staging, &old_target) {
+        let cleanup = match cleanup_staging(&expected.parent, staging, &old_target) {
             Ok(()) => ReplacementCleanup::Removed,
             Err(source) if source.kind() == io::ErrorKind::NotFound => ReplacementCleanup::Removed,
             Err(source) => ReplacementCleanup::LeftInPlace(source),
         };
-        Ok(ReplacementReceipt {
-            encoded,
-            path: target,
-            replaced_version: expected.storage.version(),
-            version,
-            durability,
-            cleanup,
-        })
-    }
+        Ok((durability, cleanup))
+    })();
+    result.map_err(|error: AtomicFailure| {
+        error.retain_unpublished_replacement(Arc::clone(&expected.parent), file)
+    })
 }
 
 /// macOS 接入已准入的平台原语；其他平台保持失败关闭。
@@ -444,6 +532,27 @@ fn cleanup_staging(parent: &File, staging: &Path, old_target: &Metadata) -> io::
 #[cfg(not(target_os = "macos"))]
 fn cleanup_staging(_: &File, staging: &Path, _: &Metadata) -> io::Result<()> {
     fs::remove_file(staging)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn discard_unpublished_staging(
+    parent: &File,
+    staging: &Path,
+    owned: &File,
+) -> io::Result<()> {
+    let directory = staging
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "暂存文件缺少父目录"))?;
+    let current = fs::symlink_metadata(directory)?;
+    if !current.is_dir() || !same_file_identity(&parent.metadata()?, &current) {
+        return Err(io::Error::other("暂存文件父目录已变化"));
+    }
+    cleanup_staging(parent, staging, &owned.metadata()?)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn discard_unpublished_staging(_: &File, _: &Path, _: &File) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 #[cfg(unix)]
@@ -702,6 +811,33 @@ mod tests {
     const SAVED: &[u8] = b"\xef\xbb\xbfchanged\r\n";
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
+    #[test]
+    fn opaque_replacement_preserves_binary_bytes_and_rejects_changed_observation() -> TestResult {
+        let directory = TestDir::new()?;
+        let target = directory.target();
+        let staging = directory.staging();
+        let budget = IoBudget::new(1024);
+        let cancellation = Cancellation::new();
+        let previous = b"PK\xff\x80";
+        fs::write(&target, previous)?;
+        let observed =
+            ExistingTarget::observe(&target, DiskVersion::initial(), budget, &cancellation)?;
+        let updated = b"%PDF\xff\x80";
+        let (durability, cleanup) =
+            observed.replace_bytes(updated, &staging, budget, &cancellation)?;
+        assert!(matches!(durability, ReplacementDurability::Synchronized));
+        assert!(matches!(cleanup, ReplacementCleanup::Removed));
+        assert_eq!(fs::read(&target)?, updated);
+        assert!(!staging.exists());
+        let error = observed.replace_bytes(previous, &staging, budget, &cancellation);
+        assert!(matches!(error, Err(ref error) if matches!(
+            error.kind(), AtomicFailureKind::Conflict { .. }
+        )));
+        assert_eq!(fs::read(&target)?, updated);
+        assert!(!staging.exists());
+        Ok(())
+    }
+
     fn prepare(directory: &TestDir, cancel: &Cancellation) -> TestResult<PreparedReplacement> {
         prepare_paths(&directory.target(), &directory.staging(), cancel)
     }
@@ -936,6 +1072,55 @@ mod tests {
         assert_eq!(failure.staging_path(), Some(directory.staging().as_path()));
         assert_eq!(fs::read(directory.target())?, ORIGINAL);
         assert_eq!(fs::read(directory.staging())?, SAVED);
+        failure.discard_unpublished_replacement_staging()?;
+        assert!(!directory.staging().exists());
+        assert_eq!(fs::read(directory.target())?, ORIGINAL);
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_failure_cannot_discard_another_file_at_the_staging_path() -> TestResult {
+        let directory = TestDir::new()?;
+        let cancel = Cancellation::new();
+        let prepared = prepare(&directory, &cancel)?;
+        cancel.cancel();
+        let failure = prepared.publish(&cancel).err().ok_or("必须拒绝取消发布")?;
+        let displaced = directory.staging().with_extension("displaced");
+        fs::rename(directory.staging(), &displaced)?;
+        fs::write(directory.staging(), b"EXTERNAL")?;
+
+        assert!(failure.discard_unpublished_replacement_staging().is_err());
+        assert_eq!(fs::read(directory.staging())?, b"EXTERNAL");
+        assert_eq!(fs::read(displaced)?, SAVED);
+        assert_eq!(fs::read(directory.target())?, ORIGINAL);
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_prepare_failure_can_discard_its_unpublished_staging() -> TestResult {
+        let directory = TestDir::new()?;
+        let cancel = Cancellation::new();
+        let (observed, encoded) = observe_and_encode(&directory.target(), &cancel)?;
+        let result = prepare_checked_replace_with(
+            &encoded,
+            &observed,
+            &directory.staging(),
+            IoBudget::new(1024),
+            &cancel,
+            |_, staging| {
+                let file = create_staging(staging)
+                    .map_err(super::super::platform::StagingOpenFailure::not_created)?;
+                Err(super::super::platform::StagingOpenFailure::created(
+                    AtomicFailureKind::ReplacementMetadataUnverified,
+                    file,
+                ))
+            },
+        );
+        let failure = result.err().ok_or("必须拒绝无法验证 staging 元数据")?;
+        assert!(directory.staging().exists());
+        failure.discard_unpublished_replacement_staging()?;
+        assert!(!directory.staging().exists());
+        assert_eq!(fs::read(directory.target())?, ORIGINAL);
         Ok(())
     }
 

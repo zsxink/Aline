@@ -1,8 +1,24 @@
-//! M1 应用入口；系统语言检测留在 app，原生窗口装配交给 aline-ui。
+//! 应用入口。内部渲染与许可证命令先于语言检测和原生窗口初始化。
 
-use std::process::ExitCode;
+use std::{path::PathBuf, process::ExitCode};
 
 use aline_app_core::Locale;
+
+const FORMULA_NOTICES: &str = concat!(
+    include_str!("../../crates/aline-plugin/licenses/latex-rust/NOTICE"),
+    "\n",
+    include_str!("../../crates/aline-plugin/licenses/latex-rust/OFL.txt"),
+    "\n",
+    include_str!("../../crates/aline-plugin/licenses/latex-rust/dvipsnames-header.txt"),
+    "\n",
+    include_str!("../../crates/aline-plugin/licenses/latex-rust/LPPL-1.3c.txt"),
+    "\n",
+    include_str!("../../crates/aline-plugin/licenses/latex-rust/LICENSE-MIT"),
+    "\n",
+    include_str!("../../crates/aline-plugin/licenses/latex-rust/LICENSE-APACHE"),
+    "\n",
+    include_str!("../../crates/aline-ui/src/render_assets/LICENSE-MIT"),
+);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LocaleSelection {
@@ -36,9 +52,48 @@ fn locale_from_tag(tag: &str) -> Option<Locale> {
     }
 }
 
+fn settings_path() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        home.is_absolute()
+            .then(|| home.join("Library/Application Support/Aline/settings.toml"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    let command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new(aline_ui::render_worker::WORKER_FLAG)) {
+        return aline_ui::render_worker::run(
+            args,
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+        );
+    }
+    if command.as_deref() == Some(std::ffi::OsStr::new("--third-party-notices"))
+        && args.next().is_none()
+    {
+        let mut output = std::io::stdout().lock();
+        return if std::io::Write::write_all(&mut output, FORMULA_NOTICES.as_bytes())
+            .and_then(|()| std::io::Write::flush(&mut output))
+            .is_ok()
+        {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     let selection = system_locale();
-    match aline_ui::run_application(selection.locale, selection.fallback_used) {
+    match aline_ui::run_application_with_settings(
+        selection.locale,
+        selection.fallback_used,
+        settings_path().as_deref(),
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");

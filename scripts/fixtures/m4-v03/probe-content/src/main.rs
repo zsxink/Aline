@@ -11,6 +11,13 @@
 //! - `mermaid <type>...`：逐类渲染最小图，报告 SVG 长度与是否含文字节点。
 //! - `theme <file>...`：读 JSON 主题，报告候选后端能否反序列化、以及产物里
 //!   注入的字符串是否被原样写进 SVG（用于证明“后端不校验，必须我们自己校验”）。
+//! - `scale <math|mermaid> <条目数>`：测一例合法输入的源码字节、SVG 字节和渲染耗时。
+//! - `render-stdin <math|mermaid> <源码字节上限>`：受限读取标准输入并输出 SVG。
+//! - `sample <type>`：输出已登记的 Mermaid 试验源码。
+
+use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
+use std::time::Instant;
 
 use latex_rust::{latex_to_svg, MathFont, SvgOptions};
 use mermaid_rs_renderer::{RenderOptions, Theme};
@@ -23,10 +30,122 @@ fn main() {
         "math" => math(&rest),
         "mermaid" => mermaid(&rest),
         "theme" => theme(&rest),
+        "scale" => scale(&rest),
+        "render-stdin" => render_stdin(&rest),
+        "sample" => {
+            let Some(source) = rest.first().and_then(|kind| mermaid_sample(kind)) else {
+                std::process::exit(2);
+            };
+            print!("{source}");
+        }
         other => println!(
             "{}",
             serde_json::json!({ "error": format!("unknown command: {other}") })
         ),
+    }
+}
+
+fn render_stdin(arguments: &[String]) {
+    let [backend, limit] = arguments else {
+        std::process::exit(2);
+    };
+    let Ok(limit @ 1..=1_048_576) = limit.parse::<u64>() else {
+        std::process::exit(2);
+    };
+    let mut source = Vec::new();
+    if std::io::stdin()
+        .lock()
+        .take(limit + 1)
+        .read_to_end(&mut source)
+        .is_err()
+    {
+        std::process::exit(1);
+    }
+    if u64::try_from(source.len()).map_or(true, |length| length > limit) {
+        std::process::exit(3);
+    }
+    let Ok(source) = std::str::from_utf8(&source) else {
+        std::process::exit(4);
+    };
+    let result = match backend.as_str() {
+        "math" => MathFont::stix_two_math()
+            .map_err(|_| ())
+            .and_then(|font| latex_to_svg(source, &font, &SvgOptions::new()).map_err(|_| ())),
+        "mermaid" => mermaid_rs_renderer::render(source).map_err(|_| ()),
+        _ => std::process::exit(2),
+    };
+    match result {
+        Ok(svg) if std::io::stdout().lock().write_all(svg.as_bytes()).is_ok() => (),
+        _ => std::process::exit(1),
+    }
+}
+
+fn scale(arguments: &[String]) {
+    let (backend, count, svg_output) = match arguments {
+        [backend, count] => (backend, count, false),
+        [backend, count, flag] if flag == "--svg" => (backend, count, true),
+        _ => {
+            eprintln!("scale requires a backend and one item count");
+            std::process::exit(2);
+        }
+    };
+    let count = match count.parse::<usize>() {
+        Ok(count @ 1..=1024) => count,
+        _ => {
+            eprintln!("scale count must be between 1 and 1024");
+            std::process::exit(2);
+        }
+    };
+    let math_font = if backend == "math" {
+        match MathFont::stix_two_math() {
+            Ok(font) => Some(font),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+    let source = match backend.as_str() {
+        "math" => vec![r"\frac{x^2+1}{\sqrt{y}}"; count].join(" + "),
+        "mermaid" => {
+            let mut source = String::from("flowchart TD\n");
+            for index in 0..count {
+                let _ = writeln!(source, "  n{index}[步骤 {index}] --> n{}", index + 1);
+            }
+            source
+        }
+        _ => {
+            eprintln!("unknown scale backend");
+            std::process::exit(2);
+        }
+    };
+    let start = Instant::now();
+    let result = match &math_font {
+        Some(font) => {
+            latex_to_svg(&source, font, &SvgOptions::new()).map_err(|error| error.to_string())
+        }
+        None => mermaid_rs_renderer::render(&source).map_err(|error| error.to_string()),
+    };
+    let elapsed_us = start.elapsed().as_micros();
+    match result {
+        Ok(svg) if svg_output => {
+            if std::io::stdout().lock().write_all(svg.as_bytes()).is_err() {
+                std::process::exit(1);
+            }
+        }
+        Ok(svg) => println!(
+            "{}",
+            serde_json::json!({
+                "backend": backend, "items": count, "source_bytes": source.len(),
+                "svg_bytes": svg.len(), "elapsed_us": elapsed_us,
+            })
+        ),
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
     }
 }
 

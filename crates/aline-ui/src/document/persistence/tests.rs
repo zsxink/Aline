@@ -750,7 +750,7 @@ fn editable_absolute_session(path: &Path) -> Result<ReadonlySession, Box<dyn std
     editable_absolute_session_with(path, ImageSettings::default())
 }
 
-/// 同上，但在打开前注入图片目录设置（打开后不可更改）。
+/// 同上，但在打开前注入图片目录设置。
 #[cfg(target_os = "macos")]
 fn editable_absolute_session_with(
     path: &Path,
@@ -2657,6 +2657,50 @@ fn named_insert_writes_asset_and_commits_relative_reference() -> TestResult {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn visual_image_insert_preserves_protected_source_and_assets() -> TestResult {
+    let directory = TempSaveDir::create("aline-insert-protected")?;
+    let original = directory.0.join("notes.md");
+    let source = "---\ntitle: 受保护\n---\n\n正文\n";
+    std::fs::write(&original, source)?;
+    let mut session = editable_absolute_session(&original)?;
+    let document = session.document_mut().ok_or("文档")?;
+    let before = document.core().current_selection();
+    let png = media_sample("plain.png")?;
+    assert!(matches!(
+        document.insert_image("pasted.png", &png, 64 * 1024, 1),
+        Err(crate::document::ImageInsertError::Protected)
+    ));
+    assert_eq!(document.core().undo_depth(), 0);
+    assert_eq!(document.core().current_selection(), before);
+    assert_eq!(current_text(&mut session)?, source);
+    assert!(!directory.0.join("assets").exists());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn truncated_image_is_rejected_before_creating_assets() -> TestResult {
+    let directory = TempSaveDir::create("aline-insert-truncated")?;
+    let original = directory.0.join("notes.md");
+    std::fs::write(&original, b"body")?;
+    let mut session = editable_absolute_session(&original)?;
+    let png = media_sample("plain.png")?;
+    let result =
+        session
+            .document_mut()
+            .ok_or("文档")?
+            .insert_image("pasted.png", &png[..8], 64 * 1024, 1);
+    assert!(matches!(
+        result,
+        Err(crate::document::ImageInsertError::UnsupportedFormat)
+    ));
+    assert_eq!(current_text(&mut session)?, "body");
+    assert!(!directory.0.join("assets").exists());
+    Ok(())
+}
+
 /// 读取 V-03 冻结的图片样本。
 #[cfg(target_os = "macos")]
 fn media_sample(name: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -2759,18 +2803,18 @@ fn single_resource_file(root: &Path) -> Result<PathBuf, Box<dyn std::error::Erro
 /// 绝对图片目录设置：引用写成尖括号绝对路径，资产落到该目录。
 #[cfg(target_os = "macos")]
 #[test]
-fn named_insert_honours_absolute_image_directory() -> TestResult {
+fn named_insert_uses_image_directory_changed_after_open() -> TestResult {
     let directory = TempSaveDir::create("aline-insert-absolute")?;
     let original = directory.0.join("doc/notes.md");
     std::fs::create_dir_all(original.parent().ok_or("target parent")?)?;
     std::fs::write(&original, b"\n")?;
     let assets = directory.0.join("media");
-    let mut session = editable_absolute_session_with(
-        &original,
-        ImageSettings {
+    let mut session = editable_absolute_session(&original)?;
+    session
+        .configure_image_settings(ImageSettings {
             directory: ImageDirectory::Absolute(assets.clone()),
-        },
-    )?;
+        })
+        .map_err(|error| format!("{error:?}"))?;
     let png = media_sample("plain.png")?;
 
     session

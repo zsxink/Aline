@@ -3,13 +3,13 @@
 //! TextLayout 的候选属于实际绘制的局部文本。Projection 校验 UTF-8/身份并转换为
 //! 源坐标；不把 index 当全文偏移，不搜索显示文字，也不对块首/行首做手算。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
 use aline_buffer::{Affinity, SrcRange, SrcSelection};
-use aline_markdown::{MappingPrecision, Projection, ProjectionId};
-use gpui::{Pixels, Point, TextLayout};
+use aline_markdown::{DrawnRange, MappingPrecision, Projection, ProjectionId};
+use gpui::{Bounds, Pixels, Point, TextLayout};
 
 use super::readonly_layout::LayoutToken;
 use crate::{InputIdentity, ReadonlyDocument};
@@ -34,14 +34,27 @@ impl std::error::Error for HitError {}
 pub(super) struct PreparedLayout {
     layout: TextLayout,
     prepainted: Rc<Cell<bool>>,
+    inline_math_alignment: Option<Rc<RefCell<Vec<InlineMathAlignment>>>>,
 }
 impl PreparedLayout {
     pub(super) fn new(layout: TextLayout) -> Self {
         Self {
             layout,
             prepainted: Rc::new(Cell::new(false)),
+            inline_math_alignment: None,
         }
     }
+    pub(super) fn with_inline_math_alignment(mut self) -> Self {
+        self.inline_math_alignment = Some(Rc::new(RefCell::new(Vec::new())));
+        self
+    }
+
+    pub(super) fn set_inline_math_alignment(&self, alignment: Vec<InlineMathAlignment>) {
+        if let Some(slots) = &self.inline_math_alignment {
+            slots.replace(alignment);
+        }
+    }
+
     /// 只能在同一 StyledText 子节点完成 prepaint 后调用；不能由测量阶段置位。
     pub(super) fn mark_prepainted(&self) {
         self.prepainted.set(true);
@@ -56,6 +69,16 @@ impl PreparedLayout {
         if !f32::from(point.x).is_finite() || !f32::from(point.y).is_finite() {
             return Err(HitError::InvalidPosition);
         }
+        let mut point = point;
+        if let Some(slots) = &self.inline_math_alignment
+            && let Some(slot) = slots
+                .borrow()
+                .iter()
+                .find(|slot| slot.bounds.contains(&point))
+        {
+            // GPUI 的像素命中读取未对齐的形状；预绘制已给出该槽的实际横移。
+            point.x -= slot.horizontal;
+        }
         Ok(self.layout.index_for_position(point))
     }
     pub(super) fn position_for_index(
@@ -63,7 +86,18 @@ impl PreparedLayout {
         index: usize,
     ) -> Result<Option<Point<Pixels>>, HitError> {
         self.ensure_prepainted()?;
-        Ok(self.layout.position_for_index(index))
+        let position = self.layout.position_for_index(index).map(|mut position| {
+            if let Some(slots) = &self.inline_math_alignment
+                && let Some(slot) = slots.borrow().iter().find(|slot| {
+                    let drawn = slot.range.byte_range();
+                    drawn.start <= index && index <= drawn.end
+                })
+            {
+                position.x += slot.horizontal;
+            }
+            position
+        });
+        Ok(position)
     }
     #[cfg(debug_assertions)]
     pub(super) fn bounds(&self) -> Result<gpui::Bounds<Pixels>, HitError> {
@@ -82,6 +116,12 @@ impl PreparedLayout {
             Err(HitError::Unmeasured)
         }
     }
+}
+
+pub(super) struct InlineMathAlignment {
+    pub(super) bounds: Bounds<Pixels>,
+    pub(super) range: DrawnRange,
+    pub(super) horizontal: Pixels,
 }
 
 #[derive(Clone)]

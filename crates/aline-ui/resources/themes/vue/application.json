@@ -1,0 +1,154 @@
+{
+  "modes": {
+    "light": {
+      "colors": {
+        "window": "#FBFDFC",
+        "surface": "#FBFDFC",
+        "menu": "#FBFDFC",
+        "input": "#FBFDFC",
+        "sidebar": "#FBFDFC",
+        "toolbar": "#FBFDFC",
+        "tabBar": "#FBFDFC",
+        "statusBar": "#FBFDFC",
+        "text": "#243B32",
+        "muted": "#51655B",
+        "accent": "#167654",
+        "border": "#D4E4DC",
+        "selection": "#F6F8F7",
+        "hover": "#F6F8F7",
+        "focus": "#167654",
+        "danger": "#CF222E"
+      },
+      "icons": {
+        "default": "#243B32",
+        "muted": "#51655B",
+        "accent": "#167654",
+        "active": "#167654",
+        "disabled": "#51655B",
+        "danger": "#CF222E"
+      },
+      "fileTree": {
+        "folderClosed": {
+          "style": "outline",
+          "color": "#51655B"
+        },
+        "folderOpen": {
+          "style": "outline",
+          "color": "#167654"
+        },
+        "markdownFile": {
+          "style": "outline",
+          "color": "#167654"
+        },
+        "imageFile": {
+          "style": "outline",
+          "color": "#51655B"
+        },
+        "otherFile": {
+          "style": "outline",
+          "color": "#51655B"
+        }
+      }
+    },
+    "dark": {
+      "colors": {
+        "window": "#121F1A",
+        "surface": "#121F1A",
+        "menu": "#121F1A",
+        "input": "#121F1A",
+        "sidebar": "#1B2C25",
+        "toolbar": "#1B2C25",
+        "tabBar": "#1B2C25",
+        "statusBar": "#1B2C25",
+        "text": "#D7ECE0",
+        "muted": "#9CB7A8",
+        "accent": "#72D5A3",
+        "border": "#344A3E",
+        "selection": "#1B2C25",
+        "hover": "#1B2C25",
+        "focus": "#72D5A3",
+        "danger": "#FF7B72"
+      },
+      "icons": {
+        "default": "#D7ECE0",
+        "muted": "#9CB7A8",
+        "accent": "#72D5A3",
+        "active": "#72D5A3",
+        "disabled": "#9CB7A8",
+        "danger": "#FF7B72"
+      },
+      "fileTree": {
+        "folderClosed": {
+          "style": "outline",
+          "color": "#9CB7A8"
+        },
+        "folderOpen": {
+          "style": "outline",
+          "color": "#72D5A3"
+        },
+        "markdownFile": {
+          "style": "outline",
+          "color": "#72D5A3"
+        },
+        "imageFile": {
+          "style": "outline",
+          "color": "#9CB7A8"
+        },
+        "otherFile": {
+          "style": "outline",
+          "color": "#9CB7A8"
+        }
+      }
+    },
+    "sepia": {
+      "colors": {
+        "window": "#F4F2E3",
+        "surface": "#F4F2E3",
+        "menu": "#F4F2E3",
+        "input": "#F4F2E3",
+        "sidebar": "#E9EBDA",
+        "toolbar": "#E9EBDA",
+        "tabBar": "#E9EBDA",
+        "statusBar": "#E9EBDA",
+        "text": "#27372E",
+        "muted": "#5C6757",
+        "accent": "#326648",
+        "border": "#D7DBC5",
+        "selection": "#E9EBDA",
+        "hover": "#E9EBDA",
+        "focus": "#326648",
+        "danger": "#CF222E"
+      },
+      "icons": {
+        "default": "#27372E",
+        "muted": "#5C6757",
+        "accent": "#326648",
+        "active": "#326648",
+        "disabled": "#5C6757",
+        "danger": "#CF222E"
+      },
+      "fileTree": {
+        "folderClosed": {
+          "style": "outline",
+          "color": "#5C6757"
+        },
+        "folderOpen": {
+          "style": "outline",
+          "color": "#326648"
+        },
+        "markdownFile": {
+          "style": "outline",
+          "color": "#326648"
+        },
+        "imageFile": {
+          "style": "outline",
+          "color": "#5C6757"
+        },
+        "otherFile": {
+          "style": "outline",
+          "color": "#5C6757"
+        }
+      }
+    }
+  }
+}

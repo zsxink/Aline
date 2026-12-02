@@ -32,6 +32,15 @@ unicode-segmentation = "=1.13.3"
 toml = { version = "=1.1.8", default-features = false, features = ["std", "parse", "serde"] }
 rust-embed = { version = "=8.13.0", default-features = false, features = ["debug-embed"] }
 usvg = { version = "=0.46.0", default-features = false }
+tiny_skia = { package = "tiny-skia", version = "=0.11.4", default-features = false, features = ["std", "simd", "png-format"] }
+latex_rust = { package = "latex-rust", version = "=2.1.1", default-features = false, features = ["std"] }
+mermaid_rs_renderer = { package = "mermaid-rs-renderer", version = "=0.3.1", default-features = false }
+serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+icu_normalizer = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
+unicase = { version = "=2.10.0", default-features = false }
+krilla = { version = "=0.8.2", default-features = false, features = ["raster-images", "simple-text"] }
+docx-rs = { version = "=0.4.22", default-features = false }
+zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 syntect = { version = "=5.3.0", default-features = false, features = ["parsing", "default-syntaxes", "default-themes", "dump-load", "regex-fancy"] }
 
 # 已准入的本地来源：crates.io 发布包 + 已审查的中文避头尾补丁。

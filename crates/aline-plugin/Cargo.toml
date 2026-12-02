@@ -9,4 +9,10 @@ workspace = true
 
 [dependencies]
 aline-markdown.workspace = true
+latex_rust.workspace = true
+mermaid_rs_renderer.workspace = true
+serde_json.workspace = true
 syntect.workspace = true
+krilla.workspace = true
+docx-rs.workspace = true
+zip.workspace = true

@@ -14,6 +14,11 @@ use super::model::{
     Section, Settings, SettingsField, ThemeFamily,
 };
 
+use super::provider_options::{
+    DiagramColor, ExportMargins, ExportOrientation, ExportPaper, FormulaBackground, WordCode,
+    WordTypography,
+};
+
 /// 设置读取诊断原因。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettingsIssueReason {
@@ -82,6 +87,11 @@ impl Settings {
         if let Some(table) = section(&root, Section::Appearance, &mut issues) {
             settings.appearance = AppearanceOverrides {
                 theme: read_enum(table, SettingsField::Theme, ThemeFamily::parse, &mut issues),
+                installed_theme: super::theme::load(
+                    table,
+                    SettingsField::AppearanceInstalledTheme,
+                    &mut issues,
+                ),
                 mode: read_enum(
                     table,
                     SettingsField::Mode,
@@ -121,6 +131,11 @@ impl Settings {
                     HighlightThemeChoice::parse,
                     &mut issues,
                 ),
+                installed_theme: super::theme::load(
+                    table,
+                    SettingsField::HighlightInstalledTheme,
+                    &mut issues,
+                ),
                 code_mode: read_enum(
                     table,
                     SettingsField::HighlightCodeMode,
@@ -128,6 +143,53 @@ impl Settings {
                     &mut issues,
                 ),
             };
+        }
+        if let Some(table) = section(&root, Section::Export, &mut issues) {
+            settings.export.paper = read_enum(
+                table,
+                SettingsField::ExportPaper,
+                ExportPaper::parse,
+                &mut issues,
+            );
+            settings.export.orientation = read_enum(
+                table,
+                SettingsField::ExportOrientation,
+                ExportOrientation::parse,
+                &mut issues,
+            );
+            settings.export.margins = read_margins(table, &mut issues);
+            settings.export.word_typography = read_enum(
+                table,
+                SettingsField::ExportWordTypography,
+                WordTypography::parse,
+                &mut issues,
+            );
+            settings.export.word_code = read_enum(
+                table,
+                SettingsField::ExportWordCode,
+                WordCode::parse,
+                &mut issues,
+            );
+            settings.export.html_styled =
+                read_bool(table, SettingsField::ExportHtmlStyled, &mut issues);
+            settings.export.html_copy_images =
+                read_bool(table, SettingsField::ExportHtmlCopyImages, &mut issues);
+        }
+        if let Some(table) = section(&root, Section::Diagram, &mut issues) {
+            settings.diagram.color = read_enum(
+                table,
+                SettingsField::DiagramColor,
+                DiagramColor::parse,
+                &mut issues,
+            );
+        }
+        if let Some(table) = section(&root, Section::Formula, &mut issues) {
+            settings.formula.background = read_enum(
+                table,
+                SettingsField::FormulaBackground,
+                FormulaBackground::parse,
+                &mut issues,
+            );
         }
         SettingsLoad { settings, issues }
     }
@@ -151,6 +213,11 @@ impl Settings {
         if let Some(theme) = self.appearance.theme {
             write_string(&mut appearance, SettingsField::Theme.key(), theme.token());
         }
+        super::theme::persist(
+            &mut appearance,
+            SettingsField::AppearanceInstalledTheme,
+            self.appearance.installed_theme.as_ref(),
+        );
         if let Some(mode) = self.appearance.mode {
             write_string(&mut appearance, SettingsField::Mode.key(), mode.token());
         }
@@ -210,7 +277,72 @@ impl Settings {
                 mode.token(),
             );
         }
+        super::theme::persist(
+            &mut highlight,
+            SettingsField::HighlightInstalledTheme,
+            self.highlight.installed_theme.as_ref(),
+        );
         push_block(&mut blocks, Section::Highlight, highlight);
+        let mut export = String::new();
+        for (field, token) in [
+            (
+                SettingsField::ExportPaper,
+                self.export.paper.map(ExportPaper::token),
+            ),
+            (
+                SettingsField::ExportOrientation,
+                self.export.orientation.map(ExportOrientation::token),
+            ),
+            (
+                SettingsField::ExportWordTypography,
+                self.export.word_typography.map(WordTypography::token),
+            ),
+            (
+                SettingsField::ExportWordCode,
+                self.export.word_code.map(WordCode::token),
+            ),
+        ] {
+            if let Some(token) = token {
+                write_string(&mut export, field.key(), token);
+            }
+        }
+        if let Some(margins) = self.export.margins {
+            let [top, right, bottom, left] = margins.mm();
+            let _ = writeln!(
+                export,
+                "margins = [{top:?}, {right:?}, {bottom:?}, {left:?}]"
+            );
+        }
+        for (field, value) in [
+            (SettingsField::ExportHtmlStyled, self.export.html_styled),
+            (
+                SettingsField::ExportHtmlCopyImages,
+                self.export.html_copy_images,
+            ),
+        ] {
+            if let Some(value) = value {
+                write_bool(&mut export, field.key(), value);
+            }
+        }
+        push_block(&mut blocks, Section::Export, export);
+        if let Some(color) = &self.diagram.color {
+            let mut diagram = String::new();
+            write_string(
+                &mut diagram,
+                SettingsField::DiagramColor.key(),
+                &color.token(),
+            );
+            push_block(&mut blocks, Section::Diagram, diagram);
+        }
+        if let Some(background) = self.formula.background {
+            let mut formula = String::new();
+            write_string(
+                &mut formula,
+                SettingsField::FormulaBackground.key(),
+                &background.token(),
+            );
+            push_block(&mut blocks, Section::Formula, formula);
+        }
         blocks.join("\n")
     }
 }
@@ -314,7 +446,31 @@ fn read_directory(table: &Table, issues: &mut Vec<SettingsIssue>) -> Option<Stri
 
 /// 目录允许相对或绝对路径；空串与 NUL 不能成为有效路径。
 fn valid_directory(text: &str) -> bool {
-    !text.is_empty() && !text.contains('\0')
+    !text.is_empty()
+        && !text.contains('\0')
+        && !std::path::Path::new(text)
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+}
+
+fn read_margins(table: &Table, issues: &mut Vec<SettingsIssue>) -> Option<ExportMargins> {
+    let field = SettingsField::ExportMargins;
+    let value = table.get(field.key())?;
+    let parsed = value.as_array().and_then(|values| {
+        let [top, right, bottom, left] = values.as_slice() else {
+            return None;
+        };
+        let parse = |value: &Value| match value {
+            Value::Float(float) => float.to_string().parse::<f32>().ok(),
+            Value::Integer(integer) => integer.to_string().parse::<f32>().ok(),
+            _ => None,
+        };
+        ExportMargins::new([parse(top)?, parse(right)?, parse(bottom)?, parse(left)?])
+    });
+    if parsed.is_none() {
+        invalid(field, issues);
+    }
+    parsed
 }
 
 fn write_bool(out: &mut String, key: &str, value: bool) {

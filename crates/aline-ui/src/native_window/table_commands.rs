@@ -478,6 +478,9 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.content_plugins.table_enhancements() {
+            return;
+        }
         self.focus.focus(window, cx);
         let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let outcome = (|| {

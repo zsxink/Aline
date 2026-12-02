@@ -222,7 +222,7 @@ impl ReadonlySession {
             original_path: document.recovered_original_path().cloned(),
             resources,
         };
-        self.document = Some(document);
+        self.install_document(document);
         Ok((open, Some(prepared)))
     }
 }

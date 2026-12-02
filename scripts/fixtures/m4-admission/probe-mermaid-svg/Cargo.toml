@@ -1,0 +1,13 @@
+[package]
+name = "m4-admission-mermaid-svg"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+# 最小可行 feature 集：只要 SVG 字符串输出，不要内置 resvg/usvg 0.47 的
+# PNG 光栅化（工作区经 GPUI 已有 usvg/resvg 0.46，第二份同族库违反
+# 架构 §3.2「同类功能不得引入第二个库」）。仅用于依赖事实核对。
+[dependencies]
+mermaid-rs-renderer = { version = "=0.3.1", default-features = false }

@@ -1,0 +1,13 @@
+[package]
+name = "m4-admission-highlight-min"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+# 最小可行 feature 集：只要「预编译语法/主题 dump 加载 + 纯 Rust 正则」，
+# 不要 html 输出、不要运行期 plist/yaml 解析、不要 dump 生成（bincode+flate2）。
+# 仅用于依赖事实与运行期可用性核对，不构成准入。
+[dependencies]
+syntect = { version = "=5.3.0", default-features = false, features = ["parsing", "default-syntaxes", "default-themes", "dump-load", "regex-fancy"] }

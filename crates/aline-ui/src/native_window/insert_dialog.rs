@@ -361,6 +361,13 @@ impl NativeDocumentWindow {
                         if identity.document_id() != current.document_id() {
                             return Err(DocError::WrongDocument);
                         }
+                        if identity.working_version() != current.working_version()
+                            || identity.snapshot_id() != current.snapshot_id()
+                            || identity.parse_config_generation()
+                                != current.parse_config_generation()
+                        {
+                            return Err(DocError::StaleResult);
+                        }
                         document.commit_source_edit(&current, edit, now)
                     })();
                     match outcome {

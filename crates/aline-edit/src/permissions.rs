@@ -2,9 +2,19 @@
 
 use std::ops::Range;
 
+use aline_buffer::SrcRange;
 use aline_markdown::{BlockKind, Parsed, ProtectionKind};
 
 use crate::refusal::EditRefusal;
+
+/// 宿主直接插入 Markdown 构件前，验证可视化选区没有触及保护内容。
+pub fn validate_visual_insertion(parsed: &Parsed, range: &SrcRange) -> Result<(), EditRefusal> {
+    let span = parsed
+        .snapshot()
+        .validate_range(range)
+        .map_err(|_| EditRefusal::WrongSnapshot)?;
+    check_visual_permissions(parsed, &span)
+}
 
 /// 检查所见修改是否触及保护或 HTML 区间。
 ///

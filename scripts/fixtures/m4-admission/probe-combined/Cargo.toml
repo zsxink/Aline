@@ -1,0 +1,29 @@
+[package]
+name = "m4-admission-combined"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# 独立 workspace：同其它 M4 探针的理由。
+[workspace]
+
+# 组合闭包探针：把 M4 候选后端放进**同一个**解析图，回答 1.5 真正要回答的
+# 问题——它们合起来会不会改变已批准依赖的身份（尤其 regex 家族）、会不会
+# 引入第二棵同类库、桌面目标会不会选中 WASI 绑定。单项闭包各自干净不等于
+# 组合后仍干净。
+#
+# 本 crate 只用于依赖事实核对，不构成准入，也不接生产。
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.9", default-features = false }
+gpui_macos = { package = "gpui-pre-macos", version = "=0.3.9", default-features = false, features = ["font-kit"] }
+krilla = { version = "=0.8.2", default-features = false, features = ["raster-images", "simple-text"] }
+docx-rs = { version = "=0.4.22", default-features = false, features = ["image"] }
+zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+mermaid-rs-renderer = { version = "=0.3.1", default-features = false }
+latex-rust = { version = "=2.1.1", default-features = false, features = ["std"] }
+syntect = { version = "=5.3.0", default-features = false, features = ["default-fancy"] }
+serde_json = "=1.0.154"
+
+# 与仓库根 [patch.crates-io] 同源，理由同 m4-v03/probe-gpui。
+[patch.crates-io]
+gpui-pre = { path = "../../../../vendor/gpui-pre-0.3.9" }

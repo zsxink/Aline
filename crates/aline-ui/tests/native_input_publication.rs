@@ -43,11 +43,34 @@ fn wait_tracks_candidates_and_confirmation_returns_the_latest_snapshot()
 }
 
 #[test]
+fn export_freezes_confirmed_composition_before_the_next_input()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = document("x\n", 1, 1)?;
+    doc.composition_update("中", 0)?;
+    let handle = doc.begin_publication_wait(PublicationKind::Export)?;
+    assert!(matches!(
+        doc.finish_publication(handle, PublicationOutcome::PlatformConfirmed, 1),
+        Err(DocError::CompositionActive)
+    ));
+    doc.composition_update("中国", 2)?;
+    doc.composition_commit(3)?;
+    let result = doc.finish_publication(handle, PublicationOutcome::PlatformConfirmed, 4)?;
+    assert_eq!(result.kind(), PublicationKind::Export);
+
+    doc.composition_update("文", 5)?;
+    doc.composition_commit(6)?;
+    assert_ne!(result.snapshot().version(), doc.version());
+    assert_eq!(result.snapshot().full_text(TEXT)?, "x中国\n");
+    assert_eq!(doc.buffer_text()?, "x中国文\n");
+    Ok(())
+}
+
+#[test]
 fn cancel_request_keeps_candidates_and_late_platform_result_is_rejected()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut doc = document("x\n", 1, 1)?;
     doc.composition_update("候", 0)?;
-    let handle = doc.begin_publication_wait(PublicationKind::SaveAs)?;
+    let handle = doc.begin_publication_wait(PublicationKind::Export)?;
     doc.request_cancel_wait(handle)?;
     assert_eq!(
         doc.wait().map(|wait| wait.status()),

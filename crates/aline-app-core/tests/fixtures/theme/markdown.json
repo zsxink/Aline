@@ -1,0 +1,237 @@
+{
+  "common": {
+    "colors": {
+      "background": "#102030",
+      "body": "#102030",
+      "muted": "#102030",
+      "marker": "#102030",
+      "selection": "#102030",
+      "caret": "#102030",
+      "error": "#102030",
+      "errorBackground": "#102030"
+    },
+    "typography": {
+      "bodyFamilies": [
+        "Base",
+        "system-ui"
+      ],
+      "codeFamilies": [
+        "Base",
+        "system-ui"
+      ],
+      "bodySize": 12,
+      "sourceSize": 12,
+      "bodyWeight": 400,
+      "lineHeight": 1.5,
+      "sourceLineHeight": 1.5,
+      "bodyAlign": "left"
+    },
+    "headings": {
+      "h1": {
+        "families": [
+          "Base",
+          "system-ui"
+        ],
+        "size": 12,
+        "weight": 400,
+        "lineHeight": 1.5,
+        "color": "#102030",
+        "align": "left",
+        "marginBefore": 4,
+        "marginAfter": 4
+      },
+      "h2": {
+        "families": [
+          "Base",
+          "system-ui"
+        ],
+        "size": 12,
+        "weight": 400,
+        "lineHeight": 1.5,
+        "color": "#102030",
+        "align": "left",
+        "marginBefore": 4,
+        "marginAfter": 4
+      },
+      "h3": {
+        "families": [
+          "Base",
+          "system-ui"
+        ],
+        "size": 12,
+        "weight": 400,
+        "lineHeight": 1.5,
+        "color": "#102030",
+        "align": "left",
+        "marginBefore": 4,
+        "marginAfter": 4
+      },
+      "h4": {
+        "families": [
+          "Base",
+          "system-ui"
+        ],
+        "size": 12,
+        "weight": 400,
+        "lineHeight": 1.5,
+        "color": "#102030",
+        "align": "left",
+        "marginBefore": 4,
+        "marginAfter": 4
+      },
+      "h5": {
+        "families": [
+          "Base",
+          "system-ui"
+        ],
+        "size": 12,
+        "weight": 400,
+        "lineHeight": 1.5,
+        "color": "#102030",
+        "align": "left",
+        "marginBefore": 4,
+        "marginAfter": 4
+      },
+      "h6": {
+        "families": [
+          "Base",
+          "system-ui"
+        ],
+        "size": 12,
+        "weight": 400,
+        "lineHeight": 1.5,
+        "color": "#102030",
+        "align": "left",
+        "marginBefore": 4,
+        "marginAfter": 4
+      }
+    },
+    "spacing": {
+      "paragraphAfter": 4,
+      "listItemGap": 4,
+      "blockBefore": 4,
+      "blockAfter": 4,
+      "quotePadding": 4
+    },
+    "inline": {
+      "strong": {
+        "weight": 400,
+        "color": "#102030"
+      },
+      "emphasis": {
+        "color": "#102030"
+      },
+      "strike": {
+        "color": "#102030"
+      },
+      "link": {
+        "color": "#102030",
+        "underline": true
+      },
+      "codeSpan": {
+        "background": "#102030",
+        "color": "#102030",
+        "radius": 4
+      }
+    },
+    "list": {
+      "markerColor": "#102030"
+    },
+    "blockquote": {
+      "color": "#102030",
+      "background": "#102030",
+      "border": "#102030",
+      "lineColor": "#102030"
+    },
+    "task": {
+      "color": "#102030",
+      "background": "#102030",
+      "border": "#102030",
+      "accent": "#102030"
+    },
+    "rule": {
+      "color": "#102030"
+    },
+    "image": {
+      "border": "#102030"
+    },
+    "callout": {
+      "note": {
+        "color": "#102030",
+        "background": "#102030",
+        "border": "#102030"
+      },
+      "tip": {
+        "color": "#102030",
+        "background": "#102030",
+        "border": "#102030"
+      },
+      "important": {
+        "color": "#102030",
+        "background": "#102030",
+        "border": "#102030"
+      },
+      "warning": {
+        "color": "#102030",
+        "background": "#102030",
+        "border": "#102030"
+      },
+      "caution": {
+        "color": "#102030",
+        "background": "#102030",
+        "border": "#102030"
+      }
+    },
+    "readOnlyBlock": {
+      "color": "#102030",
+      "background": "#102030",
+      "border": "#102030"
+    },
+    "formula": {
+      "color": "#102030",
+      "background": "#102030",
+      "border": "#102030"
+    },
+    "codeBlock": {
+      "background": "#102030",
+      "color": "#102030",
+      "border": "#102030",
+      "lineNumberColor": "#102030",
+      "lineNumberBackground": "#102030",
+      "radius": 4,
+      "paddingX": 4,
+      "paddingY": 4,
+      "fontSize": 12,
+      "lineHeight": 1.5
+    },
+    "table": {
+      "headerBackground": "#102030",
+      "headerColor": "#102030",
+      "cellBackground": "#102030",
+      "alternateBackground": "#102030",
+      "border": "#102030",
+      "headerWeight": 400,
+      "zebra": true,
+      "cellPaddingX": 4,
+      "cellPaddingY": 4,
+      "rowLineHeight": 1.5
+    }
+  },
+  "modes": {
+    "light": {
+      "colors": {
+        "body": "#112233"
+      }
+    },
+    "dark": {
+      "colors": {
+        "body": "#556677"
+      }
+    },
+    "sepia": {
+      "colors": {
+        "body": "#99AABB"
+      }
+    }
+  }
+}

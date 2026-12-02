@@ -17,7 +17,7 @@ pub(crate) use catalog::{
 };
 pub(crate) use cleanup::{CleanupOutcome, ResourceCleanupJob};
 /// 图片目录设置的失败分类只由只读会话测试入口消费。
-#[cfg(test)]
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) use migration::ImageSettingsError;
 #[cfg(test)]
 use migration::ResourceMapping;

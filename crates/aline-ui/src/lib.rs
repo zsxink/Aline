@@ -6,6 +6,8 @@ pub mod image_actions;
 pub mod image_preview;
 pub mod media;
 mod plugins;
+pub mod render_worker;
+pub mod theme_import;
 
 pub use plugins::{
     BUILT_IN_CAPABILITIES, BUILT_IN_SETTINGS, PluginGate, PluginGateError, PluginTaskKey,
@@ -43,12 +45,24 @@ pub fn application_name(locale: Locale) -> Result<gpui::SharedString, CatalogErr
 /// macOS 调用方必须从进程的 OS 主线程调用；应用入口 `main` 满足该约束。
 /// 初始窗口构造失败或启动期无可用显示器时，只输出本地化文案并以非零状态立即退出。
 pub fn run_application(locale: Locale, fallback_used: bool) -> Result<(), String> {
+    run_application_with_settings(locale, fallback_used, None)
+}
+
+/// 与 `run_application` 相同，由应用宿主额外注入绝对设置文件路径。
+///
+/// 启动在建窗前读取设置，缺失时使用默认值，读失败时仍继续启动。
+pub fn run_application_with_settings(
+    locale: Locale,
+    fallback_used: bool,
+    settings_path: Option<&std::path::Path>,
+) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        native::run(locale, fallback_used)
+        native::run(locale, fallback_used, settings_path)
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = (fallback_used, settings_path);
         let translator = Translator::embedded(locale).map_err(|error| error.to_string())?;
         Err(translator
             .t("app.platform_unavailable")

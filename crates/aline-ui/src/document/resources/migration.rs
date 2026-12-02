@@ -76,11 +76,10 @@ impl ImageSettings {
     }
 }
 
-/// 图片设置被拒绝的原因；配置只能在没有文档时注入。
+/// 图片目录设置不符合受检路径要求。
 #[derive(Debug, Eq, PartialEq)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum ImageSettingsError {
-    DocumentOpen,
     Invalid,
 }
 
@@ -149,6 +148,7 @@ pub(crate) struct ResourceMigration {
     /// 供写盘前/结算时复验资源覆盖；被裁剪节点与已截断 redo 不在可达集合内。
     pub(crate) relative_references: Vec<String>,
     proofs: Vec<AssetProof>,
+    settings: ImageSettings,
     /// 本次迁移新建的资产及创建时身份；供重写失败时按身份撤回。
     created: Vec<(PathBuf, FileIdentity)>,
     /// 资产目录；回滚后同步目录项。
@@ -168,11 +168,10 @@ impl ResourceMigration {
         source: &str,
         history: &ResourceHistory,
         directory: &Path,
-        settings: &ImageSettings,
         budget: TextBudget,
     ) -> bool {
         let covers = |text: &str| {
-            discover_relative_assets(text, directory, settings)
+            discover_relative_assets(text, directory, &self.settings)
                 .iter()
                 .all(|asset| {
                     self.relative_references.iter().any(|known| {
@@ -457,6 +456,7 @@ impl ResourceMigrationJob {
                 .map(|asset| asset.reference.clone())
                 .collect(),
             proofs: copied_assets.proofs,
+            settings: self.settings.clone(),
             created,
             asset_dir: target_dir,
             created_asset_dir,
@@ -643,12 +643,10 @@ pub(crate) fn discover_relative_assets(
     let ImageDirectory::Relative(dir) = &settings.directory else {
         return Vec::new();
     };
-    let dir = dir.replace('\\', "/");
-    let dir = dir.trim_end_matches('/');
-    if dir.is_empty() {
-        return Vec::new();
-    }
-    let prefixes = [format!("./{dir}/"), format!("{dir}/")];
+    let directory = Path::new(dir);
+    let prefix = encode_destination_path(directory);
+    let prefix = prefix.trim_end_matches('/');
+    let prefixes = [format!("./{prefix}/"), format!("{prefix}/")];
     let mut found: Vec<DiscoveredAsset> = Vec::new();
     for (index, _) in source.match_indices("](") {
         let start = index + 2;
@@ -663,11 +661,14 @@ pub(crate) fn discover_relative_assets(
         else {
             continue;
         };
-        if !acceptable_asset_token(token) {
+        let Ok(decoded) = crate::body_image::local_destination_path(relative, Path::new("")) else {
+            continue;
+        };
+        if !acceptable_asset_token(token) || !valid_asset_segments(&decoded) {
             continue;
         }
         let reference = token.to_owned();
-        let absolute = document_dir.join(dir).join(relative);
+        let absolute = document_dir.join(directory).join(decoded);
         if !is_ordinary_file(&absolute) {
             continue;
         }
@@ -954,39 +955,53 @@ fn rollback_assets(directory: &Path, created: &[(PathBuf, FileIdentity)], remove
 fn reference_text(settings: &ImageSettings, target_dir: &Path, file_name: &str) -> String {
     match &settings.directory {
         ImageDirectory::Relative(dir) => {
-            let dir = dir.replace('\\', "/");
-            let dir = dir.trim_end_matches('/');
-            format!("./{dir}/{}", percent_encode(file_name))
+            let path = Path::new(dir).join(file_name);
+            format!("./{}", encode_destination_path(&path))
         }
         ImageDirectory::Absolute(_) => {
             let path = target_dir.join(file_name);
-            format!("<{}>", path.to_string_lossy().replace('\\', "/"))
+            format!("<{}>", encode_destination_path(&path))
         }
     }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-fn percent_encode(file_name: &str) -> String {
-    let mut encoded = String::with_capacity(file_name.len());
-    for ch in file_name.chars() {
-        match ch {
-            ' ' => encoded.push_str("%20"),
-            '(' => encoded.push_str("%28"),
-            ')' => encoded.push_str("%29"),
-            '<' => encoded.push_str("%3C"),
-            '>' => encoded.push_str("%3E"),
-            '#' => encoded.push_str("%23"),
-            '%' => encoded.push_str("%25"),
-            _ => encoded.push(ch),
+fn encode_destination_path(path: &Path) -> String {
+    use std::fmt::Write as _;
+    let value = path.to_string_lossy();
+    let mut encoded = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch == std::path::MAIN_SEPARATOR {
+            encoded.push('/');
+        } else if ch.is_whitespace()
+            || ch.is_control()
+            || matches!(
+                ch,
+                '(' | ')' | '<' | '>' | '#' | '%' | '&' | '\\' | '?' | '"'
+            )
+        {
+            let mut buffer = [0; 4];
+            for byte in ch.encode_utf8(&mut buffer).bytes() {
+                let _ = write!(encoded, "%{byte:02X}");
+            }
+        } else {
+            encoded.push(ch);
         }
     }
     encoded
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
+fn valid_asset_segments(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn acceptable_asset_token(token: &str) -> bool {
     !token.is_empty()
-        && !token.contains("..")
         && !token
             .chars()
             .any(|ch| ch.is_whitespace() || ch == '<' || ch == '>' || ch.is_control())

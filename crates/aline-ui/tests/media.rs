@@ -52,6 +52,11 @@ fn gif_header(width: u16, height: u16, frames: usize) -> Vec<u8> {
     bytes
 }
 
+fn u24(value: u32) -> [u8; 3] {
+    let bytes = value.to_le_bytes();
+    [bytes[0], bytes[1], bytes[2]]
+}
+
 fn webp_animated(width: u32, height: u32, frames: usize) -> Vec<u8> {
     let mut chunks = Vec::new();
     let mut vp8x = Vec::new();
@@ -69,9 +74,29 @@ fn webp_animated(width: u32, height: u32, frames: usize) -> Vec<u8> {
         chunks.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
     }
     for _ in 0..frames {
+        // 帧头：左上角位置、尺寸减一、时长与标志，共 16 字节。
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&[0, 0, 0]);
+        frame.extend_from_slice(&[0, 0, 0]);
+        frame.extend_from_slice(&u24(width - 1));
+        frame.extend_from_slice(&u24(height - 1));
+        frame.extend_from_slice(&[0, 0, 0]);
+        frame.push(0x02);
+        // 帧负载：无损位流，声明尺寸与帧一致。
+        let mut payload = vec![0x2F];
+        let bits = (width - 1) | ((height - 1) << 14);
+        payload.extend_from_slice(&bits.to_le_bytes());
+        frame.extend_from_slice(b"VP8L");
+        frame.extend_from_slice(
+            &u32::try_from(payload.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        frame.extend_from_slice(&payload);
+        frame.push(0); // 奇数长度补齐。
         chunks.extend_from_slice(b"ANMF");
-        chunks.extend_from_slice(&16u32.to_le_bytes());
-        chunks.extend_from_slice(&[0; 16]);
+        chunks.extend_from_slice(&u32::try_from(frame.len()).unwrap_or(u32::MAX).to_le_bytes());
+        chunks.extend_from_slice(&frame);
     }
     let mut bytes = b"RIFF".to_vec();
     bytes.extend_from_slice(

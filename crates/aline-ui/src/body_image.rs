@@ -1,11 +1,10 @@
 //! 正文图片入口：把 Markdown 目标转换为可渲染来源，并在解码前执行预算。
 //!
 //! 本模块只读候选本地文件与 `data:` 字节，不发网络请求、不创建 GPUI 对象。
-//! 本地栅格图保留路径交给宿主资源加载器（以保留 GIF/WebP 动画）；SVG 与
-//! `data:` 目标返回已验证字节。路径与文件内容可能在入口校验后被替换，
-//! 宿主仍须把后续读取失败当作可恢复错误；这不是解码预算的替代。
+//! 本地栅格保留路径身份及已检查的字节快照；SVG 返回安全解析后的字节。
 
 use std::fmt;
+#[cfg(not(target_os = "macos"))]
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -15,13 +14,10 @@ use crate::media::{
     decode_data_url, probe_image, sanitize_svg, sniff_format,
 };
 
-/// 入口判维读取的头部字节上限；正文栅格头远小于此值。
-const HEADER_BYTES: u64 = 64 * 1024;
-
 /// 通过入口校验的图片可渲染来源。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BodyImageSource {
-    /// 已验证的本地栅格文件；由宿主资源加载器读取并保留动图。
+    /// 本地栅格文件的来源路径。
     Local(PathBuf),
     /// 已验证并解码/净化的字节；SVG 与 `data:` 目标走这里。
     Bytes(Vec<u8>),
@@ -31,6 +27,7 @@ pub enum BodyImageSource {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BodyImage {
     source: BodyImageSource,
+    local_bytes: Vec<u8>,
     format: MediaFormat,
     dimensions: ImageDimensions,
     frames: u32,
@@ -40,6 +37,15 @@ impl BodyImage {
     /// 返回可渲染来源。
     pub fn source(&self) -> &BodyImageSource {
         &self.source
+    }
+
+    /// 消费图片描述，沿用预检的字节快照。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        match self.source {
+            BodyImageSource::Bytes(bytes) => bytes,
+            BodyImageSource::Local(_) => self.local_bytes,
+        }
     }
 
     /// 返回按签名判定的格式。
@@ -111,7 +117,7 @@ pub fn resolve_body_image(
 ///
 /// 与 [`resolve_body_image`] 不同，这里的路径来自文件选择而不是 Markdown
 /// 目标：不做百分号解码、不拼接文档目录，避免把文件名里的 `%` 当成转义。
-/// 仍然先判预算，再读头判型；SVG 读完整字节并净化。
+/// 仍然先判预算，再读取受限字节；SVG 进一步净化。
 pub fn resolve_local_image(
     path: &Path,
     budget: Option<MediaBudget>,
@@ -130,6 +136,7 @@ fn from_bytes(bytes: Vec<u8>, budget: MediaBudget) -> Result<BodyImage, BodyImag
         let safe = sanitize_svg(&bytes, budget).map_err(BodyImageError::Media)?;
         return Ok(BodyImage {
             source: BodyImageSource::Bytes(safe.bytes().to_vec()),
+            local_bytes: Vec::new(),
             format,
             dimensions: safe.dimensions(),
             frames: safe.frames(),
@@ -138,6 +145,7 @@ fn from_bytes(bytes: Vec<u8>, budget: MediaBudget) -> Result<BodyImage, BodyImag
     let info = probe_image(&bytes, budget).map_err(BodyImageError::Media)?;
     Ok(BodyImage {
         source: BodyImageSource::Bytes(bytes),
+        local_bytes: Vec::new(),
         format: info.format,
         dimensions: info.dimensions,
         frames: info.frames,
@@ -145,45 +153,51 @@ fn from_bytes(bytes: Vec<u8>, budget: MediaBudget) -> Result<BodyImage, BodyImag
 }
 
 fn from_local(path: PathBuf, budget: MediaBudget) -> Result<BodyImage, BodyImageError> {
-    let metadata = std::fs::metadata(&path).map_err(|_| BodyImageError::Io)?;
-    let length = metadata.len();
-    if length > budget.max_source_bytes() {
-        return Err(BodyImageError::Media(MediaError::SourceTooLarge {
-            limit: budget.max_source_bytes(),
-            actual: length,
-        }));
+    let bytes = read_image_bytes(&path, budget.max_source_bytes())?;
+    let mut image = from_bytes(bytes, budget)?;
+    if image.format != MediaFormat::Svg {
+        let BodyImageSource::Bytes(bytes) = image.source else {
+            return Err(BodyImageError::Io);
+        };
+        image.source = BodyImageSource::Local(path);
+        image.local_bytes = bytes;
     }
-    let head = read_head(&path, length)?;
-    let Some(format) = sniff_format(&head) else {
-        return Err(BodyImageError::Media(MediaError::UnsupportedFormat));
-    };
-    if format == MediaFormat::Svg {
-        // SVG 必须先读完整字节再做安全解析；体积已按预算预检。
-        let bytes = std::fs::read(&path).map_err(|_| BodyImageError::Io)?;
-        let safe = sanitize_svg(&bytes, budget).map_err(BodyImageError::Media)?;
-        return Ok(BodyImage {
-            source: BodyImageSource::Bytes(safe.bytes().to_vec()),
-            format,
-            dimensions: safe.dimensions(),
-            frames: safe.frames(),
-        });
-    }
-    let info = probe_image(&head, budget).map_err(BodyImageError::Media)?;
-    Ok(BodyImage {
-        source: BodyImageSource::Local(path),
-        format: info.format,
-        dimensions: info.dimensions,
-        frames: info.frames,
-    })
+    Ok(image)
 }
 
-fn read_head(path: &Path, length: u64) -> Result<Vec<u8>, BodyImageError> {
-    let file = File::open(path).map_err(|_| BodyImageError::Io)?;
-    let mut head = Vec::new();
-    file.take(length.min(HEADER_BYTES))
-        .read_to_end(&mut head)
+/// 单次受限读取。校验和后续操作使用同一份字节。
+pub(crate) fn read_image_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, BodyImageError> {
+    #[cfg(target_os = "macos")]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = open(path, flags, Mode::empty()).map_err(|_| BodyImageError::Io)?;
+        std::fs::File::from(fd)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let file = {
+        if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+            return Err(BodyImageError::Io);
+        }
+        File::open(path).map_err(|_| BodyImageError::Io)?
+    };
+    let metadata = file.metadata().map_err(|_| BodyImageError::Io)?;
+    if !metadata.is_file() {
+        return Err(BodyImageError::Io);
+    }
+    let too_large = |actual| BodyImageError::Media(MediaError::SourceTooLarge { limit, actual });
+    if metadata.len() > limit {
+        return Err(too_large(metadata.len()));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|_| BodyImageError::Io)?;
-    Ok(head)
+    let actual = u64::try_from(bytes.len()).map_err(|_| too_large(u64::MAX))?;
+    if actual > limit {
+        return Err(too_large(actual));
+    }
+    Ok(bytes)
 }
 
 /// 解析本地图片目标的绝对路径，不读磁盘。

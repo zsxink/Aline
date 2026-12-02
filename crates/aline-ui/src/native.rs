@@ -1,18 +1,32 @@
 //! M1 首个 macOS 原生窗口；内容保持最小只读空状态。
 
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-use aline_app_core::{Locale, Translator};
-use gpui::{App, Application, Platform, QuitMode, SharedString};
+use aline_app_core::{AppearanceMode, LanguagePreference, Locale, SettingsIssue, Translator};
+use gpui::{App, Application, Platform, QuitMode};
 
-use crate::native_window::{NativeWindowCopy, open_initial_window};
+use crate::native_window::{
+    NativeWindowCopy, media_assets::MediaAssets, open_initial_window, preferences, settings_store,
+};
 
 /// 显示复检延迟。本轮选定值，不是平台常量：显示器睡眠、Spaces 切换或远程会话
 /// 建立初期，显示枚举可能瞬时为空，立即判定会把「暂时看不到」误判成「服务不可用」。
 const DISPLAY_RECHECK_DELAY: Duration = Duration::from_secs(2);
 
-pub(super) fn run(locale: Locale, fallback_used: bool) -> Result<(), String> {
+pub(super) fn run(
+    locale: Locale,
+    fallback_used: bool,
+    settings_path: Option<&Path>,
+) -> Result<(), String> {
+    let theme_root = settings_path
+        .and_then(Path::parent)
+        .map(|dir| dir.join("themes"));
+    let system_locale = locale;
+    let loaded = settings_store::load_startup(settings_path);
+    let settings = loaded.load.settings.effective();
+    let (locale, _) = startup_locale(settings.general.language, locale, fallback_used);
     let translator = Translator::embedded(locale).map_err(|error| error.to_string())?;
     let window_failed = translator
         .t("startup.window_failed")
@@ -20,15 +34,6 @@ pub(super) fn run(locale: Locale, fallback_used: bool) -> Result<(), String> {
     let no_display = translator
         .t("startup.no_display")
         .map_err(|error| error.to_string())?;
-    let locale_fallback = if fallback_used {
-        Some(SharedString::from(
-            translator
-                .t("startup.language_fallback")
-                .map_err(|error| error.to_string())?,
-        ))
-    } else {
-        None
-    };
     let copy = NativeWindowCopy::new(translator)?;
     let platform: Rc<dyn Platform> = Rc::new(gpui_macos::MacPlatform::new(false));
     // 检测必须在 `Application::run` 之前：窗口服务不可达时的可观察事实是
@@ -41,16 +46,50 @@ pub(super) fn run(locale: Locale, fallback_used: bool) -> Result<(), String> {
             report_startup_failure(&no_display);
         }
     }
+    let media_assets = MediaAssets::default();
     Application::with_platform(platform)
+        .with_assets(media_assets.clone())
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
+            use gpui::WindowAppearance::{Dark, Light};
+            cx.set_global(media_assets);
+            cx.set_window_appearance(match settings.appearance.mode {
+                AppearanceMode::FollowSystem => None,
+                AppearanceMode::Light | AppearanceMode::Sepia => Some(Light),
+                AppearanceMode::Dark => Some(Dark),
+            });
             // 后端诊断只用于判断成败，不拼进用户可见文案（铁律 7）。
-            if open_initial_window(cx, copy, locale_fallback).is_err() {
+            let preferences = preferences::Preferences::new(loaded, system_locale, fallback_used);
+            if open_initial_window(cx, copy, preferences, theme_root).is_err() {
                 report_startup_failure(&window_failed);
             }
             cx.activate(true);
         });
     Ok(())
+}
+
+pub(crate) fn startup_locale(
+    preference: LanguagePreference,
+    system: Locale,
+    fallback_used: bool,
+) -> (Locale, bool) {
+    match preference {
+        LanguagePreference::FollowSystem => (system, fallback_used),
+        LanguagePreference::ZhCn => (Locale::ZhCn, false),
+        LanguagePreference::En => (Locale::En, false),
+    }
+}
+
+pub(crate) fn setting_notice(
+    translator: &Translator,
+    issue: SettingsIssue,
+) -> Result<String, String> {
+    let key = issue.reason.message_key();
+    let notice = match issue.field {
+        Some(field) => translator.t_with(key, &[("field", field.key())]),
+        None => translator.t(key),
+    };
+    notice.map_err(|error| error.to_string())
 }
 
 /// 启动期显示判定结果。纯规则，便于不启动窗口地验证两条分支。
@@ -86,7 +125,39 @@ fn report_startup_failure(message: &str) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::{StartupDisplay, startup_failure};
+    use aline_app_core::{LanguagePreference, Locale, Settings, Translator};
+
+    use super::{StartupDisplay, setting_notice, startup_failure, startup_locale};
+
+    #[test]
+    fn startup_explicit_language_suppresses_failed_system_detection() {
+        assert_eq!(
+            startup_locale(LanguagePreference::FollowSystem, Locale::En, true),
+            (Locale::En, true)
+        );
+        assert_eq!(
+            startup_locale(LanguagePreference::ZhCn, Locale::En, true),
+            (Locale::ZhCn, false)
+        );
+        assert_eq!(
+            startup_locale(LanguagePreference::En, Locale::ZhCn, false),
+            (Locale::En, false)
+        );
+    }
+
+    #[test]
+    fn startup_setting_notice_does_not_include_the_value() -> Result<(), String> {
+        let loaded = Settings::load("[general]\nautosave = \"private-value\"\n");
+        assert!(loaded.settings.effective().general.autosave);
+        let issue = loaded.issues.first().copied().ok_or("缺少诊断")?;
+        for locale in [Locale::ZhCn, Locale::En] {
+            let translator = Translator::embedded(locale).map_err(|error| error.to_string())?;
+            let notice = setting_notice(&translator, issue)?;
+            assert!(notice.contains("autosave"));
+            assert!(!notice.contains("private-value"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn startup_display_with_active_display_skips_recheck() {

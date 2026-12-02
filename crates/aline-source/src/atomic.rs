@@ -194,11 +194,35 @@ pub enum AtomicFailureKind {
 pub struct AtomicFailure {
     kind: AtomicFailureKind,
     staging: Option<PathBuf>,
+    unpublished_replacement: Option<Box<UnpublishedReplacementStaging>>,
+}
+
+#[derive(Debug)]
+struct UnpublishedReplacementStaging {
+    parent: Arc<File>,
+    file: File,
 }
 
 impl AtomicFailure {
     fn new(kind: AtomicFailureKind, staging: Option<PathBuf>) -> Self {
-        Self { kind, staging }
+        Self {
+            kind,
+            staging,
+            unpublished_replacement: None,
+        }
+    }
+
+    fn retain_unpublished_replacement(mut self, parent: Arc<File>, file: File) -> Self {
+        if self.staging.is_some()
+            && !matches!(
+                self.kind,
+                AtomicFailureKind::PublishedTargetUnverified { .. }
+            )
+        {
+            self.unpublished_replacement =
+                Some(Box::new(UnpublishedReplacementStaging { parent, file }));
+        }
+        self
     }
 
     /// 返回失败分类。
@@ -211,6 +235,20 @@ impl AtomicFailure {
     /// M0 不重新验证路径当前是否存在或仍指向原 inode；外部删除后仍可能返回该路径。
     pub fn staging_path(&self) -> Option<&Path> {
         self.staging.as_deref()
+    }
+
+    /// 清理本次受检替换失败前拥有的 staging。
+    ///
+    /// 只使用创建时固定的目录和文件句柄。无可清理的 staging 或发布事实尚待确认时
+    /// 不删除文件。此方法在 create-only 写入失败时不执行清理。
+    ///
+    /// # Errors
+    /// 目录或文件身份不再吻合，或者删除失败时返回 I/O 错误。
+    pub fn discard_unpublished_replacement_staging(&self) -> io::Result<()> {
+        if let (Some(staging), Some(owned)) = (&self.staging, &self.unpublished_replacement) {
+            replace::discard_unpublished_staging(&owned.parent, staging, &owned.file)?;
+        }
+        Ok(())
     }
 }
 

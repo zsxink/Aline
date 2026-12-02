@@ -1,7 +1,7 @@
 {
   "format": 1,
   "reviewed": true,
-  "review_evidence": "docs/decisions.md#21-2026-11-02-m1-原生后端候选与准入暂停; docs/decisions.md §36（2026-11-12 生产来源准入）; openspec/changes/m4-plugins-and-themes/admission-review.md（2026-11-26 用户裁决：mermaid-rs-renderer/syntect 的 regex 精确入边）；openspec/changes/m4-plugins-and-themes/admission-review.md「GPUI 受审子图漂移」syntect 组合七场景拟批准指纹（2026-11-27 任务 4.1 接线复测登记）",
+  "review_evidence": "docs/decisions.md#21-2026-11-02-m1-原生后端候选与准入暂停; docs/decisions.md §36（2026-11-12 生产来源准入）; openspec/changes/m4-plugins-and-themes/admission-review.md（2026-11-26 用户裁决：mermaid-rs-renderer/syntect 的 regex 精确入边）；openspec/changes/m4-plugins-and-themes/admission-review.md「GPUI 受审子图漂移」syntect 组合七场景拟批准指纹（2026-11-27 任务 4.1 接线复测登记）；同文「2026-11-30 公式／Mermaid 接线组合复测」七指纹经用户确认",
   "purpose": "正式八成员 workspace 的 GPUI 精确子图；不准许自动更新指纹",
   "workspace_features": {
     "aline": {},
@@ -15,25 +15,25 @@
   },
   "scenarios": {
     "all": {
-      "gpui_subtree_sha256": "23e7b11d7151592f9d31b4173f6b7b0af8dd63567159f7dbdbedb2a30d7e6a3f"
+      "gpui_subtree_sha256": "115f4b5f2c010a12267fe458659bbd117e81c60add5d620ace8559b35b362605"
     },
     "all-features": {
-      "gpui_subtree_sha256": "23e7b11d7151592f9d31b4173f6b7b0af8dd63567159f7dbdbedb2a30d7e6a3f"
+      "gpui_subtree_sha256": "115f4b5f2c010a12267fe458659bbd117e81c60add5d620ace8559b35b362605"
     },
     "macos-arm": {
-      "gpui_subtree_sha256": "eb0d0bf65836d021a93d7858708b74376f4e70007d2e76bdb921347ba914c261"
+      "gpui_subtree_sha256": "ee8fe5d8469b4e1a00643fb3885f885813d4c6e9d79c2aedba113cbac47b6551"
     },
     "macos-intel": {
-      "gpui_subtree_sha256": "4b872bb269c4ae224c96a262880534647d45028c9f88e5f9fc7d7493e24921fe"
+      "gpui_subtree_sha256": "edb4cd7ba1a790417e7c449f10b6fa134a8d2695175f64e3e310dc719e29108b"
     },
     "windows-x64": {
-      "gpui_subtree_sha256": "05c299a99da4ff647491c0497083d74b6e712f81f49626cdc4cb17df61d4f975"
+      "gpui_subtree_sha256": "f05dac7bdcabb31c14339289907632e2b895aab015de2a613feb55ab4bece390"
     },
     "linux-x64": {
-      "gpui_subtree_sha256": "dd00f463ac0a13677be944e92d6ae2732e49ea48ea6422db2797a4142975497a"
+      "gpui_subtree_sha256": "256e1366c6a60d4cd06d7350b3ec9cec7bd5d80715abba3ad62c1a88935c53f5"
     },
     "linux-arm": {
-      "gpui_subtree_sha256": "96078cbb38ce64f09989c99f876c88531017ed451302146eaf84464f88bc33ed"
+      "gpui_subtree_sha256": "34a2bb67b27a8a5b752b2362eafee9f983e7ec70315a7cce5d83b695b8c7a821"
     }
   },
   "exceptions": {
