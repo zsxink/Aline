@@ -7,7 +7,11 @@ use gpui::{
     Window, div, prelude::*, px, rgb,
 };
 
-use super::{NativeDocumentWindow, text_field::TextField, tokens};
+use super::{
+    NativeDocumentWindow,
+    text_field::{ChromeColors, TextField},
+    tokens,
+};
 
 gpui::actions!(
     m4_formula,
@@ -261,6 +265,17 @@ impl NativeDocumentWindow {
                 })
                 .into_any_element(),
         )
+    }
+}
+
+impl NativeDocumentWindow {
+    /// 把当前主题配色推送给公式背景色输入框。
+    pub(super) fn push_formula_colors(&self, colors: ChromeColors, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.formula_settings.editor {
+            editor
+                .field
+                .update(cx, |field, cx| field.set_colors(colors, cx));
+        }
     }
 }
 

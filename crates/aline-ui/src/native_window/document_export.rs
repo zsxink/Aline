@@ -245,15 +245,17 @@ impl NativeDocumentWindow {
             .mt_6()
             .pt_5()
             .border_t_1()
-            .border_color(rgb(tokens::BORDER))
+            .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
             .child(div().text_xl().child(label(translator, "export.menu")));
         section
             .child(export_option_group(
+                &self.appearance,
                 "pdf-options",
                 label(translator, "export.pdf_menu"),
                 export.pdf.menu_items(translator, !export.busy()),
             ))
             .child(export_option_group(
+                &self.appearance,
                 "docx-options",
                 label(translator, "export.docx_menu"),
                 export.docx_menu_items(translator, !export.busy()),
@@ -270,6 +272,7 @@ impl NativeDocumentWindow {
                                 copy_images,
                             };
                             settings_button(
+                                &self.appearance,
                                 key,
                                 label(translator, key),
                                 Some(export.preferred_html == options),
@@ -743,6 +746,7 @@ impl NativeDocumentWindow {
 }
 
 fn export_option_group(
+    theme: &super::theme_style::NativeTheme,
     id: &'static str,
     heading: SharedString,
     items: Vec<MenuItem>,
@@ -758,6 +762,7 @@ fn export_option_group(
         {
             Some(
                 super::preferences::settings_button(
+                    theme,
                     "export-option",
                     name,
                     Some(checked),

@@ -11,11 +11,10 @@ use gpui::{
 use std::{rc::Rc, sync::Arc};
 
 mod host;
-use super::text_field::{TextField, TextFieldEvent};
+use super::text_field::{ChromeColors, TextField, TextFieldEvent};
 #[cfg(test)]
 pub(super) use host::{replace_all_for_test, reveal_in_source};
 
-use super::tokens;
 use crate::{CurrentSnapshot, DocumentId, WorkingVersion};
 
 const MAX_MATCHES: usize = 65_536;
@@ -307,6 +306,7 @@ pub(super) struct FindPanel {
     editable: bool,
     running: Option<Task<()>>,
     queued: Option<SearchJob>,
+    colors: ChromeColors,
     _subscriptions: [Subscription; 2],
 }
 
@@ -325,6 +325,18 @@ impl FindPanel {
             self.copy = copy;
             cx.notify();
         }
+    }
+
+    /// 窗口按当前主题推送配色；仅在变化时通知，避免每帧重绘。
+    pub(super) fn set_colors(&mut self, colors: ChromeColors, cx: &mut Context<Self>) {
+        if self.colors == colors {
+            return;
+        }
+        self.colors = colors;
+        for field in [&self.query, &self.replacement] {
+            field.update(cx, |field, cx| field.set_colors(colors, cx));
+        }
+        cx.notify();
     }
 
     fn new(translator: Rc<Translator>, copy: FindCopy, cx: &mut Context<Self>) -> Self {
@@ -378,6 +390,7 @@ impl FindPanel {
             editable: false,
             running: None,
             queued: None,
+            colors: ChromeColors::default(),
             _subscriptions: [query_events, replacement_events],
         }
     }
@@ -520,6 +533,7 @@ impl Render for FindPanel {
                 .is_some_and(|results| !results.matches().is_empty());
         let can_replace = has_results && self.editable;
         let sensitive = self.case == FindCase::Sensitive;
+        let colors = self.colors;
         div()
             .id("find-panel")
             .track_focus(&self.focus)
@@ -529,8 +543,8 @@ impl Render for FindPanel {
             .px_4()
             .py_2()
             .border_b_1()
-            .border_color(rgb(tokens::BORDER))
-            .bg(rgb(tokens::SURFACE))
+            .border_color(rgb(colors.border))
+            .bg(rgb(colors.surface))
             .child(
                 div()
                     .flex()
@@ -541,10 +555,11 @@ impl Render for FindPanel {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(tokens::SECONDARY))
+                            .text_color(rgb(colors.secondary))
                             .child(self.status(cx)),
                     )
                     .child(button(
+                        colors,
                         "find-previous",
                         self.copy.previous.clone(),
                         has_results,
@@ -553,6 +568,7 @@ impl Render for FindPanel {
                         cx,
                     ))
                     .child(button(
+                        colors,
                         "find-next",
                         self.copy.next.clone(),
                         has_results,
@@ -563,6 +579,7 @@ impl Render for FindPanel {
                         cx,
                     ))
                     .child(button(
+                        colors,
                         "find-case",
                         self.copy.case_sensitive.clone(),
                         true,
@@ -578,6 +595,7 @@ impl Render for FindPanel {
                         cx,
                     ))
                     .child(button(
+                        colors,
                         "find-close",
                         self.copy.close.clone(),
                         true,
@@ -596,6 +614,7 @@ impl Render for FindPanel {
                     .gap_2()
                     .child(self.replacement.clone())
                     .child(button(
+                        colors,
                         "find-replace-current",
                         self.copy.replace_current.clone(),
                         can_replace && self.search.current.is_some(),
@@ -606,6 +625,7 @@ impl Render for FindPanel {
                         cx,
                     ))
                     .child(button(
+                        colors,
                         "find-replace-all",
                         self.copy.replace_all.clone(),
                         can_replace,
@@ -619,7 +639,7 @@ impl Render for FindPanel {
                         row.child(
                             div()
                                 .text_sm()
-                                .text_color(rgb(tokens::SECONDARY))
+                                .text_color(rgb(colors.secondary))
                                 .child(self.copy.readonly.clone()),
                         )
                     }),
@@ -628,6 +648,7 @@ impl Render for FindPanel {
 }
 
 fn button(
+    colors: ChromeColors,
     id: &'static str,
     label: SharedString,
     enabled: bool,
@@ -644,14 +665,14 @@ fn button(
         .py_1()
         .text_sm()
         .child(label)
-        .when(selected, |button| button.bg(rgba(tokens::ACCENT_SOFT)))
-        .when(!enabled, |button| button.text_color(rgb(tokens::SECONDARY)))
+        .when(selected, |button| button.bg(rgba(colors.accent_soft)))
+        .when(!enabled, |button| button.text_color(rgb(colors.secondary)))
         .when(enabled, |button| {
             button
                 .focusable()
                 .tab_stop(true)
                 .cursor_pointer()
-                .hover(|style| style.bg(rgba(tokens::HOVER)))
+                .hover(move |style| style.bg(rgba(colors.hover)))
                 .on_click(cx.listener(move |panel, _, _, cx| callback(panel, cx)))
                 .on_key_down(cx.listener(move |panel, event: &KeyDownEvent, _, cx| {
                     if matches!(event.keystroke.key.as_str(), "enter" | "space") {

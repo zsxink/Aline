@@ -101,8 +101,37 @@ impl ThemeLibrary {
     }
 }
 
-pub(super) fn preview(_family: ThemeFamily, _mode: ThemeMode) -> Option<&'static [u8]> {
-    None
+macro_rules! preview_png {
+    ($family:literal, $mode:literal) => {
+        Some(
+            include_bytes!(concat!(
+                "../../resources/themes/",
+                $family,
+                "/previews/",
+                $mode,
+                ".png"
+            ))
+            .as_slice(),
+        )
+    };
+}
+
+/// 随应用分发的主题预览图，由真实应用窗口截取。
+pub(super) fn preview(family: ThemeFamily, mode: ThemeMode) -> Option<&'static [u8]> {
+    match (family, mode) {
+        (ThemeFamily::GitHub, ThemeMode::Light) => preview_png!("github", "light"),
+        (ThemeFamily::GitHub, ThemeMode::Dark) => preview_png!("github", "dark"),
+        (ThemeFamily::GitHub, ThemeMode::Sepia) => preview_png!("github", "sepia"),
+        (ThemeFamily::Notion, ThemeMode::Light) => preview_png!("notion", "light"),
+        (ThemeFamily::Notion, ThemeMode::Dark) => preview_png!("notion", "dark"),
+        (ThemeFamily::Notion, ThemeMode::Sepia) => preview_png!("notion", "sepia"),
+        (ThemeFamily::Vue, ThemeMode::Light) => preview_png!("vue", "light"),
+        (ThemeFamily::Vue, ThemeMode::Dark) => preview_png!("vue", "dark"),
+        (ThemeFamily::Vue, ThemeMode::Sepia) => preview_png!("vue", "sepia"),
+        (ThemeFamily::Feishu, ThemeMode::Light) => preview_png!("feishu", "light"),
+        (ThemeFamily::Feishu, ThemeMode::Dark) => preview_png!("feishu", "dark"),
+        (ThemeFamily::Feishu, ThemeMode::Sepia) => preview_png!("feishu", "sepia"),
+    }
 }
 
 #[cfg(test)]
@@ -133,5 +162,29 @@ mod tests {
         }
         assert_eq!(backgrounds.len(), 12);
         Ok(())
+    }
+
+    #[test]
+    fn bundled_previews_fit_budget_and_are_distinct() {
+        let mut seen = BTreeSet::new();
+        for family in FAMILIES {
+            for mode in ThemeMode::ALL {
+                let bytes = preview(family, mode).unwrap_or_default();
+                assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]));
+                assert!(bytes.len() <= 8 * 1024 * 1024);
+                let dim = |range: std::ops::Range<usize>| {
+                    bytes
+                        .get(range)
+                        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                        .map(u32::from_be_bytes)
+                        .unwrap_or(0)
+                };
+                let (width, height) = (dim(16..20), dim(20..24));
+                assert!((1..=2048).contains(&width));
+                assert!((1..=2048).contains(&height));
+                assert!(seen.insert(bytes));
+            }
+        }
+        assert_eq!(seen.len(), 12);
     }
 }

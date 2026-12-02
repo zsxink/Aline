@@ -46,6 +46,36 @@ struct FieldGeometry {
     origin: Point<Pixels>,
 }
 
+/// 宿主按主题推送的界面配色；默认值取白天 token，未接主题时外观不变。
+///
+/// `accent_soft` 与 `hover` 为带透明度的 `0xRRGGBBAA`，其余为 `0xRRGGBB`。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ChromeColors {
+    pub(super) surface: u32,
+    pub(super) text: u32,
+    pub(super) secondary: u32,
+    pub(super) border: u32,
+    pub(super) accent: u32,
+    pub(super) accent_soft: u32,
+    pub(super) hover: u32,
+    pub(super) danger: u32,
+}
+
+impl Default for ChromeColors {
+    fn default() -> Self {
+        Self {
+            surface: tokens::SURFACE,
+            text: tokens::TEXT,
+            secondary: tokens::SECONDARY,
+            border: tokens::BORDER,
+            accent: tokens::ACCENT,
+            accent_soft: tokens::ACCENT_SOFT,
+            hover: tokens::HOVER,
+            danger: tokens::ALERT_CAUTION,
+        }
+    }
+}
+
 pub(crate) struct TextField {
     id: &'static str,
     placeholder: SharedString,
@@ -55,6 +85,7 @@ pub(crate) struct TextField {
     selection: Range<usize>,
     composition: Option<FieldComposition>,
     geometry: Option<FieldGeometry>,
+    colors: ChromeColors,
 }
 
 impl EventEmitter<TextFieldEvent> for TextField {}
@@ -78,6 +109,14 @@ impl TextField {
         cx.notify();
     }
 
+    /// 宿主推送主题配色；仅在配色变化时重绘。
+    pub(super) fn set_colors(&mut self, colors: ChromeColors, cx: &mut Context<Self>) {
+        if self.colors != colors {
+            self.colors = colors;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn new(
         id: &'static str,
         placeholder: SharedString,
@@ -95,6 +134,7 @@ impl TextField {
             selection,
             composition: None,
             geometry: None,
+            colors: ChromeColors::default(),
         }
     }
 
@@ -259,6 +299,7 @@ impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let focused = self.focus.is_focused(window);
+        let colors = self.colors;
         div()
             .id(self.id)
             .key_context("M2Editor")
@@ -273,9 +314,9 @@ impl Render for TextField {
             .border_1()
             .rounded_md()
             .border_color(rgb(if focused {
-                tokens::ACCENT
+                colors.accent
             } else {
-                tokens::BORDER
+                colors.border
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::click))
             .on_key_down(cx.listener(Self::key_down))
@@ -309,7 +350,7 @@ impl Render for TextField {
                             &[TextRun {
                                 len: field.text.len(),
                                 font: font.clone(),
-                                color: rgb(tokens::TEXT).into(),
+                                color: rgb(colors.text).into(),
                                 background_color: None,
                                 underline: None,
                                 strikethrough: None,
@@ -333,7 +374,7 @@ impl Render for TextField {
                                     &[TextRun {
                                         len: placeholder.len(),
                                         font,
-                                        color: rgb(tokens::SECONDARY).into(),
+                                        color: rgb(colors.secondary).into(),
                                         background_color: None,
                                         underline: None,
                                         strikethrough: None,
@@ -353,9 +394,9 @@ impl Render for TextField {
                                 window.paint_quad(fill(
                                     field_bounds(origin, &line, &selection),
                                     if selection.is_empty() {
-                                        rgb(tokens::ACCENT)
+                                        rgb(colors.accent)
                                     } else {
-                                        gpui::rgba(tokens::ACCENT_SOFT)
+                                        gpui::rgba(colors.accent_soft)
                                     },
                                 ));
                             }
@@ -368,7 +409,7 @@ impl Render for TextField {
                                         point(marked.left(), marked.bottom() - px(2.0)),
                                         size(marked.size.width, px(1.0)),
                                     ),
-                                    rgb(tokens::ACCENT),
+                                    rgb(colors.accent),
                                 ));
                             }
                         });

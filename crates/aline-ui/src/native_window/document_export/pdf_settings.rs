@@ -7,7 +7,11 @@ use gpui::{
     div, prelude::*, px, rgb,
 };
 
-use crate::native_window::{NativeDocumentWindow, text_field::TextField, tokens};
+use crate::native_window::{
+    NativeDocumentWindow,
+    text_field::{ChromeColors, TextField},
+    tokens,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum PdfSetting {
@@ -340,5 +344,20 @@ impl NativeDocumentWindow {
                 })
                 .into_any_element(),
         )
+    }
+}
+
+impl NativeDocumentWindow {
+    /// 把当前主题配色推送给 PDF 页边距输入框。
+    pub(in crate::native_window) fn push_pdf_margin_colors(
+        &self,
+        colors: ChromeColors,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = &self.document_export.pdf.editor {
+            for field in &editor.fields {
+                field.update(cx, |field, cx| field.set_colors(colors, cx));
+            }
+        }
     }
 }

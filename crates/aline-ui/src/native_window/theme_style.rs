@@ -16,6 +16,7 @@ use crate::fonts::{FontEnvironment, FontStatus};
 use super::{
     NativeDocumentWindow,
     geometry::{BODY_FONT_SIZE, BODY_LINE_HEIGHT},
+    text_field::ChromeColors,
     tokens::{self, CodePalette},
 };
 
@@ -172,6 +173,27 @@ impl NativeTheme {
         self.application()
             .and_then(|style| style.color(&["colors", key]))
             .unwrap_or(fallback)
+    }
+
+    /// 查找面板、插入对话框与其输入框使用的界面配色；缺项回退白天 token。
+    pub(super) fn field_colors(&self) -> ChromeColors {
+        let text = self.chrome("text", tokens::TEXT);
+        let accent = self.chrome("accent", tokens::ACCENT);
+        ChromeColors {
+            surface: self.chrome("surface", tokens::SURFACE),
+            text,
+            secondary: self.chrome("muted", tokens::SECONDARY),
+            border: self.chrome("border", tokens::BORDER),
+            accent,
+            accent_soft: (accent << 8) | 0x1A,
+            hover: (text << 8) | 0x0D,
+            danger: self.chrome("danger", tokens::ALERT_CAUTION),
+        }
+    }
+
+    /// 链接聚焦底色：链接色加约 10% 透明度，`0xRRGGBBAA`。
+    pub(super) fn link_focus(&self) -> u32 {
+        (self.content(&["inline", "link", "color"], tokens::ACCENT) << 8) | 0x1A
     }
 
     pub(super) fn content_number(&self, path: &[&str], fallback: f32) -> f32 {

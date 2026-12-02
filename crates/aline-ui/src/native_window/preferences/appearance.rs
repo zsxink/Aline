@@ -107,6 +107,7 @@ impl NativeDocumentWindow {
             .gap_2()
             .children(MODES.map(|(mode, key)| {
                 settings_button(
+                    &self.appearance,
                     key,
                     label(translator, key),
                     Some(effective.mode == mode),
@@ -134,7 +135,7 @@ impl NativeDocumentWindow {
             .mt_6()
             .pt_5()
             .border_t_1()
-            .border_color(rgb(tokens::BORDER))
+            .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
             .child(
                 div()
                     .text_xl()
@@ -161,9 +162,10 @@ impl NativeDocumentWindow {
                             .p_2()
                             .gap_1()
                             .border_1()
-                            .border_color(rgb(tokens::BORDER))
+                            .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
                             .rounded_md()
                             .child(settings_button(
+                                &self.appearance,
                                 "select-theme",
                                 title,
                                 Some(!installed && theme == family),
@@ -173,6 +175,7 @@ impl NativeDocumentWindow {
                             ))
                             .child(
                                 settings_button(
+                                    &self.appearance,
                                     "preview-theme",
                                     if preview.is_some() {
                                         SharedString::default()
@@ -228,9 +231,10 @@ impl NativeDocumentWindow {
                             .p_2()
                             .gap_1()
                             .border_1()
-                            .border_color(rgb(tokens::BORDER))
+                            .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
                             .rounded_md()
                             .child(settings_button(
+                                &self.appearance,
                                 "select-installed-theme",
                                 title.clone(),
                                 Some(selected),
@@ -240,6 +244,7 @@ impl NativeDocumentWindow {
                             ))
                             .child(
                                 settings_button(
+                                    &self.appearance,
                                     "preview-installed-theme",
                                     if image.is_some() {
                                         SharedString::default()
@@ -312,6 +317,7 @@ impl NativeDocumentWindow {
                 .gap_2()
                 .child(div().child(label(translator, resolved)))
                 .child(settings_button(
+                    &self.appearance,
                     "quick-theme",
                     label(translator, "theme.menu"),
                     Some(open),
@@ -340,13 +346,14 @@ impl NativeDocumentWindow {
                 .px_3()
                 .py_2()
                 .border_t_1()
-                .border_color(rgb(tokens::BORDER))
+                .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
                 .flex()
                 .flex_wrap()
                 .gap_2()
                 .child(self.render_mode_options(cx))
                 .children(FAMILIES.map(|(family, key, _)| {
                     settings_button(
+                        &self.appearance,
                         key,
                         label(translator, key),
                         Some(!installed && family == theme),
@@ -364,6 +371,7 @@ impl NativeDocumentWindow {
                         .as_ref()
                         .is_some_and(|selection| selection.id() == id);
                     settings_button(
+                        &self.appearance,
                         "quick-installed-theme",
                         SharedString::from(manifest.name().to_owned()),
                         Some(selected),
@@ -464,8 +472,8 @@ impl NativeDocumentWindow {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .bg(rgb(tokens::SURFACE))
-                .text_color(rgb(tokens::TEXT))
+                .bg(rgb(self.appearance.chrome("surface", tokens::SURFACE)))
+                .text_color(rgb(self.appearance.chrome("text", tokens::TEXT)))
                 .on_action(
                     cx.listener(|this, _: &super::ClosePreferences, window, cx| {
                         this.close_theme_preview(window, cx);
@@ -491,6 +499,7 @@ impl NativeDocumentWindow {
                         .flex()
                         .gap_2()
                         .child(settings_button(
+                            &self.appearance,
                             "previous-preview",
                             label(translator, "theme.preview_previous"),
                             None,
@@ -499,6 +508,7 @@ impl NativeDocumentWindow {
                             }),
                         ))
                         .child(settings_button(
+                            &self.appearance,
                             "next-preview",
                             label(translator, "theme.preview_next"),
                             None,
@@ -507,8 +517,9 @@ impl NativeDocumentWindow {
                             }),
                         ))
                         .child(settings_button(
+                            &self.appearance,
                             "close-preview",
-                            label(translator, "settings.back"),
+                            label(translator, "theme.preview_back"),
                             None,
                             cx.listener(|this, _, window, cx| {
                                 this.close_theme_preview(window, cx);

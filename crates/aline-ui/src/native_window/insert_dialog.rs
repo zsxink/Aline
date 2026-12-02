@@ -13,10 +13,9 @@ use gpui::{
     prelude::*, px, rgb,
 };
 
-use super::text_field::{TextField, TextFieldEvent};
+use super::text_field::{ChromeColors, TextField, TextFieldEvent};
 use super::{
     Copy, Cut, NativeDocumentWindow, Paste, PastePlain, Redo, SelectAll, Undo, edit_error_key,
-    tokens,
 };
 use crate::{DocError, InputIdentity};
 
@@ -421,10 +420,14 @@ impl NativeDocumentWindow {
     pub(super) fn render_insert_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.insert_dialog.as_ref()?;
         let copy = &self.copy.insert;
+        let colors = self.appearance.field_colors();
+        for field in [&dialog.text_field, &dialog.target_field] {
+            field.update(cx, |field, cx| field.set_colors(colors, cx));
+        }
         let label = |text: &SharedString| {
             div()
                 .text_xs()
-                .text_color(rgb(tokens::SECONDARY))
+                .text_color(rgb(colors.secondary))
                 .child(text.clone())
         };
         let panel = div()
@@ -437,8 +440,8 @@ impl NativeDocumentWindow {
             .p_4()
             .rounded_lg()
             .border_1()
-            .border_color(rgb(tokens::BORDER))
-            .bg(rgb(tokens::SURFACE))
+            .border_color(rgb(colors.border))
+            .bg(rgb(colors.surface))
             .shadow_md()
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
@@ -478,7 +481,7 @@ impl NativeDocumentWindow {
                     panel.child(
                         div()
                             .text_sm()
-                            .text_color(rgb(tokens::ALERT_CAUTION))
+                            .text_color(rgb(colors.danger))
                             .child(message),
                     )
                 },
@@ -489,6 +492,7 @@ impl NativeDocumentWindow {
                     .justify_end()
                     .gap_2()
                     .child(Self::insert_dialog_button(
+                        colors,
                         "insert-cancel",
                         copy.cancel.clone(),
                         &dialog.cancel_focus,
@@ -497,6 +501,7 @@ impl NativeDocumentWindow {
                         cx,
                     ))
                     .child(Self::insert_dialog_button(
+                        colors,
                         "insert-confirm",
                         copy.confirm.clone(),
                         &dialog.confirm_focus,
@@ -544,6 +549,7 @@ impl NativeDocumentWindow {
     }
 
     fn insert_dialog_button(
+        colors: ChromeColors,
         id: &'static str,
         label: SharedString,
         focus: &FocusHandle,
@@ -563,14 +569,14 @@ impl NativeDocumentWindow {
             .py_1()
             .rounded_md()
             .border_1()
-            .border_color(rgb(tokens::BORDER))
+            .border_color(rgb(colors.border))
             .when(primary, |button| {
                 button
-                    .bg(gpui::rgba(tokens::ACCENT_SOFT))
-                    .text_color(rgb(tokens::ACCENT))
+                    .bg(gpui::rgba(colors.accent_soft))
+                    .text_color(rgb(colors.accent))
             })
-            .focus(|style| style.border_color(rgb(tokens::ACCENT)))
-            .hover(|style| style.bg(rgb(tokens::CODE_SURFACE)))
+            .focus(move |style| style.border_color(rgb(colors.accent)))
+            .hover(move |style| style.bg(gpui::rgba(colors.hover)))
             .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
             .on_key_down(
                 cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {

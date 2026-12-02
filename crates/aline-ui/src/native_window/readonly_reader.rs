@@ -455,17 +455,24 @@ fn restore_offset(glyph: Option<Point<Pixels>>, item_top: Pixels, viewport_delta
 }
 
 /// 超限表格/目录的受限提示：不渲染部分结构，完整源码保留在源码视图。
-fn bounded_notice(text: SharedString) -> AnyElement {
+fn bounded_notice(theme: &NativeTheme, text: SharedString) -> AnyElement {
     div()
         .w_full()
-        .bg(rgb(tokens::CODE_SURFACE))
+        .bg(rgb(theme.content(
+            &["readOnlyBlock", "background"],
+            tokens::CODE_SURFACE,
+        )))
         .border_1()
-        .border_color(rgb(tokens::BORDER))
+        .border_color(rgb(
+            theme.content(&["readOnlyBlock", "border"], tokens::BORDER)
+        ))
         .rounded_md()
         .px(px(16.0))
         .py(px(12.0))
         .text_size(px(13.0))
-        .text_color(rgb(tokens::SECONDARY))
+        .text_color(rgb(
+            theme.content(&["readOnlyBlock", "color"], tokens::SECONDARY)
+        ))
         .child(text)
         .into_any_element()
 }
@@ -691,8 +698,18 @@ fn table_insert_operation(edge: TableInsertEdge) -> aline_edit::TableOperation {
 /// 插入按钮激活；按钮自身只负责把点击、回车与空格转成一次激活。
 type TableInsertActivate = dyn Fn(&mut Window, &mut App);
 
+/// 悬停插入按钮的配色（背景、边框、文字），随主题的表格与次要色。
+fn insert_button_colors(theme: &NativeTheme) -> (u32, u32, u32) {
+    (
+        theme.content(&["table", "headerBackground"], tokens::CODE_SURFACE),
+        theme.content(&["table", "border"], tokens::BORDER),
+        theme.content(&["colors", "muted"], tokens::SECONDARY),
+    )
+}
+
 /// 表格悬停插入按钮：默认透明，悬停所在表格时显示；可聚焦并用回车/空格触发。
 fn table_insert_button(
+    colors: (u32, u32, u32),
     id: SharedString,
     group: SharedString,
     activate: Rc<TableInsertActivate>,
@@ -704,12 +721,12 @@ fn table_insert_button(
         .w(px(18.0))
         .h(px(18.0))
         .rounded_sm()
-        .bg(rgb(tokens::CODE_SURFACE))
+        .bg(rgb(colors.0))
         .border_1()
-        .border_color(rgb(tokens::BORDER))
+        .border_color(rgb(colors.1))
         .text_size(px(12.0))
         .line_height(px(14.0))
-        .text_color(rgb(tokens::SECONDARY))
+        .text_color(rgb(colors.2))
         .opacity(0.0)
         .group_hover(group, |style| style.opacity(1.0))
         .hover(|style| style.opacity(1.0))
@@ -1776,7 +1793,13 @@ impl ReaderSurface {
                 let line = div()
                     .flex()
                     .items_start()
-                    .when_some(label, |line, label| line.child(footnote_label(label, copy)))
+                    .when_some(label, |line, label| {
+                        line.child(footnote_label(
+                            label,
+                            copy,
+                            self.theme.content(&["colors", "muted"], tokens::SECONDARY),
+                        ))
+                    })
                     .when_some(marker, |line, marker| {
                         line.child(marker_chip(
                             marker,
@@ -1968,7 +1991,7 @@ impl ReaderSurface {
                 // 超过结构上限或投影失败的表格不逐行渲染：显示受限提示，
                 // 完整源码保留在源码视图中。
                 if *truncated || projection.is_none() {
-                    bounded_notice(failure.clone())
+                    bounded_notice(&self.theme, failure.clone())
                 } else {
                     let last_row = rows.len().saturating_sub(1);
                     let source = document
@@ -2038,6 +2061,7 @@ impl ReaderSurface {
                                     );
                                     let activate = on_table_insert.clone();
                                     table_insert_button(
+                                        insert_button_colors(&self.theme),
                                         SharedString::from(format!(
                                             "table-insert-column-{}-{source_start}-{cell_index}",
                                             self.generation
@@ -2099,6 +2123,7 @@ impl ReaderSurface {
                             let activate = on_table_insert.clone();
                             line = line.child(
                                 table_insert_button(
+                                    insert_button_colors(&self.theme),
                                     SharedString::from(format!(
                                         "table-insert-row-{}-{source_start}-{index}",
                                         self.generation
@@ -2125,9 +2150,13 @@ impl ReaderSurface {
             }
             Block::Toc { entries, truncated } => {
                 if *truncated || projection.is_none() {
-                    bounded_notice(failure.clone())
+                    bounded_notice(&self.theme, failure.clone())
                 } else {
                     let mut list = div().w_full().flex().flex_col();
+                    let link = self
+                        .theme
+                        .content(&["inline", "link", "color"], tokens::ACCENT);
+                    let link_soft = self.theme.link_focus();
                     if entries.is_empty() {
                         list = list.child(
                             div()
@@ -2154,8 +2183,8 @@ impl ReaderSurface {
                                 .cursor_pointer()
                                 .pl(px(TOC_INDENT * f32::from(entry.level.saturating_sub(1))))
                                 .py(px(2.0))
-                                .hover(|style| style.text_color(rgb(tokens::ACCENT)))
-                                .focus(|style| style.bg(rgba(tokens::ACCENT_SOFT)))
+                                .hover(move |style| style.text_color(rgb(link)))
+                                .focus(move |style| style.bg(rgba(link_soft)))
                                 .on_click(move |_, window, cx| {
                                     if let Some(target) = target_click.clone() {
                                         navigate_click(target, window, cx);
@@ -2277,7 +2306,9 @@ impl ReaderSurface {
                     )))
             })
             .when(heading.is_some_and(|level| level <= 2), |content| {
-                content.border_b_1().border_color(rgb(tokens::BORDER))
+                content
+                    .border_b_1()
+                    .border_color(rgb(self.theme.content(&["rule", "color"], tokens::BORDER)))
             })
             .when_some(alert_badge, |content, kind| {
                 content.child(
@@ -2306,6 +2337,7 @@ impl ReaderSurface {
             on_context(ContextTarget::Text, event.position, window, cx);
             cx.stop_propagation();
         });
+        let footnote_soft = self.theme.link_focus();
         let outer = if let Some(target) =
             footnote_target.and_then(|target| self.navigation_target(document, target))
         {
@@ -2315,7 +2347,7 @@ impl ReaderSurface {
                 .focusable()
                 .tab_stop(true)
                 .role(Role::Link)
-                .focus(|style| style.bg(rgba(tokens::ACCENT_SOFT)))
+                .focus(move |style| style.bg(rgba(footnote_soft)))
                 .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
                     if event.keystroke.key == "enter" || event.keystroke.key == "space" {
                         navigate(target.clone(), window, cx);
@@ -2838,14 +2870,14 @@ fn table_cell_text(
     }
 }
 
-fn footnote_label(label: ContentLabel, copy: &ContentCopy) -> AnyElement {
+fn footnote_label(label: ContentLabel, copy: &ContentCopy, color: u32) -> AnyElement {
     let text = match label {
         ContentLabel::Footnote => copy.footnote.clone(),
     };
     div()
         .flex_none()
         .pr(px(8.0))
-        .text_color(rgb(tokens::SECONDARY))
+        .text_color(rgb(color))
         .child(text)
         .into_any_element()
 }

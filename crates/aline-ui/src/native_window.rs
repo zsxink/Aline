@@ -4492,13 +4492,20 @@ impl NativeDocumentWindow {
         mode: EditorMode,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        // 颜色跟随有效主题的 application.colors；缺失时回退到 M1 白天值。
+        // chrome() 只返回 RGB，激活底色与悬停底色按 0x1A / 0x0D 的 alpha 叠加，
+        // 与白天 ACCENT_SOFT / HOVER 的量化一致（暗色下悬停叠加正文色而不是黑色）。
+        let text = self.appearance.chrome("text", tokens::TEXT);
+        let accent = self.appearance.chrome("accent", tokens::ACCENT);
+        let accent_soft = (accent << 8) | 0x1A;
+        let hover = (text << 8) | 0x0D;
         div()
             .id(id)
             .focusable()
             .tab_stop(true)
             .role(Role::Button)
             .aria_label(label.clone())
-            .focus(|style| style.border_color(rgb(tokens::ACCENT)))
+            .focus(move |style| style.border_color(rgb(accent)))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -4509,14 +4516,12 @@ impl NativeDocumentWindow {
             .border_color(rgba(tokens::TRANSPARENT_BORDER))
             .text_size(px(13.0))
             .when(active, |button| {
-                button
-                    .bg(rgba(tokens::ACCENT_SOFT))
-                    .text_color(rgb(tokens::ACCENT))
+                button.bg(rgba(accent_soft)).text_color(rgb(accent))
             })
             .when(!active, |button| {
                 button
-                    .text_color(rgb(tokens::TEXT))
-                    .hover(|style| style.bg(rgba(tokens::HOVER)))
+                    .text_color(rgb(text))
+                    .hover(|style| style.bg(rgba(hover)))
             })
             .capture_any_mouse_down(cx.listener(|this, _: &gpui::MouseDownEvent, window, _cx| {
                 // 组合期间点击模式按钮属于拒绝路径。按钮可聚焦，按下时
@@ -4887,6 +4892,14 @@ impl Render for NativeDocumentWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.synchronize_appearance(window, cx);
         self.check_diagram_output();
+        let colors = self.appearance.field_colors();
+        if let Some((panel, _)) = &self.find_panel {
+            panel.update(cx, |panel, cx| panel.set_colors(colors, cx));
+        }
+        self.push_preference_colors(colors, cx);
+        self.push_formula_colors(colors, cx);
+        self.push_pdf_margin_colors(colors, cx);
+        self.push_code_menu_colors(colors, cx);
         if self.preferences.is_open() {
             return self.render_preferences(cx);
         }

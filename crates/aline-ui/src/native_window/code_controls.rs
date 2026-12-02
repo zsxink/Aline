@@ -15,7 +15,7 @@ use gpui::{
     rgb,
 };
 
-use super::text_field::{TextField, TextFieldEvent};
+use super::text_field::{ChromeColors, TextField, TextFieldEvent};
 use super::{NativeDocumentWindow, tokens};
 use crate::{DocError, EditorMode, InputIdentity, ReadonlyDocument};
 
@@ -512,6 +512,16 @@ impl NativeDocumentWindow {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+impl NativeDocumentWindow {
+    /// 把当前主题配色推送给代码语言搜索框。
+    pub(super) fn push_code_menu_colors(&self, colors: ChromeColors, cx: &mut Context<Self>) {
+        if let Some(menu) = &self.code_language_menu {
+            menu.search
+                .update(cx, |field, cx| field.set_colors(colors, cx));
+        }
     }
 }
 
