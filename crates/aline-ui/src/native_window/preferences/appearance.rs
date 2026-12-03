@@ -128,7 +128,7 @@ impl NativeDocumentWindow {
                         }
                         this.dismiss_quick_appearance(window, cx);
                         let mut candidate = this.preferences.settings().clone();
-                        candidate.appearance.mode = Some(mode);
+                        candidate.select_appearance_mode(mode);
                         this.save_preferences(candidate, window, cx);
                     }),
                 )
@@ -344,8 +344,7 @@ impl NativeDocumentWindow {
             return;
         }
         let mut candidate = self.preferences.settings().clone();
-        candidate.appearance.theme = Some(family);
-        candidate.appearance.installed_theme = None;
+        candidate.select_theme_family(family);
         self.dismiss_quick_appearance(window, cx);
         self.save_preferences(candidate, window, cx);
     }

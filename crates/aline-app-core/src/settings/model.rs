@@ -573,6 +573,23 @@ impl Settings {
         }
     }
 
+    /// 选择内置内容主题家族；外观模式与“随系统”状态保持不变（THEME-02）。
+    pub fn select_theme_family(&mut self, family: ThemeFamily) {
+        self.appearance.theme = Some(family);
+        self.appearance.installed_theme = None;
+    }
+
+    /// 选择已安装内容主题；外观模式与“随系统”状态保持不变（THEME-02）。
+    pub fn select_installed_theme(&mut self, selection: InstalledThemeSelection) {
+        self.appearance.installed_theme = Some(selection);
+        self.appearance.theme = None;
+    }
+
+    /// 显式选择外观模式；写入后不再“随系统”（THEME-02）。
+    pub fn select_appearance_mode(&mut self, mode: AppearanceMode) {
+        self.appearance.mode = Some(mode);
+    }
+
     /// 解析有效设置：默认值叠加显式覆盖。
     pub fn effective(&self) -> EffectiveSettings {
         let defaults = EffectiveSettings::default();

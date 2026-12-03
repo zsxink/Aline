@@ -265,8 +265,7 @@ impl NativeDocumentWindow {
             cx.notify();
             return;
         }
-        candidate.appearance.installed_theme = Some(selection);
-        candidate.appearance.theme = None;
+        candidate.select_installed_theme(selection);
         self.save_preferences(candidate, window, cx);
     }
 

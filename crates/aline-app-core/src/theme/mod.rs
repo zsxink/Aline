@@ -265,3 +265,42 @@ impl ThemeRoot {
         &self.modes[mode.index()]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// THEME-02：随系统只在白天/夜间之间切换，护眼只能显式选择。
+    #[test]
+    fn follow_system_resolves_only_light_and_dark() {
+        for system_dark in [false, true] {
+            let resolved = ThemeMode::from_appearance(AppearanceMode::FollowSystem, system_dark);
+            assert!(matches!(resolved, ThemeMode::Light | ThemeMode::Dark));
+        }
+        assert_eq!(
+            ThemeMode::from_appearance(AppearanceMode::FollowSystem, false),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            ThemeMode::from_appearance(AppearanceMode::FollowSystem, true),
+            ThemeMode::Dark
+        );
+        // 显式模式不受系统明暗影响。
+        assert_eq!(
+            ThemeMode::from_appearance(AppearanceMode::Light, true),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            ThemeMode::from_appearance(AppearanceMode::Dark, false),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            ThemeMode::from_appearance(AppearanceMode::Sepia, false),
+            ThemeMode::Sepia
+        );
+        assert_eq!(
+            ThemeMode::from_appearance(AppearanceMode::Sepia, true),
+            ThemeMode::Sepia
+        );
+    }
+}

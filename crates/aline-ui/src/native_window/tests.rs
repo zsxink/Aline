@@ -43,6 +43,30 @@ impl<'a> ReadonlyFileAccess for Files<'a> {
 }
 
 #[test]
+fn follow_system_content_mode_resolves_only_light_and_dark() {
+    use aline_app_core::AppearanceMode;
+    use gpui::WindowAppearance;
+
+    let follow = |native| super::effective_content_mode(AppearanceMode::FollowSystem, native);
+    assert_eq!(follow(WindowAppearance::Light), AppearanceMode::Light);
+    assert_eq!(
+        follow(WindowAppearance::VibrantLight),
+        AppearanceMode::Light
+    );
+    assert_eq!(follow(WindowAppearance::Dark), AppearanceMode::Dark);
+    assert_eq!(follow(WindowAppearance::VibrantDark), AppearanceMode::Dark);
+    // 显式模式不受系统明暗影响。
+    assert_eq!(
+        super::effective_content_mode(AppearanceMode::Sepia, WindowAppearance::Light),
+        AppearanceMode::Sepia
+    );
+    assert_eq!(
+        super::effective_content_mode(AppearanceMode::Light, WindowAppearance::Dark),
+        AppearanceMode::Light
+    );
+}
+
+#[test]
 fn dialog_cancel_and_failure_restore_focus_without_creating_a_document()
 -> Result<(), Box<dyn Error>> {
     let mut state = super::NativeOpenCoordinator::new(super::open_limits());

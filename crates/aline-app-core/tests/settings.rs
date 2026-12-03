@@ -3,8 +3,9 @@
 use aline_app_core::{
     AppearanceMode, CatalogError, DEFAULT_LARGE_DOCUMENT_SOURCE_THRESHOLD_BYTES, EditorOverrides,
     EffectiveHighlight, EffectiveSettings, HighlightModeChoice, HighlightOverrides,
-    HighlightThemeChoice, LARGE_SOURCE_REASON_KEY, LanguagePreference, Locale, PluginOverrides,
-    Section, Settings, SettingsField, SettingsIssue, SettingsIssueReason, ThemeFamily, Translator,
+    HighlightThemeChoice, InstalledThemeSelection, LARGE_SOURCE_REASON_KEY, LanguagePreference,
+    Locale, PluginOverrides, Section, Settings, SettingsField, SettingsIssue, SettingsIssueReason,
+    ThemeFamily, Translator,
 };
 
 const FULL_OVERRIDES: &str = r#"
@@ -69,6 +70,43 @@ fn defaults_follow_frozen_product_values() {
         }
     }
     assert_eq!(settings.to_toml_string(), "");
+}
+
+#[test]
+fn family_switch_preserves_mode_and_manual_mode_leaves_follow()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut settings = Settings::default();
+    assert_eq!(
+        settings.effective().appearance.mode,
+        AppearanceMode::FollowSystem
+    );
+
+    // 显式选择模式后离开“随系统”。
+    settings.select_appearance_mode(AppearanceMode::Sepia);
+    assert!(settings.is_overridden(SettingsField::Mode));
+    assert_eq!(settings.effective().appearance.mode, AppearanceMode::Sepia);
+
+    // 切换内置家族只改家族，不改变已选模式。
+    settings.select_theme_family(ThemeFamily::Vue);
+    assert_eq!(settings.effective().appearance.theme, ThemeFamily::Vue);
+    assert_eq!(settings.effective().appearance.mode, AppearanceMode::Sepia);
+
+    // 选择已安装主题同样不改变模式。
+    let installed = InstalledThemeSelection::restore(String::from("custom-theme"), false)
+        .ok_or("测试主题 ID 应有效")?;
+    settings.select_installed_theme(installed);
+    assert!(settings.is_overridden(SettingsField::AppearanceInstalledTheme));
+    assert_eq!(settings.effective().appearance.mode, AppearanceMode::Sepia);
+
+    // 回到随系统后再换家族，仍保持随系统。
+    settings.select_appearance_mode(AppearanceMode::FollowSystem);
+    settings.select_theme_family(ThemeFamily::Feishu);
+    assert_eq!(settings.effective().appearance.theme, ThemeFamily::Feishu);
+    assert_eq!(
+        settings.effective().appearance.mode,
+        AppearanceMode::FollowSystem
+    );
+    Ok(())
 }
 
 #[test]
