@@ -310,6 +310,8 @@ impl NativeDocumentWindow {
         cx: &mut Context<Self>,
     ) {
         let Some(selection) = self.themes.registry.select(id) else {
+            self.state.feedback = Some("theme.requested_unavailable");
+            cx.notify();
             return;
         };
         if self.preferences.writing() {
@@ -337,6 +339,8 @@ impl NativeDocumentWindow {
         cx: &mut Context<Self>,
     ) {
         let Some(selection) = self.themes.registry.select(id) else {
+            self.state.feedback = Some("theme.requested_unavailable");
+            cx.notify();
             return;
         };
         if self.preferences.writing() {
@@ -482,6 +486,8 @@ impl NativeDocumentWindow {
         let Some(request) = self.themes.registry.begin_refresh() else {
             return;
         };
+        // 导入与刷新串行；后台同时核对注册表快照与实际磁盘。
+        let occupied_ids = self.themes.registry.occupied_ids();
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -506,7 +512,13 @@ impl NativeDocumentWindow {
                         executor
                             .spawn(async move {
                                 let path = path.ok_or_else(source_unavailable)?;
-                                install_theme_package(&path, &root, &renderer, &cancellation)
+                                install_theme_package(
+                                    &path,
+                                    &root,
+                                    &occupied_ids,
+                                    &renderer,
+                                    &cancellation,
+                                )
                             })
                             .await,
                     )
@@ -700,6 +712,7 @@ fn require_reselection(selection: Option<&mut InstalledThemeSelection>, lost: Op
 fn install_theme_package(
     path: &Path,
     root: &Path,
+    occupied_ids: &BTreeSet<String>,
     renderer: &SvgRenderer,
     cancellation: &Cancellation,
 ) -> Result<ThemeInstallOutcome<ThemePackage>, ThemeImportFailure> {
@@ -737,6 +750,9 @@ fn install_theme_package(
             ),
         });
     }
+    if occupied_ids.contains(candidate.package().manifest().id()) {
+        return Err(import_conflict());
+    }
     prepare_install_root(root).map_err(|_| ThemeImportFailure {
         key: "theme.directory_unavailable",
         diagnostic: ThemeDiagnostic::plain(
@@ -752,14 +768,7 @@ fn install_theme_package(
             |package| Some(package.clone()),
         )
         .map_err(|error| match error {
-            ThemeInstallError::Conflict => ThemeImportFailure {
-                key: "theme.import_conflict",
-                diagnostic: ThemeDiagnostic::plain(
-                    ThemeDiagnosticCategory::Configuration,
-                    "theme.diagnostic.fact_id_conflict",
-                    "theme.diagnostic.fix_remove",
-                ),
-            },
+            ThemeInstallError::Conflict => import_conflict(),
             _ => ThemeImportFailure {
                 key: "theme.import_failed",
                 diagnostic: ThemeDiagnostic::plain(
@@ -769,6 +778,17 @@ fn install_theme_package(
                 ),
             },
         })
+}
+
+fn import_conflict() -> ThemeImportFailure {
+    ThemeImportFailure {
+        key: "theme.import_conflict",
+        diagnostic: ThemeDiagnostic::plain(
+            ThemeDiagnosticCategory::Configuration,
+            "theme.diagnostic.fact_id_conflict",
+            "theme.diagnostic.fix_remove",
+        ),
+    }
 }
 
 /// 所选来源不可读或不是普通文件。
@@ -890,7 +910,8 @@ mod tests {
         let input = system_dir.0.join("theme.zip");
         let renderer = SvgRenderer::new(Arc::new(()));
         let cancellation = Cancellation::new();
-        let install = || install_theme_package(&input, &root, &renderer, &cancellation);
+        let install =
+            || install_theme_package(&input, &root, &BTreeSet::new(), &renderer, &cancellation);
 
         fs::write(&input, b"invalid")?;
         assert!(matches!(install(), Err(failure) if failure.key == "theme.import_invalid"));
@@ -911,6 +932,79 @@ mod tests {
         assert!(matches!(install(), Err(failure) if failure.key == "theme.import_conflict"));
         assert_eq!(fs::read(manifest)?, original);
         assert_eq!(fs::read_dir(root)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn theme_import_refuses_registered_id_after_external_removal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let system_dir = TestDirectory::create()?;
+        let root = system_dir.0.join("Aline/themes");
+        let input = system_dir.0.join("theme.zip");
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let cancellation = Cancellation::new();
+        let install = |registry: &ThemeRegistry| {
+            install_theme_package(
+                &input,
+                &root,
+                &registry.occupied_ids(),
+                &renderer,
+                &cancellation,
+            )
+        };
+        let valid = include_bytes!("../../../../scripts/fixtures/m4-v04-v06/minimal-theme.zip");
+        fs::write(&input, valid)?;
+
+        let mut host = ThemeHost::new(Some(root.clone()));
+        let request = host.registry.begin_refresh().ok_or("未签发安装代次")?;
+        let Ok(ThemeInstallOutcome::Published(package)) = install(&host.registry) else {
+            return Err("测试主题未安装".into());
+        };
+        let id = package.manifest().id().to_owned();
+        assert!(host.registry.apply_install(request, package.clone()));
+        let selection = host.registry.select(&id).ok_or("测试主题不能选择")?;
+        let mut settings = Settings::default();
+        settings.appearance.installed_theme = Some(selection.clone());
+        settings.highlight.installed_theme = Some(selection.clone());
+
+        fs::remove_dir_all(root.join(&id))?;
+        let duplicate = host.registry.begin_refresh().ok_or("未签发重装代次")?;
+        assert!(matches!(
+            install(&host.registry),
+            Err(failure) if failure.key == "theme.import_conflict"
+        ));
+        assert_eq!(fs::read_dir(&root)?.count(), 0);
+        assert!(!host.registry.apply_install(duplicate, package));
+        assert_eq!(host.generation(), request);
+        assert!(host.registry.active(&selection).is_some());
+
+        let scan = host.registry.begin_refresh().ok_or("未签发刷新代次")?;
+        host.pending_scan = Some(CompletedScan {
+            request: scan,
+            explicit: true,
+            result: scan_themes(&root, ScanIntent::Manual, &renderer, &cancellation),
+        });
+        assert!(matches!(
+            host.settle_scan(false, &settings),
+            Some(ScanOutcome::Adopted(Some("theme.selection_unavailable")))
+        ));
+        let restored = host.registry.begin_refresh().ok_or("未签发恢复代次")?;
+        let Ok(ThemeInstallOutcome::Published(package)) = install(&host.registry) else {
+            return Err("刷新后不能重新安装".into());
+        };
+        assert!(host.registry.apply_install(restored, package));
+        assert!(host.registry.select(&id).is_some());
+        assert!(
+            active_package(
+                &host.registry,
+                Some(&selection),
+                host.lost_content.as_deref()
+            )
+            .is_none()
+        );
+        assert!(
+            active_package(&host.registry, Some(&selection), host.lost_code.as_deref()).is_none()
+        );
         Ok(())
     }
 

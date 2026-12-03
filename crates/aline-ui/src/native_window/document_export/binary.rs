@@ -15,7 +15,6 @@ use aline_source::Cancellation;
 use gpui::{Image, SvgRenderer};
 
 use super::html_publish::{HtmlPublishError, copy_image};
-use super::output_target::OutputTarget;
 use crate::{
     document::MAX_RESOURCE_BYTES,
     media::{MediaBudget, probe_image},
@@ -28,10 +27,30 @@ struct Images<'a> {
     renderer: SvgRenderer,
     cancellation: &'a Cancellation,
     remaining: usize,
+    frozen: BTreeMap<String, (Vec<u8>, u32, u32)>,
 }
 
 impl Images<'_> {
     fn png(&mut self, destination: &str) -> Result<(Vec<u8>, u32, u32), HtmlPublishError> {
+        if self.cancellation.is_cancelled() {
+            return Err(HtmlPublishError::Cancelled);
+        }
+        if !self.frozen.contains_key(destination) {
+            let image = self.freeze_image(destination)?;
+            self.frozen.insert(destination.to_owned(), image);
+        }
+        let image = self
+            .frozen
+            .get(destination)
+            .ok_or(HtmlPublishError::Image)?;
+        self.remaining = self
+            .remaining
+            .checked_sub(image.0.len())
+            .ok_or(HtmlPublishError::Budget)?;
+        Ok(image.clone())
+    }
+
+    fn freeze_image(&self, destination: &str) -> Result<(Vec<u8>, u32, u32), HtmlPublishError> {
         let registered = self.temporary.get(destination).map(PathBuf::as_path);
         let (format, bytes) = copy_image(
             destination,
@@ -49,12 +68,7 @@ impl Images<'_> {
         let raster = Image::from_bytes(image_format(format), bytes)
             .to_image_data(self.renderer.clone())
             .map_err(|_| HtmlPublishError::Image)?;
-        let (png, width, height) = encode_raster_png(&raster).ok_or(HtmlPublishError::Image)?;
-        self.remaining = self
-            .remaining
-            .checked_sub(png.len())
-            .ok_or(HtmlPublishError::Budget)?;
-        Ok((png, width, height))
+        encode_raster_png(&raster).ok_or(HtmlPublishError::Image)
     }
 }
 
@@ -79,15 +93,14 @@ impl Format {
         }
     }
 
-    pub(super) fn publish(
+    pub(super) fn prepare(
         self,
         document: &Parsed,
         directory: &Path,
-        target: &OutputTarget,
         temporary: &BTreeMap<String, PathBuf>,
         renderer: SvgRenderer,
         cancellation: &Cancellation,
-    ) -> Result<(), HtmlPublishError> {
+    ) -> Result<Vec<u8>, HtmlPublishError> {
         if cancellation.is_cancelled() {
             return Err(HtmlPublishError::Cancelled);
         }
@@ -97,8 +110,9 @@ impl Format {
             renderer,
             cancellation,
             remaining: MAX_RESOURCE_BYTES,
+            frozen: BTreeMap::new(),
         };
-        let bytes = match self {
+        let result = match self {
             Self::Pdf(page) => {
                 let font = read_pdf_font().ok_or(HtmlPublishError::Io)?;
                 render_pdf(
@@ -119,7 +133,7 @@ impl Format {
                     PdfExportError::Budget => HtmlPublishError::Budget,
                     PdfExportError::Image => HtmlPublishError::Image,
                     _ => HtmlPublishError::Io,
-                })?
+                })
             }
             Self::Docx(options, colors) => std::thread::scope(|scope| {
                 // docx-rs 的 OOXML 值在调试构建中占用较大的栈帧。不要在
@@ -147,9 +161,12 @@ impl Format {
                         DocxExportError::Image => HtmlPublishError::Image,
                         _ => HtmlPublishError::Io,
                     })
-            })?,
+            }),
         };
-        target.publish(&bytes, cancellation)
+        if cancellation.is_cancelled() {
+            return Err(HtmlPublishError::Cancelled);
+        }
+        result
     }
 }
 

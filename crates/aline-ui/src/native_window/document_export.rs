@@ -1,28 +1,36 @@
 //! 正文导出宿主：在 ED-01 边界冻结快照，并在后台处理文件输出。
 
-use std::path::PathBuf;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use aline_app_core::Translator;
-use aline_markdown::{CancelCheck, ParseBudget, ParseError, parse_with_cancel};
+use aline_markdown::{CancelCheck, ParseBudget, ParseConfig, ParseError, parse_with_cancel};
 use aline_plugin::{
     CapabilityId,
     document_export::{DocxCodeColors, DocxCodeStyle, DocxOptions, DocxTypography},
 };
 use aline_source::Cancellation;
 use gpui::{
-    AnyElement, Context, Menu, MenuItem, Role, SharedString, Task, Window, div, prelude::*, rgb,
+    AnyElement, BackgroundExecutor, Context, Menu, MenuItem, Role, SharedString, SvgRenderer, Task,
+    Window, div, prelude::*, rgb,
 };
 
 use super::{NativeDocumentWindow, tokens};
 use crate::{
     CurrentSnapshot, DocumentId, PublicationKind, PublicationOutcome, WaitHandle, WorkingVersion,
+    document::{RecoveryCloseJob, ResourceCleanupJob},
 };
 
 mod binary;
 pub(super) mod html_publish;
 pub(super) mod output_target;
+use html_publish::HtmlPublishError;
 use output_target::{OutputTarget, confirm_replace};
 pub(super) mod pdf_settings;
+mod retirement;
+use retirement::{ExportPreparationLease, RetiredDocuments};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct HtmlOptions {
@@ -71,12 +79,15 @@ pub(super) struct DocumentExport {
     waiting: Option<(DocumentId, WaitHandle, ExportFormat)>,
     deferred: Option<(DocumentId, WaitHandle)>,
     completed_version: Option<WorkingVersion>,
+    detached_publication: Option<(&'static str, WorkingVersion)>,
     pdf: pdf_settings::PdfSettings,
     preferred_html: HtmlOptions,
     docx_typography: DocxTypography,
     docx_code: DocxCodeStyle,
     cancellation: Option<Cancellation>,
+    preparing: bool,
     task: Option<Task<()>>,
+    preparation_lease: Option<ExportPreparationLease>,
 }
 
 impl Default for DocumentExport {
@@ -86,8 +97,11 @@ impl Default for DocumentExport {
             waiting: None,
             deferred: None,
             completed_version: None,
+            detached_publication: None,
             cancellation: None,
+            preparing: false,
             task: None,
+            preparation_lease: None,
             pdf: pdf_settings::PdfSettings::default(),
             preferred_html: HtmlOptions {
                 styled: true,
@@ -122,6 +136,69 @@ impl DocumentExport {
 
     pub(super) fn busy(&self) -> bool {
         self.waiting.is_some() || self.deferred.is_some() || self.task.is_some()
+    }
+
+    fn preparation_cancellation(&self) -> Option<&Cancellation> {
+        self.cancellation
+            .as_ref()
+            .filter(|token| self.preparing && !token.is_cancelled())
+    }
+
+    fn can_cancel_wait(&self) -> bool {
+        self.waiting.is_some() || self.preparation_cancellation().is_some()
+    }
+
+    fn begin_preparation(&mut self, cancellation: Cancellation) {
+        self.cancellation = Some(cancellation);
+        self.preparing = true;
+    }
+
+    pub(super) fn retire_documents(
+        &self,
+        recoveries: Vec<RecoveryCloseJob>,
+        cleanups: Vec<ResourceCleanupJob>,
+        executor: &BackgroundExecutor,
+    ) {
+        let jobs = RetiredDocuments {
+            recoveries,
+            cleanups,
+        };
+        let Some(lease) = &self.preparation_lease else {
+            jobs.schedule(executor);
+            return;
+        };
+        if let Some(jobs) = lease.defer(jobs) {
+            jobs.schedule(executor);
+        }
+    }
+
+    fn settle(
+        &mut self,
+        result: Result<(), HtmlPublishError>,
+        exported: WorkingVersion,
+        current: Option<WorkingVersion>,
+    ) -> Option<&'static str> {
+        self.task = None;
+        self.cancellation = None;
+        self.preparing = false;
+        self.preparation_lease = None;
+        let status = match result {
+            Ok(()) => "export.done",
+            Err(error) => error.message_key(),
+        };
+        let Some(current) = current else {
+            if matches!(result, Ok(()) | Err(HtmlPublishError::PublicationUncertain)) {
+                // 文件已经或可能已落盘；原文档已经关闭，回执独立展示。
+                self.detached_publication = Some((status, exported));
+            }
+            return None;
+        };
+        self.completed_version = result.is_ok().then_some(exported);
+        if result.is_ok() && current != exported {
+            Some("export.done_earlier")
+        } else {
+            Some(status)
+        }
     }
 
     fn docx_menu_items(&self, translator: &Translator, enabled: bool) -> Vec<MenuItem> {
@@ -188,7 +265,7 @@ impl DocumentExport {
                     MenuItem::submenu(Menu::new(text("export.docx_menu")).items(docx)),
                     MenuItem::separator(),
                     MenuItem::action(text("export.cancel_wait"), CancelExportWait)
-                        .disabled(self.waiting.is_none()),
+                        .disabled(!self.can_cancel_wait()),
                 ]),
         )
     }
@@ -210,6 +287,60 @@ impl CancelCheck for ExportParseCancel<'_> {
     }
 }
 
+enum PreparedExport {
+    Html(html_publish::PreparedHtml),
+    Binary(Vec<u8>),
+}
+
+impl PreparedExport {
+    fn publish(
+        self,
+        target: &OutputTarget,
+        cancellation: &Cancellation,
+    ) -> Result<(), HtmlPublishError> {
+        match self {
+            Self::Html(html) => html.publish(target, cancellation),
+            Self::Binary(bytes) => target.publish(&bytes, cancellation),
+        }
+    }
+}
+
+fn prepare_export(
+    snapshot: &CurrentSnapshot,
+    config: ParseConfig,
+    options: ExportFormat,
+    origin: &Path,
+    temporary: &BTreeMap<String, PathBuf>,
+    renderer: SvgRenderer,
+    cancellation: &Cancellation,
+) -> Result<PreparedExport, HtmlPublishError> {
+    let parsed = parse_with_cancel(
+        snapshot.text(),
+        config,
+        ParseBudget::m0(),
+        &ExportParseCancel(cancellation),
+    )
+    .map_err(|error| match error {
+        ParseError::Cancelled => HtmlPublishError::Cancelled,
+        ParseError::BudgetExceeded => HtmlPublishError::Budget,
+        _ => HtmlPublishError::ParseFailed,
+    })?;
+    match options {
+        ExportFormat::Html(options) => html_publish::prepare_html(
+            &parsed,
+            origin,
+            options.styled,
+            options.copy_images,
+            cancellation,
+            temporary,
+        )
+        .map(PreparedExport::Html),
+        ExportFormat::Binary(format) => format
+            .prepare(&parsed, origin, temporary, renderer, cancellation)
+            .map(PreparedExport::Binary),
+    }
+}
+
 impl NativeDocumentWindow {
     pub(super) fn export_feedback(
         &self,
@@ -220,6 +351,30 @@ impl NativeDocumentWindow {
         if !matches!(key, "export.done" | "export.done_earlier") {
             return None;
         }
+        self.versioned_export_message(version, message)
+    }
+
+    pub(super) fn detached_export_feedback(&self) -> Option<SharedString> {
+        let (key, version) = self.document_export.detached_publication?;
+        let message = self.copy.errors.get(key)?;
+        let message = self
+            .versioned_export_message(version, message)
+            .unwrap_or_else(|| message.clone());
+        self.copy
+            .translator
+            .t_with(
+                "export.earlier_document_feedback",
+                &[("message", message.as_ref())],
+            )
+            .ok()
+            .map(SharedString::from)
+    }
+
+    fn versioned_export_message(
+        &self,
+        version: WorkingVersion,
+        message: &SharedString,
+    ) -> Option<SharedString> {
         let revision = version.revision().value().to_string();
         let draft = version.draft_generation().value().to_string();
         self.copy
@@ -310,7 +465,7 @@ impl NativeDocumentWindow {
                 .unwrap_or_default()
         };
         let row = div().flex().flex_wrap().items_center().gap_1();
-        if self.document_export.waiting.is_some() {
+        if self.document_export.can_cancel_wait() {
             return Some(
                 row.child(
                     export_button("cancel-export-wait", text("export.cancel_wait")).on_click(
@@ -484,6 +639,7 @@ impl NativeDocumentWindow {
             return;
         };
         self.document_export.toolbar_open = false;
+        self.document_export.detached_publication = None;
         if document.core().composition().is_some() {
             let id = document.core().document_id().clone();
             match document
@@ -513,6 +669,11 @@ impl NativeDocumentWindow {
         cx: &mut Context<Self>,
     ) {
         let Some((id, handle, _)) = self.document_export.waiting.take() else {
+            if let Some(token) = self.document_export.preparation_cancellation() {
+                token.cancel();
+                self.update_menu(cx);
+                cx.notify();
+            }
             return;
         };
         // 取消结果决定文案：等待已被平台结束或文档已不可写时不能谎称已取消。
@@ -562,7 +723,6 @@ impl NativeDocumentWindow {
             return;
         };
         let snapshot = result.snapshot().clone();
-        let generation = self.plugins.plugin_generation();
         self.document_export.deferred = Some((id.clone(), handle));
         let weak = cx.entity().downgrade();
         window.defer(cx, move |window, cx| {
@@ -571,7 +731,7 @@ impl NativeDocumentWindow {
                     return;
                 }
                 this.document_export.deferred = None;
-                if this.plugins.plugin_generation() == generation {
+                if this.plugins.check_capability(CapabilityId::EXPORT).is_ok() {
                     this.choose_document_output(snapshot, options, window, cx);
                 } else {
                     this.state.feedback = Some("export.cancelled");
@@ -629,7 +789,6 @@ impl NativeDocumentWindow {
         let temporary = document.export_temporary_images(&snapshot);
         let config = document.parsed().config();
         let id = snapshot.document_id().clone();
-        let generation = self.plugins.plugin_generation();
         let exported_version = snapshot.version();
         let suggested = document
             .path()
@@ -637,22 +796,58 @@ impl NativeDocumentWindow {
             .and_then(|stem| stem.to_str())
             .filter(|stem| !stem.is_empty())
             .map(|stem| format!("{stem}.{}", options.extension()));
-        let chooser = cx.prompt_for_new_path(&origin, suggested.as_deref());
         let focus = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let executor = cx.background_executor().clone();
         let svg_renderer = cx.svg_renderer();
-        self.state.feedback = None;
+        self.state.feedback = Some("export.preparing");
         let cancellation = Cancellation::new();
-        self.document_export.cancellation = Some(cancellation.clone());
+        let preparatory_cancel = cancellation.clone();
+        let preparation_origin = origin.clone();
+        // 准备期间快照可能仍需读取临时文件。关闭文档产生的清理要等工作实际退出。
+        let preparation_lease = (!temporary.is_empty()).then(|| {
+            let (lease, worker) = ExportPreparationLease::new(executor.clone());
+            self.document_export.preparation_lease = Some(lease);
+            worker
+        });
+        let preparation = executor.spawn(async move {
+            let prepared = prepare_export(
+                &snapshot,
+                config,
+                options,
+                &preparation_origin,
+                &temporary,
+                svg_renderer,
+                &preparatory_cancel,
+            );
+            drop(snapshot);
+            drop(preparation_lease);
+            prepared
+        });
+        self.document_export.begin_preparation(cancellation.clone());
         self.document_export.task = Some(cx.spawn_in(window, async move |weak, cx| {
-            let target = match chooser.await {
-                Ok(Ok(value)) => value,
-                _ => None,
-            };
-            let status = async {
-                use html_publish::HtmlPublishError;
-
-                let target = target.ok_or(HtmlPublishError::Cancelled)?;
+            // 在途槽只在结算时释放，取消或其他插件变化不会让新请求替换本任务。
+            let result = async {
+                let prepared = preparation.await?;
+                let chooser = weak
+                    .update_in(cx, |this, _, cx| {
+                        this.document_export.preparation_lease = None;
+                        this.document_export.preparing = false;
+                        if this.state.feedback == Some("export.preparing") {
+                            this.state.feedback = None;
+                        }
+                        this.update_menu(cx);
+                        cx.notify();
+                        this.can_open_export_prompt(&id, &cancellation)
+                            .then(|| cx.prompt_for_new_path(&origin, suggested.as_deref()))
+                    })
+                    .ok()
+                    .flatten()
+                    .ok_or(HtmlPublishError::Cancelled)?;
+                let target = match chooser.await {
+                    Ok(Ok(Some(path))) => path,
+                    Ok(Ok(None)) | Err(_) => return Err(HtmlPublishError::Cancelled),
+                    Ok(Err(_)) => return Err(HtmlPublishError::Io),
+                };
                 let inspection_cancel = cancellation.clone();
                 let target = executor
                     .spawn(async move {
@@ -666,14 +861,8 @@ impl NativeDocumentWindow {
                     .await?;
                 let confirmation = weak
                     .update_in(cx, |this, window, cx| {
-                        let live = this.plugins.plugin_generation() == generation
-                            && this.plugins.check_capability(CapabilityId::EXPORT).is_ok()
-                            && this
-                                .state
-                                .session
-                                .document()
-                                .is_some_and(|doc| doc.core().document_id() == &id);
-                        live.then(|| confirm_replace(window, cx, &this.copy.translator, &target))
+                        this.can_open_export_prompt(&id, &cancellation)
+                            .then(|| confirm_replace(window, cx, &this.copy.translator, &target))
                     })
                     .ok()
                     .flatten()
@@ -681,71 +870,29 @@ impl NativeDocumentWindow {
                 if !confirmation.await {
                     return Err(HtmlPublishError::OverwriteDeclined);
                 }
-                let live = weak
-                    .update_in(cx, |this, _, _| {
-                        this.plugins.plugin_generation() == generation
-                    })
-                    .unwrap_or(false);
-                if !live {
-                    return Err(HtmlPublishError::Cancelled);
-                }
+                // 作废在途任务会取消令牌。实际发布在同一令牌上受检，即使授权后关停也能结算。
+                let publish_cancel = cancellation.clone();
                 executor
-                    .spawn(async move {
-                        let parsed = parse_with_cancel(
-                            snapshot.text(),
-                            config,
-                            ParseBudget::m0(),
-                            &ExportParseCancel(&cancellation),
-                        )
-                        .map_err(|error| match error {
-                            ParseError::Cancelled => HtmlPublishError::Cancelled,
-                            ParseError::BudgetExceeded => HtmlPublishError::Budget,
-                            _ => HtmlPublishError::ParseFailed,
-                        })?;
-                        match options {
-                            ExportFormat::Html(options) => html_publish::publish_html(
-                                &parsed,
-                                &origin,
-                                &target,
-                                options.styled,
-                                options.copy_images,
-                                &cancellation,
-                                &temporary,
-                            ),
-                            ExportFormat::Binary(format) => format.publish(
-                                &parsed,
-                                &origin,
-                                &target,
-                                &temporary,
-                                svg_renderer,
-                                &cancellation,
-                            ),
-                        }
-                    })
+                    .spawn(async move { prepared.publish(&target, &publish_cancel) })
                     .await
             }
             .await;
-            let status = match status {
-                Ok(()) => "export.done",
-                Err(error) => error.message_key(),
-            };
             let _ = weak.update_in(cx, |this, window, cx| {
-                this.document_export.task = None;
-                this.document_export.cancellation = None;
-                if this.plugins.plugin_generation() == generation
-                    && this.plugins.check_capability(CapabilityId::EXPORT).is_ok()
-                    && let Some(document) = this.state.session.document()
-                    && document.core().document_id() == &id
+                let current = this
+                    .state
+                    .session
+                    .document()
+                    .map(|document| document.core())
+                    .filter(|core| core.document_id() == &id)
+                    .map(|core| core.version());
+                if let Some(status) = this
+                    .document_export
+                    .settle(result, exported_version, current)
                 {
-                    focus.focus(window, cx);
-                    this.document_export.completed_version =
-                        (status == "export.done").then_some(exported_version);
-                    let earlier = document.core().version() != exported_version;
-                    this.state.feedback = Some(if status == "export.done" && earlier {
-                        "export.done_earlier"
-                    } else {
-                        status
-                    });
+                    if !cancellation.is_cancelled() && window.focused(cx).is_none() {
+                        focus.focus(window, cx);
+                    }
+                    this.state.feedback = Some(status);
                 }
                 this.update_menu(cx);
                 cx.notify();
@@ -753,6 +900,18 @@ impl NativeDocumentWindow {
         }));
         self.update_menu(cx);
         cx.notify();
+    }
+
+    fn can_open_export_prompt(&self, id: &DocumentId, cancellation: &Cancellation) -> bool {
+        !cancellation.is_cancelled()
+            && self.plugins.check_capability(CapabilityId::EXPORT).is_ok()
+            && self.dialog_task.is_none()
+            && !self.diagram_settings.importing()
+            && !self.themes.importing()
+            && !self.has_unsettled_input()
+            && self.state.session.document().is_some_and(|doc| {
+                doc.core().document_id() == id && doc.core().composition().is_none()
+            })
     }
 }
 
@@ -808,4 +967,49 @@ fn export_button(id: &'static str, label: SharedString) -> gpui::Stateful<gpui::
         .rounded_md()
         .hover(|style| style.bg(rgb(tokens::NOTICE_SURFACE)))
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use aline_buffer::DocumentRevision;
+
+    use crate::DraftGeneration;
+
+    use super::{Cancellation, DocumentExport, HtmlPublishError, WorkingVersion};
+
+    #[test]
+    fn export_preparation_accepts_cancel_only_while_preparing() {
+        let token = Cancellation::new();
+        let mut export = DocumentExport::default();
+        export.begin_preparation(token.clone());
+        assert!(export.can_cancel_wait());
+        token.cancel();
+        assert!(!export.can_cancel_wait());
+        export.preparing = false;
+        export.cancellation = Some(Cancellation::new());
+        assert!(!export.can_cancel_wait());
+    }
+
+    #[test]
+    fn export_settlement_keeps_real_publication_after_document_closes() {
+        let version = WorkingVersion::new(DocumentRevision::initial(), DraftGeneration::initial());
+        let mut export = DocumentExport::default();
+        let cancellation = Cancellation::new();
+        cancellation.cancel();
+        export.cancellation = Some(cancellation);
+
+        assert_eq!(export.settle(Ok(()), version, None), None);
+        assert_eq!(export.detached_publication, Some(("export.done", version)));
+        assert_eq!(export.completed_version, None);
+        assert!(export.cancellation.is_none());
+
+        assert_eq!(
+            export.settle(Err(HtmlPublishError::PublicationUncertain), version, None),
+            None
+        );
+        assert_eq!(
+            export.detached_publication,
+            Some(("export.publication_uncertain", version))
+        );
+    }
 }

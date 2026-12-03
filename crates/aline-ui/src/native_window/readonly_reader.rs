@@ -6,7 +6,7 @@
 //! 资源；行内文字始终来自同一 `Parsed` 的绘制投影窗口。
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
@@ -16,7 +16,7 @@ use aline_buffer::{Affinity, SrcOffset, SrcRange};
 use aline_markdown::{
     AlertKind, CodeLine, MappingBudget, Parsed, Projection, ProjectionId, TableAlignment,
 };
-use aline_plugin::{CodeSpan, HighlightOutcome};
+use aline_plugin::CodeSpan;
 use gpui::{
     AnyElement, App, Bounds, Div, Font, FontFallbacks, FontStyle, FontWeight, ListAlignment,
     ListOffset, ListSizingBehavior, ListState, MouseButton, ObjectFit, Pixels, Point, Role,
@@ -25,6 +25,7 @@ use gpui::{
 };
 
 use super::asset_preview::{AssetPreview, InlineMathId, PreviewKey};
+use super::code_highlight::{HighlightCache, HighlightRequest, HighlightResult, HighlightSpans};
 use super::editable_input::{ContainerInput, InputRowLayout, SourceInputSite};
 use super::geometry::{ContentMetrics, SCROLLBAR_WIDTH, content_metrics};
 use super::readonly_content::{
@@ -379,8 +380,42 @@ fn push_run(runs: &mut Vec<TextRun>, piece: TextRun) {
 pub(super) struct ReaderPluginState {
     /// 高亮调色板；`None` 表示高亮关闭，代码块回退内容主题。
     pub(super) code_palette: Option<CodePalette>,
+    pub(super) highlight_generation: u64,
     /// 表格增强开关；关闭只移除悬停插入按钮。
     pub(super) table_enhancements: bool,
+}
+
+/// 已采纳的源码语法色；普通阅读行和同快照的活动输入行都可消费。
+pub(super) struct SourceHighlight<'a> {
+    spans: &'a HighlightSpans,
+    palette: CodePalette,
+}
+
+impl SourceHighlight<'_> {
+    pub(super) fn styled(
+        &self,
+        parsed: &Parsed,
+        projection: &Projection,
+        appearance: &TextAppearance,
+    ) -> Option<StyledText> {
+        let spans = self.spans.source_row(parsed, projection);
+        if spans.is_empty() {
+            return None;
+        }
+        let text = projection.drawn_text();
+        let runs = [TextRun {
+            len: text.len(),
+            font: appearance.font.clone(),
+            color: rgb(appearance.color).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        Some(styled_text(
+            SharedString::from(text.to_owned()),
+            apply_syntax_colors(&runs, text, &spans, &self.palette),
+        ))
+    }
 }
 
 /// 标题字号与行高（原型 `.editor h1..h6`，行高 1.35）。
@@ -773,8 +808,8 @@ pub(super) struct ReaderSurface {
     theme: NativeTheme,
     /// 正文图片入口缓存；未注入预算时恒为空，只显示替代文字。
     images: Rc<RefCell<super::body_image_cache::BodyImageCache>>,
-    /// 代码块语法跨度，按块首源码偏移缓存；`None` 表示语言未知或解析失败。
-    code_spans: RefCell<BTreeMap<usize, Option<Rc<Vec<CodeSpan>>>>>,
+    /// 只采纳同一解析快照的语法跨度，两种阅读模式共用。
+    highlights: HighlightCache,
     alive: Rc<Cell<bool>>,
     /// 上次补高度提示时的视口宽度；列表宽度变化时 GPUI 会清空高度提示。
     hint_width: Rc<Cell<Option<f32>>>,
@@ -834,7 +869,7 @@ impl ReaderSurface {
             images: Rc::new(RefCell::new(super::body_image_cache::BodyImageCache::new(
                 media_budget,
             ))),
-            code_spans: RefCell::new(BTreeMap::new()),
+            highlights: HighlightCache::default(),
             alive: Rc::new(Cell::new(true)),
             hint_width: Rc::new(Cell::new(None)),
         }
@@ -1204,22 +1239,87 @@ impl ReaderSurface {
         .into_any_element()
     }
 
-    /// 代码块语法跨度（按块首源码偏移缓存）；语言未知或解析失败返回 `None`。
-    ///
-    /// 跨度与调色板无关，跨主题切换复用；成功缓存的前提是阅读面索引未变，
-    /// 新解析会构建新的阅读面。
-    fn code_spans(&self, source_start: usize, info: &str, text: &str) -> Option<Rc<Vec<CodeSpan>>> {
-        if let Some(cached) = self.code_spans.borrow().get(&source_start) {
-            return cached.clone();
+    fn top_source(&self, parsed: &Parsed) -> Option<SrcOffset> {
+        let start = self
+            .index
+            .source_range(parsed, self.mode, self.top_content_row())
+            .ok()?
+            .byte_range()
+            .start;
+        parsed.snapshot().src_offset(start).ok()
+    }
+
+    pub(super) fn request_highlight(
+        &self,
+        document: &ReadonlyDocument,
+        row: usize,
+        generation: u64,
+    ) -> Option<HighlightRequest> {
+        if !document.is_parse_current() {
+            return None;
         }
-        let spans = match aline_plugin::highlight_code(info, text) {
-            HighlightOutcome::Highlighted(highlighted) => Some(Rc::new(highlighted.spans)),
-            HighlightOutcome::Unsupported | HighlightOutcome::Failed => None,
+        let block_row = match self.mode {
+            EditorMode::Visual => row,
+            EditorMode::Source => self.index.code_covering_source_row(row)?,
         };
-        self.code_spans
-            .borrow_mut()
-            .insert(source_start, spans.clone());
-        spans
+        let content = self.index.content_row(block_row)?;
+        let Block::Code { info, .. } = &content.block else {
+            return None;
+        };
+        let parsed = document.parsed();
+        let block_start = parsed.snapshot().src_offset(content.source.start).ok()?;
+        let top = self
+            .top_source(parsed)
+            .unwrap_or_else(|| block_start.clone());
+        if !self.highlights.wants(generation, &block_start, &top) {
+            return None;
+        }
+        let drawn = self.index.code_drawn(parsed, block_row)?;
+        HighlightRequest::new(
+            document,
+            generation,
+            block_start,
+            drawn,
+            info,
+            MAX_ITEM_BYTES,
+        )
+    }
+
+    pub(super) fn accept_highlight(
+        &mut self,
+        parsed: &Parsed,
+        generation: u64,
+        block_start: &SrcOffset,
+        result: HighlightResult,
+    ) {
+        if self.index.check(parsed).is_ok() {
+            let top = self
+                .top_source(parsed)
+                .unwrap_or_else(|| block_start.clone());
+            self.highlights
+                .insert(generation, block_start, &top, result);
+        }
+    }
+
+    pub(super) fn source_highlight(
+        &self,
+        parsed: &Parsed,
+        row: usize,
+        plugins: ReaderPluginState,
+    ) -> Option<SourceHighlight<'_>> {
+        if self.mode != EditorMode::Source {
+            return None;
+        }
+        self.index.check(parsed).ok()?;
+        let palette = plugins.code_palette?;
+        let block = self
+            .index
+            .content_row(self.index.code_covering_source_row(row)?)?;
+        let start = parsed.snapshot().src_offset(block.source.start).ok()?;
+        let spans = self
+            .highlights
+            .spans(plugins.highlight_generation, &start)?;
+        Some(SourceHighlight { spans, palette })
     }
 
     pub(super) fn top_content_row(&self) -> usize {
@@ -1364,8 +1464,9 @@ impl ReaderSurface {
     ) -> AnyElement {
         self.rendered.set(self.rendered.get().saturating_add(1));
         if self.mode == EditorMode::Source {
-            return self
-                .render_source_row(document, row, failure, copy, on_hit, on_context, on_code);
+            return self.render_source_row(
+                document, row, failure, copy, plugins, on_hit, on_context, on_code,
+            );
         }
         self.render_visual_row(
             document,
@@ -1393,6 +1494,7 @@ impl ReaderSurface {
         row: usize,
         failure: SharedString,
         copy: &ContentCopy,
+        plugins: ReaderPluginState,
         on_hit: impl Fn(
             &HitTarget,
             Result<Result<usize, usize>, HitError>,
@@ -1411,11 +1513,17 @@ impl ReaderSurface {
             .index
             .projection(document.parsed(), self.mode, row, MAX_ITEM_BYTES);
         let projection = projection.ok();
-        let text = projection
+        let styled = projection
             .as_ref()
-            .map(|projection| SharedString::from(projection.drawn_text().to_owned()))
-            .unwrap_or(failure);
-        let styled = StyledText::new(text);
+            .map(|projection| {
+                let parsed = document.parsed();
+                self.source_highlight(parsed, row, plugins)
+                    .and_then(|syntax| syntax.styled(parsed, projection, &appearance))
+                    .unwrap_or_else(|| {
+                        StyledText::new(SharedString::from(projection.drawn_text().to_owned()))
+                    })
+            })
+            .unwrap_or_else(|| StyledText::new(failure));
         let prepared = PreparedLayout::new(styled.layout().clone());
         let click_prepared = prepared.clone();
         let caret_prepared = prepared.clone();
@@ -1862,16 +1970,18 @@ impl ReaderSurface {
                     .as_ref()
                     .map(|projection| SharedString::from(projection.drawn_text().to_owned()))
                     .unwrap_or_else(|| failure.clone());
-                let spans = match palette {
-                    Some(_) if projection.is_some() => self.code_spans(source_start, info, &text),
-                    _ => None,
-                };
+                let spans = document
+                    .parsed()
+                    .snapshot()
+                    .src_offset(source_start)
+                    .ok()
+                    .and_then(|start| self.highlights.spans(plugins.highlight_generation, &start));
                 let runs = if projection.is_some() {
                     // 围栏内文字只有提供者语义色，行内代码色不能覆盖独立配色。
                     let runs = build_runs(&text, base_offset, &[], &code_base);
-                    match (spans.as_deref(), palette) {
+                    match (spans, palette) {
                         (Some(spans), Some(palette)) => {
-                            apply_syntax_colors(&runs, &text, spans, &palette)
+                            apply_syntax_colors(&runs, &text, &spans.visual, &palette)
                         }
                         _ => runs,
                     }

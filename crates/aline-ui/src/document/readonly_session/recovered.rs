@@ -162,6 +162,8 @@ impl ReadonlyDocument {
             resources,
             temp_root,
             image_settings,
+            managed_relative_assets: super::ManagedRelativeAssets::default(),
+            former_image_directories: super::FormerImageDirectories::default(),
             association: None,
             pending_migration: None,
             next_association: 0,

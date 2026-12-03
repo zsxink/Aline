@@ -2710,16 +2710,20 @@ pub(super) fn render(
     theme: &NativeTheme,
     focus: FocusHandle,
     cx: &Context<NativeDocumentWindow>,
+    syntax: Option<super::readonly_reader::SourceHighlight<'_>>,
 ) -> Option<(AnyElement, InputFrame, InputRowLayout)> {
     let (identity, current) = InputView::current(document)?;
     let view = InputView::from_snapshot(site, identity, &current)?;
     let presentation = InputPresentation::new(document, &current, view)?;
+    let styled = syntax
+        .and_then(|syntax| syntax.styled(document.parsed(), &presentation.projection, &appearance));
     Some(render_presentation(
         presentation,
         appearance,
         theme,
         focus,
         cx,
+        styled,
     ))
 }
 
@@ -2759,7 +2763,14 @@ impl ContainerInput {
         focus: FocusHandle,
         cx: &Context<NativeDocumentWindow>,
     ) -> (AnyElement, InputFrame, InputRowLayout) {
-        render_presentation(self.presentation.clone(), appearance, theme, focus, cx)
+        render_presentation(
+            self.presentation.clone(),
+            appearance,
+            theme,
+            focus,
+            cx,
+            None,
+        )
     }
 }
 
@@ -2808,6 +2819,7 @@ fn render_presentation(
     theme: &NativeTheme,
     focus: FocusHandle,
     cx: &Context<NativeDocumentWindow>,
+    styled: Option<StyledText>,
 ) -> (AnyElement, InputFrame, InputRowLayout) {
     let InputPresentation {
         view,
@@ -2816,9 +2828,11 @@ fn render_presentation(
         marked,
         caret,
     } = presentation;
-    let styled = StyledText::new(gpui::SharedString::from(
-        input_projection.drawn_text().to_owned(),
-    ));
+    let styled = styled.unwrap_or_else(|| {
+        StyledText::new(gpui::SharedString::from(
+            input_projection.drawn_text().to_owned(),
+        ))
+    });
     let layout = PreparedLayout::new(styled.layout().clone());
     let text_bounds = Rc::new(Cell::new(None));
     let layout_bounds = text_bounds.clone();

@@ -1,6 +1,6 @@
 //! 磁盘主题注册表与显式重选状态。只采纳整次成功的扫描。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use aline_app_core::{
     InstalledThemeSelection,
@@ -71,16 +71,24 @@ impl ThemeRegistry {
         true
     }
 
-    /// 提交后采纳本次事务已验证的主题。未结算磁盘结果须重新扫描。
+    /// 提交后采纳本次事务已验证的新主题。未结算磁盘结果须重新扫描。
     pub(crate) fn apply_install(&mut self, request: u64, package: ThemePackage) -> bool {
         if request == 0 || request != self.latest_request || request <= self.generation {
             return false;
         }
         let id = package.manifest().id().to_owned();
-        self.diagnostics.remove(&id);
-        self.available.insert(id, Box::new(package));
+        let Entry::Vacant(entry) = self.available.entry(id) else {
+            return false;
+        };
+        self.diagnostics.remove(entry.key());
+        entry.insert(Box::new(package));
         self.generation = request;
         true
+    }
+
+    /// 快照导入期间已占用的标识，包含暂时不可读且继续生效的包。
+    pub(crate) fn occupied_ids(&self) -> BTreeSet<String> {
+        self.available.keys().cloned().collect()
     }
 
     /// 供主题列表展示已验证主题。

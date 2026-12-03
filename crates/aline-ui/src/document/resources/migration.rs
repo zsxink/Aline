@@ -4,6 +4,7 @@
 //!
 //! 复制阶段在后台执行，只持有快照、条目快照、设置与取消句柄。
 
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs;
 use std::io::Read;
 use std::ops::Range;
@@ -98,6 +99,12 @@ pub(crate) struct ResourceHistory {
     pub(crate) typing_redo: Option<TextSnapshot>,
 }
 
+/// 当前文档关联的受管相对资产。身份只在本会话内比较，关联成功后换为目标侧身份。
+pub(crate) type ManagedRelativeAssets = BTreeMap<PathBuf, FileIdentity>;
+
+/// 此文档打开期间曾用于旧文档识别的相对目录。
+pub(crate) type FormerImageDirectories = BTreeSet<String>;
+
 /// 已复制资产的路径级复验凭据：身份（dev/ino 等）＋冻结字节。
 ///
 /// 残余窗口：verify→read→verify 能识别换名/替换（身份变化）与内容差异，但
@@ -146,15 +153,11 @@ pub(crate) struct ResourceMigration {
     pub(crate) copied: Vec<PathBuf>,
     /// 当前文本与全部可撤销/可重做历史逐步骤状态中已复制的相对引用，
     /// 供写盘前/结算时复验资源覆盖；被裁剪节点与已截断 redo 不在可达集合内。
-    pub(crate) relative_references: Vec<String>,
+    relative_sources: ManagedRelativeAssets,
+    pub(crate) managed_targets: ManagedRelativeAssets,
     proofs: Vec<AssetProof>,
-    settings: ImageSettings,
-    /// 本次迁移新建的资产及创建时身份；供重写失败时按身份撤回。
-    created: Vec<(PathBuf, FileIdentity)>,
-    /// 资产目录；回滚后同步目录项。
-    asset_dir: PathBuf,
-    /// 资产目录是否由本次迁移创建；仅此类空目录可在回滚时删除。
-    created_asset_dir: bool,
+    legacy_directories: LegacyImageDirectories,
+    writes: AssetWrites,
 }
 
 impl ResourceMigration {
@@ -162,21 +165,25 @@ impl ResourceMigration {
         self.proofs.iter().all(AssetProof::unchanged)
     }
     /// 最新源码与逐步骤历史状态不得引入复制清单外的相对资产。
-    /// 覆盖按归一化引用字符串比较（方向保守：同文件不同写法会触发重试）。
     pub(crate) fn covers_relative_resources(
         &self,
         source: &str,
         history: &ResourceHistory,
         directory: &Path,
+        managed: &ManagedRelativeAssets,
         budget: TextBudget,
     ) -> bool {
         let covers = |text: &str| {
-            discover_relative_assets(text, directory, &self.settings)
+            discover_migration_assets(text, directory, &self.legacy_directories, managed)
                 .iter()
                 .all(|asset| {
-                    self.relative_references.iter().any(|known| {
-                        known.trim_start_matches("./") == asset.reference.trim_start_matches("./")
-                    })
+                    self.relative_sources
+                        .get(&asset.relative)
+                        .is_some_and(|known| {
+                            asset
+                                .expected_identity
+                                .is_none_or(|expected| expected == *known)
+                        })
                 })
         };
         let mut covered = covers(source);
@@ -186,15 +193,14 @@ impl ResourceMigration {
 
     /// Markdown 已发布后这些资产可能被侧目标引用，不能再按准备失败撤回。
     pub(crate) fn protect_published_assets(&mut self) {
-        self.created.clear();
-        self.created_asset_dir = false;
+        self.writes = AssetWrites::default();
     }
 
     /// 撤回本次迁移新建且身份未变化的资产；已存在或非本次创建的不动。
     ///
     /// 清理失败只保留残留，不向调用方伪造成功。
     pub(crate) fn rollback_assets(&self) {
-        rollback_assets(&self.asset_dir, &self.created, self.created_asset_dir);
+        self.writes.rollback();
     }
 }
 
@@ -203,7 +209,8 @@ pub(crate) struct PlacedAsset {
     reference: String,
     created: Vec<(PathBuf, FileIdentity)>,
     directory: PathBuf,
-    created_directory: bool,
+    prepared_directory: PreparedDirectory,
+    managed_relative: Option<(PathBuf, FileIdentity)>,
 }
 
 impl PlacedAsset {
@@ -212,9 +219,15 @@ impl PlacedAsset {
         &self.reference
     }
 
+    /// 只有已提交引用的相对资产需要随文档迁移。
+    pub(crate) fn into_managed_relative(self) -> Option<(PathBuf, FileIdentity)> {
+        self.managed_relative
+    }
+
     /// 只在引用提交失败时调用；只删除本次新建且身份未变的文件与空目录。
     pub(crate) fn rollback(self) {
-        rollback_assets(&self.directory, &self.created, self.created_directory);
+        self.prepared_directory
+            .rollback(&self.directory, &self.created);
     }
 }
 
@@ -247,7 +260,7 @@ pub(crate) fn place_body_image(
         ImageDirectory::Relative(dir) => document_dir.join(dir),
         ImageDirectory::Absolute(dir) => dir.clone(),
     };
-    let created_directory = ensure_asset_directory(&directory)?;
+    let prepared_directory = ensure_asset_directory(&directory)?;
     let mut created = Vec::new();
     let (file_name, _) = match place_asset(
         &directory,
@@ -258,19 +271,34 @@ pub(crate) fn place_body_image(
     ) {
         Ok(placed) => placed,
         Err(error) => {
-            rollback_assets(&directory, &created, created_directory);
+            prepared_directory.rollback(&directory, &created);
             return Err(error);
         }
     };
-    if platform_fs::sync_directory(&directory).is_err() {
-        rollback_assets(&directory, &created, created_directory);
+    if !prepared_directory.unchanged(&directory) || platform_fs::sync_directory(&directory).is_err()
+    {
+        prepared_directory.rollback(&directory, &created);
         return Err(MigrationError::Io);
     }
+    let managed_relative = if let ImageDirectory::Relative(dir) = &settings.directory {
+        let relative = relative_asset_path(Path::new(dir).join(&file_name));
+        let identity = platform_fs::verify_ordinary_file(&directory.join(&file_name));
+        match (relative, identity) {
+            (Some(relative), Ok(identity)) => Some((relative, identity)),
+            _ => {
+                prepared_directory.rollback(&directory, &created);
+                return Err(MigrationError::Io);
+            }
+        }
+    } else {
+        None
+    };
     Ok(PlacedAsset {
         reference: reference_text(settings, &directory, &file_name),
         created,
         directory,
-        created_directory,
+        prepared_directory,
+        managed_relative,
     })
 }
 
@@ -300,6 +328,8 @@ pub(crate) struct ResourceMigrationJob {
     snapshot: CurrentSnapshot,
     entries: Vec<TempResource>,
     settings: ImageSettings,
+    managed: ManagedRelativeAssets,
+    former_directories: FormerImageDirectories,
     temp_directory: PathBuf,
     text_budget: TextBudget,
     cancellation: Cancellation,
@@ -341,6 +371,8 @@ impl ResourceMigrationJob {
             snapshot,
             entries,
             settings,
+            managed: ManagedRelativeAssets::new(),
+            former_directories: FormerImageDirectories::new(),
             temp_directory,
             text_budget,
             cancellation,
@@ -350,6 +382,16 @@ impl ResourceMigrationJob {
 
     pub(crate) fn with_history(mut self, history: ResourceHistory) -> Self {
         self.history = Some(history);
+        self
+    }
+
+    pub(crate) fn with_document_assets(
+        mut self,
+        managed: ManagedRelativeAssets,
+        former_directories: FormerImageDirectories,
+    ) -> Self {
+        self.managed = managed;
+        self.former_directories = former_directories;
         self
     }
 
@@ -397,17 +439,21 @@ impl ResourceMigrationJob {
             .iter()
             .filter(|entry| source.contains(&entry.locator))
             .collect();
+        let legacy_directories =
+            LegacyImageDirectories::new(&self.settings, &self.former_directories);
         let discovered = if self.kind == WriteKind::SaveAs {
             let document_dir = match self.current_dir.as_deref() {
                 Some(directory) => directory,
                 None => return Err(MigrationError::InvalidTarget),
             };
-            let mut assets = discover_relative_assets(&source, document_dir, &self.settings);
+            let find = |text: &str| {
+                discover_migration_assets(text, document_dir, &legacy_directories, &self.managed)
+            };
+            let mut assets = find(&source);
             if let Some(history) = &self.history {
                 let visited = visit_history_sources(history, self.text_budget, |historical| {
-                    for asset in discover_relative_assets(historical, document_dir, &self.settings)
-                    {
-                        if !assets.iter().any(|known| known.absolute == asset.absolute) {
+                    for asset in find(historical) {
+                        if !assets.iter().any(|known| known.relative == asset.relative) {
                             assets.push(asset);
                         }
                     }
@@ -422,58 +468,48 @@ impl ResourceMigrationJob {
             return Err(MigrationError::TooManyResources);
         }
         // M2 只迁移配置资产目录内的平面文件；不能把子目录文件扁平复制后保留坏引用。
-        if let (Some(current_dir), ImageDirectory::Relative(dir)) =
-            (&self.current_dir, &self.settings.directory)
-        {
-            let asset_dir = current_dir.join(dir);
-            if discovered
-                .iter()
-                .any(|asset| asset.absolute.parent() != Some(asset_dir.as_path()))
-            {
-                return Err(MigrationError::InvalidTarget);
-            }
+        if discovered.iter().any(|asset| asset.legacy_nested) {
+            return Err(MigrationError::InvalidTarget);
         }
-        let created_asset_dir = ensure_asset_directory(&target_dir)?;
-        let mut created: Vec<(PathBuf, FileIdentity)> = Vec::new();
-        let copied_assets = match self.copy_all(&target_dir, &referenced, &discovered, &mut created)
-        {
-            Ok(result) => result,
-            Err(error) => {
-                rollback_assets(&target_dir, &created, created_asset_dir);
-                return Err(error);
-            }
-        };
-        if platform_fs::sync_directory(&target_dir).is_err() {
-            rollback_assets(&target_dir, &created, created_asset_dir);
+        let mut writes = AssetWrites::default();
+        let copied_assets =
+            match self.copy_all(parent, &target_dir, &referenced, &discovered, &mut writes) {
+                Ok(result) => result,
+                Err(error) => {
+                    writes.rollback();
+                    return Err(error);
+                }
+            };
+        if !writes.synchronize() {
+            writes.rollback();
             return Err(MigrationError::Io);
         }
         Ok(ResourceMigration {
             target: self.target.clone(),
             mappings: copied_assets.mappings,
             copied: copied_assets.copied,
-            relative_references: discovered
-                .iter()
-                .map(|asset| asset.reference.clone())
-                .collect(),
+            relative_sources: copied_assets.relative_sources,
+            managed_targets: copied_assets.managed_targets,
             proofs: copied_assets.proofs,
-            settings: self.settings.clone(),
-            created,
-            asset_dir: target_dir,
-            created_asset_dir,
+            legacy_directories,
+            writes,
         })
     }
 
     /// 逐条复制并建立映射；失败时由调用方统一按身份撤回本次新建文件。
     fn copy_all(
         &self,
+        target_document_dir: &Path,
         target_dir: &Path,
         referenced: &[&TempResource],
         discovered: &[DiscoveredAsset],
-        created: &mut Vec<(PathBuf, FileIdentity)>,
+        writes: &mut AssetWrites,
     ) -> Result<CopiedAssets, MigrationError> {
         let mut copied = Vec::new();
         let mut mappings = Vec::new();
         let mut proofs = Vec::new();
+        let mut relative_sources = ManagedRelativeAssets::new();
+        let mut managed_targets = ManagedRelativeAssets::new();
         let mut total_bytes = 0_u64;
         for entry in referenced {
             check_cancelled(&self.cancellation)?;
@@ -481,11 +517,27 @@ impl ResourceMigrationJob {
             total_bytes = charge_bytes(total_bytes, bytes.len())?;
             let stem = asset_stem(&entry.display_name, entry.id.value());
             let extension = resource_extension(&entry.display_name);
-            let (file_name, _created) =
-                place_asset(target_dir, &stem, &extension, &bytes, created)?;
+            let (file_name, _created) = place_asset(
+                target_dir,
+                &stem,
+                &extension,
+                &bytes,
+                match &self.settings.directory {
+                    ImageDirectory::Relative(_) => {
+                        writes.prepare_relative(target_document_dir, target_dir)?
+                    }
+                    ImageDirectory::Absolute(_) => writes.prepare(target_dir)?,
+                },
+            )?;
             let path = target_dir.join(&file_name);
             copied.push(path.clone());
-            proofs.push(AssetProof::capture(path, bytes)?);
+            let proof = AssetProof::capture(path, bytes)?;
+            if let ImageDirectory::Relative(dir) = &self.settings.directory {
+                let relative = relative_asset_path(Path::new(dir).join(&file_name))
+                    .ok_or(MigrationError::InvalidTarget)?;
+                managed_targets.insert(relative, proof.identity);
+            }
+            proofs.push(proof);
             mappings.push(ResourceMapping {
                 from: entry.locator.clone(),
                 to: reference_text(&self.settings, target_dir, &file_name),
@@ -494,13 +546,25 @@ impl ResourceMigrationJob {
         }
         for asset in discovered {
             check_cancelled(&self.cancellation)?;
-            let file_name = asset
-                .absolute
-                .file_name()
-                .ok_or(MigrationError::InvalidTarget)?;
+            let observed = platform_fs::verify_ordinary_file(&asset.absolute)
+                .map_err(|_| MigrationError::Io)?;
+            if asset
+                .expected_identity
+                .is_some_and(|expected| expected != observed)
+            {
+                return Err(MigrationError::Io);
+            }
             let bytes = read_ordinary_file(&asset.absolute)?;
+            if platform_fs::verify_ordinary_file(&asset.absolute).map_err(|_| MigrationError::Io)?
+                != observed
+            {
+                return Err(MigrationError::StaleResourceSet);
+            }
             total_bytes = charge_bytes(total_bytes, bytes.len())?;
-            let destination = target_dir.join(file_name);
+            // 保留相对路径，正文与逐步撤销/重做的引用无需改写。
+            let destination = target_document_dir.join(&asset.relative);
+            let directory = destination.parent().ok_or(MigrationError::InvalidTarget)?;
+            let created = writes.prepare_relative(target_document_dir, directory)?;
             match fs::symlink_metadata(&destination) {
                 Ok(metadata) => {
                     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -512,28 +576,96 @@ impl ResourceMigrationJob {
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    write_asset(target_dir, &destination, &bytes, created)
+                    write_asset(directory, &destination, &bytes, created)
                         .map_err(|_| MigrationError::Io)?;
                 }
                 Err(_) => return Err(MigrationError::Io),
             }
             copied.push(destination.clone());
-            proofs.push(AssetProof::capture(destination, bytes)?);
+            let proof = AssetProof::capture(destination, bytes)?;
+            relative_sources.insert(asset.relative.clone(), observed);
+            managed_targets.insert(asset.relative.clone(), proof.identity);
+            proofs.push(proof);
             check_cancelled(&self.cancellation)?;
         }
         Ok(CopiedAssets {
             copied,
             mappings,
             proofs,
+            relative_sources,
+            managed_targets,
         })
     }
 }
 
-/// 一次复制阶段的三份产物：就位路径、引用映射与逐字节复验凭据。
+/// 复制阶段产出的资源位置、引用映射及来源和目标复验凭据。
 struct CopiedAssets {
     copied: Vec<PathBuf>,
     mappings: Vec<ResourceMapping>,
     proofs: Vec<AssetProof>,
+    relative_sources: ManagedRelativeAssets,
+    managed_targets: ManagedRelativeAssets,
+}
+
+/// 本次写入涉及的目录及逐文件回撤凭据。
+#[derive(Clone, Debug, Default)]
+struct AssetWrites(BTreeMap<PathBuf, DirectoryWrites>);
+
+#[derive(Clone, Debug)]
+struct DirectoryWrites {
+    prepared: PreparedDirectory,
+    created: Vec<(PathBuf, FileIdentity)>,
+}
+
+impl AssetWrites {
+    /// 逐层检查相对目标目录，拒绝通过目录内的符号链接跳出文档所在目录。
+    fn prepare_relative(
+        &mut self,
+        document_dir: &Path,
+        path: &Path,
+    ) -> Result<&mut Vec<(PathBuf, FileIdentity)>, MigrationError> {
+        let relative = path
+            .strip_prefix(document_dir)
+            .map_err(|_| MigrationError::InvalidTarget)?;
+        let mut directory = document_dir.to_path_buf();
+        for part in relative.components() {
+            if let Component::Normal(name) = part {
+                directory.push(name);
+                self.prepare(&directory)?;
+            }
+        }
+        self.prepare(&directory)
+    }
+
+    fn prepare(
+        &mut self,
+        path: &Path,
+    ) -> Result<&mut Vec<(PathBuf, FileIdentity)>, MigrationError> {
+        let directory = match self.0.entry(path.to_path_buf()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(DirectoryWrites {
+                prepared: ensure_asset_directory(path)?,
+                created: Vec::new(),
+            }),
+        };
+        if directory.prepared.unchanged(path) {
+            Ok(&mut directory.created)
+        } else {
+            Err(MigrationError::StaleResourceSet)
+        }
+    }
+
+    fn synchronize(&self) -> bool {
+        self.0.iter().all(|(path, directory)| {
+            directory.prepared.unchanged(path) && platform_fs::sync_directory(path).is_ok()
+        })
+    }
+
+    fn rollback(&self) {
+        for (path, directory) in self.0.iter().rev() {
+            directory.prepared.rollback(path, &directory.created);
+        }
+    }
 }
 
 /// 每次只读重放一个历史节点；输出用于后台发现资源，不形成可提交全文或新历史。
@@ -640,13 +772,83 @@ pub(crate) fn discover_relative_assets(
     document_dir: &Path,
     settings: &ImageSettings,
 ) -> Vec<DiscoveredAsset> {
-    let ImageDirectory::Relative(dir) = &settings.directory else {
+    discover_migration_assets(
+        source,
+        document_dir,
+        &LegacyImageDirectories::new(settings, &FormerImageDirectories::new()),
+        &ManagedRelativeAssets::new(),
+    )
+}
+
+/// 根重叠时优先用最具体的目录，保留旧版的平面文件边界。
+#[derive(Clone, Debug)]
+struct LegacyImageDirectories(Vec<LegacyImageDirectory>);
+
+#[derive(Clone, Debug)]
+struct LegacyImageDirectory {
+    directory: PathBuf,
+    prefixes: [String; 2],
+}
+
+impl LegacyImageDirectories {
+    fn new(settings: &ImageSettings, former: &FormerImageDirectories) -> Self {
+        let active = match &settings.directory {
+            ImageDirectory::Relative(dir) => Some(dir),
+            _ => None,
+        };
+        Self(
+            former
+                .iter()
+                // 曾设为文档所在目录时，不能把所有旧相对链接都推断为受管。
+                .filter(|dir| {
+                    Some(*dir) != active
+                        && Path::new(dir)
+                            .components()
+                            .any(|part| matches!(part, Component::Normal(_)))
+                })
+                .chain(active)
+                .map(|dir| {
+                    let directory = PathBuf::from(dir);
+                    let encoded = encode_destination_path(&directory);
+                    let prefix = encoded.trim_end_matches('/');
+                    LegacyImageDirectory {
+                        directory,
+                        prefixes: [format!("./{prefix}/"), format!("{prefix}/")],
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    fn matching_path(&self, token: &str) -> Option<(PathBuf, bool)> {
+        self.0
+            .iter()
+            .filter_map(|root| {
+                let tail = root
+                    .prefixes
+                    .iter()
+                    .find_map(|prefix| token.strip_prefix(prefix.as_str()))?;
+                let decoded =
+                    crate::body_image::local_destination_path(tail, Path::new("")).ok()?;
+                valid_asset_segments(&decoded).then_some((&root.directory, decoded))
+            })
+            .min_by_key(|(_, tail)| tail.components().count())
+            .and_then(|(root, tail)| {
+                let nested = tail.components().count() > 1;
+                relative_asset_path(root.join(tail)).map(|relative| (relative, nested))
+            })
+    }
+}
+
+fn discover_migration_assets(
+    source: &str,
+    document_dir: &Path,
+    legacy: &LegacyImageDirectories,
+    managed: &ManagedRelativeAssets,
+) -> Vec<DiscoveredAsset> {
+    if legacy.0.is_empty() && managed.is_empty() {
         return Vec::new();
-    };
-    let directory = Path::new(dir);
-    let prefix = encode_destination_path(directory);
-    let prefix = prefix.trim_end_matches('/');
-    let prefixes = [format!("./{prefix}/"), format!("{prefix}/")];
+    }
     let mut found: Vec<DiscoveredAsset> = Vec::new();
     for (index, _) in source.match_indices("](") {
         let start = index + 2;
@@ -655,29 +857,41 @@ pub(crate) fn discover_relative_assets(
             continue;
         };
         let token = &rest[..end];
-        let Some(relative) = prefixes
-            .iter()
-            .find_map(|prefix| token.strip_prefix(prefix.as_str()))
-        else {
-            continue;
-        };
-        let Ok(decoded) = crate::body_image::local_destination_path(relative, Path::new("")) else {
-            continue;
-        };
-        if !acceptable_asset_token(token) || !valid_asset_segments(&decoded) {
+        if !acceptable_asset_token(token) {
             continue;
         }
-        let reference = token.to_owned();
-        let absolute = document_dir.join(directory).join(decoded);
+        let managed_asset = (!managed.is_empty())
+            .then(|| local_relative_path(token))
+            .flatten()
+            .and_then(|path| managed.get_key_value(&path));
+        if let Some((relative, identity)) = managed_asset {
+            if !found.iter().any(|asset| asset.relative == *relative) {
+                found.push(DiscoveredAsset {
+                    reference: token.to_owned(),
+                    absolute: document_dir.join(relative),
+                    relative: relative.clone(),
+                    expected_identity: Some(*identity),
+                    legacy_nested: false,
+                });
+            }
+            continue;
+        }
+        let Some((relative, legacy_nested)) = legacy.matching_path(token) else {
+            continue;
+        };
+        let absolute = document_dir.join(&relative);
         if !is_ordinary_file(&absolute) {
             continue;
         }
-        if found.iter().any(|asset| asset.absolute == absolute) {
+        if found.iter().any(|asset| asset.relative == relative) {
             continue;
         }
         found.push(DiscoveredAsset {
-            reference,
+            reference: token.to_owned(),
             absolute,
+            relative,
+            expected_identity: None,
+            legacy_nested,
         });
     }
     found.sort_by(|left, right| {
@@ -688,6 +902,19 @@ pub(crate) fn discover_relative_assets(
     found
 }
 
+fn local_relative_path(token: &str) -> Option<PathBuf> {
+    let path = crate::body_image::local_destination_path(token, Path::new("")).ok()?;
+    relative_asset_path(path)
+}
+
+fn relative_asset_path(path: PathBuf) -> Option<PathBuf> {
+    let relative = path
+        .components()
+        .filter(|part| *part != Component::CurDir)
+        .collect::<PathBuf>();
+    valid_asset_segments(&relative).then_some(relative)
+}
+
 /// 另存为时发现的既有相对资产；文本引用保持不变，不产生映射。
 #[derive(Clone, Debug)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -696,6 +923,9 @@ pub(crate) struct DiscoveredAsset {
     #[allow(dead_code)]
     pub(crate) reference: String,
     pub(crate) absolute: PathBuf,
+    relative: PathBuf,
+    expected_identity: Option<FileIdentity>,
+    legacy_nested: bool,
 }
 
 /// 按单遍扫描把已知 locator 替换为新引用；长匹配优先。
@@ -756,25 +986,47 @@ fn longest_match(rest: &str, mappings: &[ResourceMapping]) -> Option<usize> {
     best
 }
 
-/// 确保资产目录可用；返回本次是否新建该目录，供失败回滚只删本次创建的空目录。
-fn ensure_asset_directory(path: &Path) -> Result<bool, MigrationError> {
+#[derive(Clone, Debug)]
+struct PreparedDirectory {
+    identity: FileIdentity,
+    created: bool,
+}
+
+impl PreparedDirectory {
+    fn unchanged(&self, path: &Path) -> bool {
+        platform_fs::verify_ordinary_directory(path).is_ok_and(|identity| identity == self.identity)
+    }
+
+    fn rollback(&self, path: &Path, files: &[(PathBuf, FileIdentity)]) {
+        if self.unchanged(path) {
+            rollback_assets(path, files, self.created);
+        }
+    }
+}
+
+/// 独占创建最终目录；已存在的目录不归入撤回范围。
+fn ensure_asset_directory(path: &Path) -> Result<PreparedDirectory, MigrationError> {
     // 目录创建同样是可观察的文件系统副作用；非 macOS 在入口处直接失败关闭。
     if !cfg!(target_os = "macos") {
         return Err(MigrationError::UnsupportedPlatform);
     }
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(MigrationError::InvalidTarget);
-            }
-            Ok(false)
-        }
+    let created = match fs::create_dir(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(path).map_err(|_| MigrationError::InvalidTarget)?;
-            Ok(true)
+            let parent = path.parent().ok_or(MigrationError::InvalidTarget)?;
+            fs::create_dir_all(parent).map_err(|_| MigrationError::InvalidTarget)?;
+            match fs::create_dir(path) {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(_) => return Err(MigrationError::InvalidTarget),
+            }
         }
-        Err(_) => Err(MigrationError::InvalidTarget),
-    }
+        Err(_) => return Err(MigrationError::InvalidTarget),
+    };
+    let identity =
+        platform_fs::verify_ordinary_directory(path).map_err(|_| MigrationError::InvalidTarget)?;
+    Ok(PreparedDirectory { identity, created })
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -928,11 +1180,16 @@ fn write_asset(
     created: &mut Vec<(PathBuf, FileIdentity)>,
 ) -> Result<(), FsError> {
     let staged = platform_fs::create_staging(directory, ".aline-asset", bytes)?;
+    let staged_identity = staged.identity();
     let published = platform_fs::publish_staged_new(&staged, target);
+    // 创建硬链接后仍可能在目录同步阶段失败；回撤按实际出现的文件身份结算。
+    if published.is_ok()
+        || platform_fs::file_identity(target).is_ok_and(|identity| identity == staged_identity)
+    {
+        created.push((target.to_path_buf(), staged_identity));
+    }
     let _ = platform_fs::discard_staging(staged);
-    let identity = published?;
-    created.push((target.to_path_buf(), identity));
-    Ok(())
+    published.map(|_| ())
 }
 
 fn rollback_assets(directory: &Path, created: &[(PathBuf, FileIdentity)], remove_empty_dir: bool) {

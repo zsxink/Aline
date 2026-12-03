@@ -1,4 +1,4 @@
-//! HTML 输出事务。接收宿主冻结的展示树，复制或核验离线资源，再发布入口文件。
+//! HTML 输出事务。先由冻结的展示树生成计划并捕获资源，再按用户授权发布。
 
 use std::{
     collections::BTreeMap,
@@ -10,7 +10,7 @@ use std::{
 use aline_markdown::Parsed;
 use aline_plugin::document_export::{HtmlExportError, HtmlImageResolver, render_html};
 use aline_source::{
-    AtomicFailureKind, Cancellation, DiskVersion, ExistingTarget, IoBudget,
+    AtomicFailureKind, Cancellation, DiskVersion, ExistingTarget, IoBudget, StorageSnapshot,
     fs::{
         FileIdentity, FsError, create_directory_exclusive, create_staging, discard_staging,
         file_identity, publish_staged_new, sync_directory, verify_ordinary_directory,
@@ -72,25 +72,61 @@ impl HtmlPublishError {
     }
 }
 
-/// 在后台生成 HTML，完成资源写入后按冻结的目标授权发布入口文件。
-pub(super) fn publish_html(
+pub(super) struct PreparedHtml {
+    html: String,
+    resources: PlannedResources,
+}
+
+impl PreparedHtml {
+    /// 完成资源写入或复验后，按目标授权发布入口文件。
+    pub(super) fn publish(
+        self,
+        target: &OutputTarget,
+        cancellation: &Cancellation,
+    ) -> Result<(), HtmlPublishError> {
+        check_cancel(cancellation)?;
+        let output = target.check_directory()?;
+        let mut assets = PublishedAssets::default();
+        match self.resources {
+            PlannedResources::Copies(copies) if !copies.files.is_empty() => {
+                assets.write(output, copies, cancellation)?;
+            }
+            PlannedResources::References(references) => {
+                references.verify(output, cancellation)?;
+            }
+            PlannedResources::Copies(_) => {}
+        }
+        let result = target.publish(self.html.as_bytes(), cancellation);
+        // 入口已可见但耐久性未知时，保留其引用的全部资源。
+        assets.keep = result.is_ok() || result == Err(HtmlPublishError::PublicationUncertain);
+        result
+    }
+}
+
+/// 在显示目标选择器前冻结 HTML 内容及图片读取结果。
+pub(super) fn prepare_html(
     parsed: &Parsed,
     origin: &Path,
-    target: &OutputTarget,
     styled: bool,
     copy_images: bool,
     cancellation: &Cancellation,
     temporary: &BTreeMap<String, PathBuf>,
-) -> Result<(), HtmlPublishError> {
+) -> Result<PreparedHtml, HtmlPublishError> {
     check_cancel(cancellation)?;
-    let output = target.check_directory()?;
     if !origin.is_absolute() {
         return Err(HtmlPublishError::Io);
     }
+    let resources = if copy_images {
+        PlannedResources::Copies(CopyPlan::new()?)
+    } else {
+        PlannedResources::References(ReferencePlan {
+            images: Vec::new(),
+            remaining: MAX_RESOURCE_BYTES,
+        })
+    };
     let mut images = ImagePlan {
         origin,
-        output,
-        copies: copy_images.then(CopyPlan::new).transpose()?,
+        resources,
         resolved: BTreeMap::new(),
         failure: None,
         cancellation,
@@ -105,21 +141,20 @@ pub(super) fn publish_html(
         })
     })?;
     check_cancel(cancellation)?;
+    Ok(PreparedHtml {
+        html,
+        resources: images.resources,
+    })
+}
 
-    let mut assets = PublishedAssets::default();
-    if let Some(copies) = images.copies.filter(|copies| !copies.files.is_empty()) {
-        assets.write(target.check_directory()?, copies, cancellation)?;
-    }
-    let result = target.publish(html.as_bytes(), cancellation);
-    // 入口已可见但耐久性未知时，保留其引用的全部资源。
-    assets.keep = result.is_ok() || result == Err(HtmlPublishError::PublicationUncertain);
-    result
+enum PlannedResources {
+    Copies(CopyPlan),
+    References(ReferencePlan),
 }
 
 struct ImagePlan<'a> {
     origin: &'a Path,
-    output: &'a Path,
-    copies: Option<CopyPlan>,
+    resources: PlannedResources,
     resolved: BTreeMap<String, String>,
     failure: Option<HtmlPublishError>,
     cancellation: &'a Cancellation,
@@ -142,19 +177,22 @@ impl ImagePlan<'_> {
         if let Some(reference) = self.resolved.get(destination) {
             return Ok(reference.clone());
         }
-        let reference = if let Some(copies) = &mut self.copies {
-            let remaining = MAX_RESOURCE_BYTES.saturating_sub(copies.total);
-            let (format, bytes) = copy_image(
-                destination,
-                self.origin,
-                remaining,
-                self.cancellation,
-                self.temporary.get(destination).map(PathBuf::as_path),
-            )?;
-            copies.add(format, bytes)?
-        } else {
-            keep_reference(destination, self.origin, self.output, self.cancellation)?;
-            destination.to_owned()
+        let reference = match &mut self.resources {
+            PlannedResources::Copies(copies) => {
+                let remaining = MAX_RESOURCE_BYTES.saturating_sub(copies.total);
+                let (format, bytes) = copy_image(
+                    destination,
+                    self.origin,
+                    remaining,
+                    self.cancellation,
+                    self.temporary.get(destination).map(PathBuf::as_path),
+                )?;
+                copies.add(format, bytes)?
+            }
+            PlannedResources::References(references) => {
+                references.capture(destination, self.origin, self.cancellation)?;
+                destination.to_owned()
+            }
         };
         self.resolved
             .insert(destination.to_owned(), reference.clone());
@@ -162,32 +200,69 @@ impl ImagePlan<'_> {
     }
 }
 
-fn keep_reference(
-    destination: &str,
-    origin: &Path,
-    output: &Path,
-    cancellation: &Cancellation,
-) -> Result<(), HtmlPublishError> {
-    if Path::new(destination).is_absolute() {
-        return Err(HtmlPublishError::Image);
-    }
-    let original = canonical_local_image(destination, origin)?;
-    let exported = canonical_local_image(destination, output)?;
-    if original != exported {
-        return Err(HtmlPublishError::Image);
-    }
-    let observed = observe_image(&original, MAX_RESOURCE_BYTES, cancellation)?;
-    let bytes = observed.storage().bytes();
-    let budget = image_action_budget();
-    if sniff_format(bytes) == Some(MediaFormat::Svg) {
-        let safe = sanitize_svg(bytes, budget).map_err(image_error)?;
-        if safe.bytes() != bytes {
+struct FrozenReference {
+    destination: String,
+    canonical: PathBuf,
+    storage: StorageSnapshot,
+}
+
+struct ReferencePlan {
+    images: Vec<FrozenReference>,
+    remaining: usize,
+}
+
+impl ReferencePlan {
+    fn capture(
+        &mut self,
+        destination: &str,
+        origin: &Path,
+        cancellation: &Cancellation,
+    ) -> Result<(), HtmlPublishError> {
+        if Path::new(destination).is_absolute() {
             return Err(HtmlPublishError::Image);
         }
-    } else {
-        probe_image(bytes, budget).map_err(image_error)?;
+        let canonical = canonical_local_image(destination, origin)?;
+        let observed = observe_image(&canonical, self.remaining, cancellation)?;
+        let bytes = observed.storage().bytes();
+        let budget = image_action_budget();
+        if sniff_format(bytes) == Some(MediaFormat::Svg) {
+            let safe = sanitize_svg(bytes, budget).map_err(image_error)?;
+            if safe.bytes() != bytes {
+                return Err(HtmlPublishError::Image);
+            }
+        } else {
+            probe_image(bytes, budget).map_err(image_error)?;
+        }
+        self.remaining -= bytes.len();
+        self.images.push(FrozenReference {
+            destination: destination.to_owned(),
+            canonical,
+            storage: observed.storage().clone(),
+        });
+        Ok(())
     }
-    Ok(())
+
+    fn verify(&self, output: &Path, cancellation: &Cancellation) -> Result<(), HtmlPublishError> {
+        for reference in &self.images {
+            check_cancel(cancellation)?;
+            let path = canonical_local_image(&reference.destination, output)?;
+            if path != reference.canonical {
+                return Err(HtmlPublishError::Image);
+            }
+            let expected = reference.storage.bytes();
+            let observed = observe_image(&path, expected.len(), cancellation).map_err(|error| {
+                if error == HtmlPublishError::Budget {
+                    HtmlPublishError::Image
+                } else {
+                    error
+                }
+            })?;
+            if observed.storage().bytes() != expected {
+                return Err(HtmlPublishError::Image);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn canonical_local_image(destination: &str, directory: &Path) -> Result<PathBuf, HtmlPublishError> {
@@ -427,7 +502,7 @@ mod tests {
 
     use super::{
         Cancellation, CopyPlan, HtmlPublishError, MediaFormat, OutputTarget, Path, PathBuf,
-        PublishedAssets, fs, publish_file, publish_html,
+        PublishedAssets, fs, prepare_html, publish_file,
     };
 
     const PNG: &[u8] = include_bytes!("../../../../../scripts/fixtures/m4-export/sample.png");
@@ -465,6 +540,19 @@ mod tests {
         Ok(parse(&text, ParseConfig::m0(), ParseBudget::m0())?)
     }
 
+    fn publish_html(
+        parsed: &aline_markdown::Parsed,
+        origin: &Path,
+        target: &OutputTarget,
+        styled: bool,
+        copy_images: bool,
+        cancellation: &Cancellation,
+        temporary: &BTreeMap<String, PathBuf>,
+    ) -> Result<(), HtmlPublishError> {
+        prepare_html(parsed, origin, styled, copy_images, cancellation, temporary)?
+            .publish(target, cancellation)
+    }
+
     #[test]
     fn docx_publishes_nested_content_on_a_small_caller_stack() -> Result<(), Box<dyn Error>> {
         use aline_plugin::document_export::{DocxCodeStyle, DocxOptions, DocxTypography};
@@ -488,10 +576,9 @@ mod tests {
             std::thread::Builder::new()
                 .stack_size(512 * 1024)
                 .spawn_scoped(scope, || {
-                    format.publish(
+                    format.prepare(
                         &parsed,
                         &work.0,
-                        &output,
                         &BTreeMap::new(),
                         SvgRenderer::new(std::sync::Arc::new(())),
                         &Cancellation::new(),
@@ -500,8 +587,47 @@ mod tests {
                 .join()
                 .map_err(|_| std::io::Error::other("导出测试线程提前退出"))
         })?;
-        result.map_err(|error| format!("{error:?}"))?;
+        let bytes = result.map_err(|error| format!("{error:?}"))?;
+        fs::remove_file(work.0.join("sample.png"))?;
+        output
+            .publish(&bytes, &Cancellation::new())
+            .map_err(|error| format!("{error:?}"))?;
         assert!(fs::read(target)?.starts_with(b"PK\x03\x04"));
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_html_copies_frozen_bytes_or_rejects_changed_reference() -> Result<(), Box<dyn Error>>
+    {
+        let work = TestDir::new()?;
+        let image = work.0.join("sample.png");
+        fs::write(&image, PNG)?;
+        let parsed = parse_fixture("![图像](sample.png)")?;
+        let token = Cancellation::new();
+        let copy_plan = prepare_html(&parsed, &work.0, false, true, &token, &BTreeMap::new())
+            .map_err(|error| format!("{error:?}"))?;
+        let keep_plan = prepare_html(&parsed, &work.0, false, false, &token, &BTreeMap::new())
+            .map_err(|error| format!("{error:?}"))?;
+
+        fs::write(image, b"changed after preparation")?;
+        let kept = work.0.join("kept.html");
+        assert_eq!(
+            keep_plan.publish(&new_output(&kept)?, &token),
+            Err(HtmlPublishError::Image)
+        );
+        assert!(!kept.exists());
+
+        let copied = work.0.join("copied.html");
+        copy_plan
+            .publish(&new_output(&copied)?, &token)
+            .map_err(|error| format!("{error:?}"))?;
+        let html = fs::read_to_string(copied)?;
+        let reference = html
+            .split("src=\"")
+            .nth(1)
+            .and_then(|tail| tail.split('"').next())
+            .ok_or("缺少图片引用")?;
+        assert_eq!(fs::read(work.0.join(reference))?, PNG);
         Ok(())
     }
 

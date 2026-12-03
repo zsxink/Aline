@@ -197,6 +197,37 @@ impl ReaderIndex {
             })
             .map(|_| index)
     }
+
+    /// 定位和源码行相交的代码块；围栏标记本身没有语法跨度。
+    pub(super) fn code_covering_source_row(&self, row: usize) -> Option<usize> {
+        let line = self.source.get(row)?.byte_range();
+        let rows = self.visual.rows();
+        let index = rows
+            .partition_point(|content| content.source.start < line.end)
+            .checked_sub(1)?;
+        rows.get(index)
+            .filter(|content| {
+                line.start < content.source.end && matches!(content.block, Block::Code { .. })
+            })
+            .map(|_| index)
+    }
+
+    /// 同一代码正文范围供阅读投影和后台高亮共用，避免端点分歧。
+    pub(super) fn code_drawn(
+        &self,
+        parsed: &Parsed,
+        row: usize,
+    ) -> Option<aline_markdown::DrawnRange> {
+        self.check(parsed).ok()?;
+        let content = self.visual.row(row)?;
+        if !matches!(content.block, Block::Code { .. }) {
+            return None;
+        }
+        parsed
+            .projection()
+            .drawn_range(visual_drawn(parsed, content)?)
+            .ok()
+    }
     /// 定位展开为多行的顶层容器；按该索引的解析快照确定从属行。
     ///
     /// 草稿可改变容器结束位置。阅读行仍属于原解析，因而不能用当前草稿的结束

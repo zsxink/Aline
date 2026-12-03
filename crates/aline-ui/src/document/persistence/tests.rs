@@ -13,7 +13,9 @@ use crate::document::readonly_session::{
     ReadonlyFileInput,
 };
 #[cfg(target_os = "macos")]
-use crate::document::resources::{ImageDirectory, ImageSettings, MigrationCompletion, TempRoot};
+use crate::document::resources::{
+    ImageDirectory, ImageSettings, MigrationCompletion, MigrationError, TempRoot,
+};
 #[cfg(target_os = "macos")]
 use crate::document::{
     CloseDisposition, EditorMode, OpenDisposition, ReadonlyOpenLimits, ReadonlySession,
@@ -2775,6 +2777,22 @@ fn untitled_insert_uses_temp_locator_and_first_save_migrates() -> TestResult {
         "迁移后的资产必须与插入字节逐字节一致"
     );
     assert!(temp_file.exists(), "文档释放前不得删除仍被登记的临时资源");
+    session
+        .configure_image_settings(ImageSettings {
+            directory: ImageDirectory::Relative("media".into()),
+        })
+        .map_err(|error| format!("{error:?}"))?;
+    let copy_dir = directory.0.join("copy");
+    std::fs::create_dir_all(&copy_dir)?;
+    let copy_target = copy_dir.join("notes.md");
+    let completion = association_copy(&mut session, WriteKind::SaveAs, &copy_target)?;
+    let job = association_write_job(&mut session, completion)?;
+    assert!(run_association_write(&mut session, job)?.adopted);
+    assert_eq!(std::fs::read(copy_dir.join("assets/pasted.png"))?, png);
+    assert_eq!(
+        std::fs::read(&copy_target)?,
+        b"![pasted](./assets/pasted.png)x\n"
+    );
     Ok(())
 }
 
@@ -3875,6 +3893,11 @@ fn save_as_copies_relative_assets_and_keeps_original() -> TestResult {
     assert!(old.join("assets/pic.png").exists(), "源资产应存在");
     let mut session =
         editable_absolute_session(&original).map_err(|error| format!("打开失败: {error}"))?;
+    session
+        .configure_image_settings(ImageSettings {
+            directory: ImageDirectory::Relative("media".into()),
+        })
+        .map_err(|error| format!("{error:?}"))?;
 
     let target = directory.0.join("new/notes.md");
     std::fs::create_dir_all(target.parent().ok_or("target parent")?)?;
@@ -3906,6 +3929,68 @@ fn save_as_copies_relative_assets_and_keeps_original() -> TestResult {
     );
     assert_eq!(std::fs::read(&target)?, b"x\n![x](./assets/pic.png)\n");
     assert_eq!(session.document().ok_or("应存在可编辑文档")?.path(), target);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn save_as_preserves_managed_images_across_directory_changes_and_redo() -> TestResult {
+    let directory = TempSaveDir::create("aline-assoc-changed-assets")?;
+    let old = directory.0.join("old");
+    let original = old.join("notes.md");
+    std::fs::create_dir_all(old.join("external"))?;
+    std::fs::write(&original, b"x ![external](./external/hand.png)\n")?;
+    std::fs::write(old.join("external/hand.png"), b"external")?;
+    let mut session = editable_absolute_session(&original)?;
+    let png = media_sample("plain.png")?;
+    let other_png = media_sample("anim.png")?;
+    session
+        .document_mut()
+        .ok_or("document")?
+        .insert_image("pasted.png", &png, 64 * 1024, 1)
+        .map_err(|error| format!("{error:?}"))?;
+    session
+        .configure_image_settings(ImageSettings {
+            directory: ImageDirectory::Relative("photos/media".into()),
+        })
+        .map_err(|error| format!("{error:?}"))?;
+    let document = session.document_mut().ok_or("document")?;
+    document
+        .insert_image("pasted.png", &other_png, 64 * 1024, 2)
+        .map_err(|error| format!("{error:?}"))?;
+    document.edit_core()?.undo()?;
+    let before = current_text(&mut session)?;
+    assert!(before.contains("./assets/pasted.png"));
+    assert!(!before.contains("./photos/media/pasted.png"));
+    session
+        .configure_image_settings(ImageSettings {
+            directory: ImageDirectory::Absolute(directory.0.join("absolute")),
+        })
+        .map_err(|error| format!("{error:?}"))?;
+
+    for name in ["new", "again"] {
+        let parent = directory.0.join(name);
+        let target = parent.join("notes.md");
+        std::fs::create_dir_all(&parent)?;
+        let completion = association_copy(&mut session, WriteKind::SaveAs, &target)?;
+        let job = association_write_job(&mut session, completion)?;
+        assert!(run_association_write(&mut session, job)?.adopted);
+        assert_eq!(std::fs::read_to_string(&target)?, before);
+        assert_eq!(std::fs::read(parent.join("assets/pasted.png"))?, png);
+        assert_eq!(
+            std::fs::read(parent.join("photos/media/pasted.png"))?,
+            other_png
+        );
+        assert!(!parent.join("external").exists());
+    }
+    let document = session.document_mut().ok_or("document")?;
+    document.edit_core()?.redo()?;
+    assert!(current_text(&mut session)?.contains("./photos/media/pasted.png"));
+    assert_eq!(std::fs::read(old.join("assets/pasted.png"))?, png);
+    assert_eq!(
+        std::fs::read(old.join("photos/media/pasted.png"))?,
+        other_png
+    );
     Ok(())
 }
 
@@ -3952,6 +4037,97 @@ fn save_as_new_relative_asset_after_copy_requires_complete_retry() -> TestResult
         b"new-image"
     );
     assert_eq!(std::fs::read_to_string(&target)?, before);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn save_as_replans_assets_inserted_under_new_setting_while_copy_is_in_flight() -> TestResult {
+    let directory = TempSaveDir::create("aline-assoc-new-settings-in-flight")?;
+    let original = directory.0.join("old/notes.md");
+    let target = directory.0.join("new/notes.md");
+    let target_dir = target.parent().ok_or("target directory")?;
+    std::fs::create_dir_all(original.parent().ok_or("original directory")?)?;
+    std::fs::create_dir_all(target_dir)?;
+    std::fs::write(&original, b"x\n")?;
+    let mut session = editable_absolute_session(&original)?;
+    let png = media_sample("plain.png")?;
+    session
+        .document_mut()
+        .ok_or("document")?
+        .insert_image("first.png", &png, 64 * 1024, 1)
+        .map_err(|error| format!("{error:?}"))?;
+    let completion = association_copy(&mut session, WriteKind::SaveAs, &target)?;
+    assert!(target_dir.join("assets/first.png").is_file());
+    session
+        .configure_image_settings(ImageSettings {
+            directory: ImageDirectory::Relative("media".into()),
+        })
+        .map_err(|error| format!("{error:?}"))?;
+    let document = session.document_mut().ok_or("document")?;
+    document
+        .insert_image("second.png", &png, 64 * 1024, 2)
+        .map_err(|error| format!("{error:?}"))?;
+    assert!(matches!(
+        document.association_prepared(completion, 3),
+        AssociationStep::Settled(AssociationOutcome::NeedsRetry)
+    ));
+    assert!(!target.exists());
+    assert!(!target_dir.join("assets").exists());
+
+    let AssociationStep::Run(copy) = document
+        .retry_association()
+        .map_err(|error| format!("{error:?}"))?
+    else {
+        return Err("重试必须重新准备两个目录的受管资产".into());
+    };
+    let job = association_write_job(&mut session, copy.run())?;
+    assert!(run_association_write(&mut session, job)?.adopted);
+    assert_eq!(std::fs::read(target_dir.join("assets/first.png"))?, png);
+    assert_eq!(std::fs::read(target_dir.join("media/second.png"))?, png);
+    let text = std::fs::read_to_string(&target)?;
+    assert!(text.contains("./assets/first.png"));
+    assert!(text.contains("./media/second.png"));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn save_as_rolls_back_other_directories_when_nested_target_is_a_symlink() -> TestResult {
+    let directory = TempSaveDir::create("aline-assoc-assets-symlink")?;
+    let original = directory.0.join("old/notes.md");
+    let target = directory.0.join("new/notes.md");
+    let target_dir = target.parent().ok_or("target directory")?;
+    let unrelated = directory.0.join("unrelated");
+    std::fs::create_dir_all(original.parent().ok_or("original directory")?)?;
+    std::fs::create_dir_all(target_dir)?;
+    std::fs::create_dir_all(unrelated.join("media"))?;
+    std::os::unix::fs::symlink(&unrelated, target_dir.join("photos"))?;
+    std::fs::write(&original, b"x\n")?;
+    let mut session = editable_absolute_session(&original)?;
+    let png = media_sample("plain.png")?;
+    session
+        .document_mut()
+        .ok_or("document")?
+        .insert_image("first.png", &png, 64 * 1024, 1)
+        .map_err(|error| format!("{error:?}"))?;
+    session
+        .configure_image_settings(ImageSettings {
+            directory: ImageDirectory::Relative("photos/media".into()),
+        })
+        .map_err(|error| format!("{error:?}"))?;
+    session
+        .document_mut()
+        .ok_or("document")?
+        .insert_image("second.png", &png, 64 * 1024, 2)
+        .map_err(|error| format!("{error:?}"))?;
+
+    let completion = association_copy(&mut session, WriteKind::SaveAs, &target)?;
+    assert_eq!(completion.result.err(), Some(MigrationError::InvalidTarget));
+    assert!(!target.exists());
+    assert!(!target_dir.join("assets").exists());
+    assert!(target_dir.join("photos").is_symlink());
+    assert!(!unrelated.join("media/second.png").exists());
     Ok(())
 }
 

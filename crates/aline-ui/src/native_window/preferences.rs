@@ -1,5 +1,7 @@
 //! 窗口持有的全局设置覆盖，以及磁盘受检写入后的发布边界。
 
+use std::collections::VecDeque;
+
 use aline_app_core::{
     HighlightModeChoice, HighlightThemeChoice, LanguagePreference, Locale, Section, Settings,
     SettingsField, SettingsIssue, ThemeFamily, Translator,
@@ -35,8 +37,8 @@ pub(crate) struct Preferences {
     task: Option<Task<()>>,
     page: Option<SettingsPage>,
     appearance_controls: appearance::AppearanceControls,
-    /// 写入在途期间用户改动的单项选择；写入结算后按最新状态重放。
-    deferred: Option<DeferredChoice>,
+    /// 写入在途期间每个主题维度的最后一次选择。
+    deferred: DeferredChoices,
 }
 
 /// 写入在途期间被推迟的单项选择。
@@ -53,6 +55,43 @@ pub(super) enum DeferredChoice {
     InstalledTheme(String),
     /// 已导入代码主题的标识。
     InstalledCodeTheme(String),
+    /// 内置代码主题或随应用主题。
+    CodeTheme(HighlightThemeChoice),
+    /// 固定代码外观或随应用外观。
+    CodeMode(HighlightModeChoice),
+}
+
+impl DeferredChoice {
+    fn same_field(&self, other: &Self) -> bool {
+        use DeferredChoice::*;
+        matches!(
+            (self, other),
+            (AppearanceMode(_), AppearanceMode(_))
+                | (
+                    ThemeFamily(_) | InstalledTheme(_),
+                    ThemeFamily(_) | InstalledTheme(_)
+                )
+                | (
+                    CodeTheme(_) | InstalledCodeTheme(_),
+                    CodeTheme(_) | InstalledCodeTheme(_)
+                )
+                | (CodeMode(_), CodeMode(_))
+        )
+    }
+}
+
+#[derive(Default)]
+struct DeferredChoices(VecDeque<DeferredChoice>);
+
+impl DeferredChoices {
+    fn push(&mut self, choice: DeferredChoice) {
+        self.0.retain(|pending| !pending.same_field(&choice));
+        self.0.push_back(choice);
+    }
+
+    fn next(&mut self) -> Option<DeferredChoice> {
+        self.0.pop_front()
+    }
 }
 
 impl Preferences {
@@ -71,7 +110,7 @@ impl Preferences {
             task: None,
             page: None,
             appearance_controls: appearance::AppearanceControls::new(),
-            deferred: None,
+            deferred: DeferredChoices::default(),
         }
     }
 
@@ -100,7 +139,7 @@ impl Preferences {
 
     /// 记下写入在途期间的单项选择，结算后重放。
     pub(super) fn defer(&mut self, choice: DeferredChoice) {
-        self.deferred = Some(choice);
+        self.deferred.push(choice);
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -455,9 +494,11 @@ impl NativeDocumentWindow {
                     .when(busy, |row| row.child(text("settings.saving"))),
             )
             .when_some(
-                self.state
-                    .feedback
-                    .filter(|key| key.starts_with("settings.save_") || key.starts_with("diagram.")),
+                self.state.feedback.filter(|key| {
+                    key.starts_with("settings.save_")
+                        || key.starts_with("diagram.")
+                        || *key == "theme.requested_unavailable"
+                }),
                 |page, key| page.child(div().px_3().py_1().text_sm().child(text(key))),
             )
             .child(
@@ -702,10 +743,7 @@ impl NativeDocumentWindow {
                                             && choice == settings.highlight.code_theme,
                                     ),
                                     cx.listener(move |this, _, window, cx| {
-                                        let mut candidate = this.preferences.settings.clone();
-                                        candidate.highlight.code_theme = Some(choice);
-                                        candidate.highlight.installed_theme = None;
-                                        this.save_preferences(candidate, window, cx);
+                                        this.select_code_theme(choice, window, cx);
                                     }),
                                 )
                             }))
@@ -744,9 +782,7 @@ impl NativeDocumentWindow {
                                     text(key),
                                     Some(choice == settings.highlight.code_mode),
                                     cx.listener(move |this, _, window, cx| {
-                                        let mut candidate = this.preferences.settings.clone();
-                                        candidate.highlight.code_mode = Some(choice);
-                                        this.save_preferences(candidate, window, cx);
+                                        this.select_code_mode(choice, window, cx);
                                     }),
                                 )
                             })),
@@ -810,7 +846,7 @@ impl NativeDocumentWindow {
         let key = self
             .state
             .feedback
-            .filter(|key| key.starts_with("theme."))?;
+            .filter(|key| key.starts_with("theme.") && *key != "theme.requested_unavailable")?;
         let message = label(&self.copy.translator, key);
         Some(div().mt_3().text_sm().child(message).into_any_element())
     }
@@ -1210,28 +1246,68 @@ impl NativeDocumentWindow {
                 }
                 this.update_menu(cx);
                 this.persist_theme_reselections(window, cx);
-                this.apply_deferred_choice(window, cx);
+                this.apply_deferred_choices(window, cx);
                 cx.notify();
             });
         }));
         cx.notify();
     }
 
-    /// 重放在途写入期间被推迟的单项选择。
-    ///
-    /// 推迟项只改一项选择，重放时基于结算后的最新设置，不会覆盖其它改动。
-    fn apply_deferred_choice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(choice) = self.preferences.deferred.take() else {
-            return;
-        };
-        match choice {
-            DeferredChoice::AppearanceMode(mode) => self.select_appearance_mode(mode, window, cx),
-            DeferredChoice::ThemeFamily(family) => self.select_bundled_theme(family, window, cx),
-            DeferredChoice::InstalledTheme(id) => self.select_installed_theme(&id, window, cx),
-            DeferredChoice::InstalledCodeTheme(id) => {
-                self.select_installed_code_theme(&id, window, cx);
+    /// 按结算后的设置逐项重放。没有发起写入的选择不会阻塞剩余队列。
+    fn apply_deferred_choices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while !self.preferences.writing()
+            && let Some(choice) = self.preferences.deferred.next()
+        {
+            match choice {
+                DeferredChoice::AppearanceMode(mode) => {
+                    self.select_appearance_mode(mode, window, cx);
+                }
+                DeferredChoice::ThemeFamily(family) => {
+                    self.select_bundled_theme(family, window, cx)
+                }
+                DeferredChoice::InstalledTheme(id) => self.select_installed_theme(&id, window, cx),
+                DeferredChoice::InstalledCodeTheme(id) => {
+                    self.select_installed_code_theme(&id, window, cx);
+                }
+                DeferredChoice::CodeTheme(choice) => self.select_code_theme(choice, window, cx),
+                DeferredChoice::CodeMode(choice) => self.select_code_mode(choice, window, cx),
             }
         }
+    }
+
+    fn select_code_theme(
+        &mut self,
+        choice: HighlightThemeChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preferences.writing() {
+            self.preferences.defer(DeferredChoice::CodeTheme(choice));
+            self.state.feedback = Some("settings.saving");
+            cx.notify();
+            return;
+        }
+        let mut candidate = self.preferences.settings.clone();
+        candidate.highlight.code_theme = Some(choice);
+        candidate.highlight.installed_theme = None;
+        self.save_preferences(candidate, window, cx);
+    }
+
+    fn select_code_mode(
+        &mut self,
+        choice: HighlightModeChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preferences.writing() {
+            self.preferences.defer(DeferredChoice::CodeMode(choice));
+            self.state.feedback = Some("settings.saving");
+            cx.notify();
+            return;
+        }
+        let mut candidate = self.preferences.settings.clone();
+        candidate.highlight.code_mode = Some(choice);
+        self.save_preferences(candidate, window, cx);
     }
 
     fn publish_preferences(
@@ -1519,7 +1595,39 @@ impl NativeDocumentWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{SettingsStoreError, SettingsWrite, settings_failure_key};
+    use aline_app_core::{HighlightModeChoice, HighlightThemeChoice};
+
+    use super::{
+        DeferredChoice, DeferredChoices, SettingsStoreError, SettingsWrite, settings_failure_key,
+    };
+
+    #[test]
+    fn deferred_choices_keep_latest_intent_for_each_field() {
+        use DeferredChoice::*;
+        let mut pending = DeferredChoices::default();
+        pending.push(AppearanceMode(aline_app_core::AppearanceMode::Dark));
+        pending.push(InstalledTheme("custom".into()));
+        pending.push(InstalledCodeTheme("custom-code".into()));
+        pending.push(CodeMode(HighlightModeChoice::Sepia));
+        pending.push(ThemeFamily(aline_app_core::ThemeFamily::Notion));
+        pending.push(CodeTheme(HighlightThemeChoice::FollowApp));
+        pending.push(AppearanceMode(aline_app_core::AppearanceMode::Light));
+
+        assert_eq!(pending.next(), Some(CodeMode(HighlightModeChoice::Sepia)));
+        assert_eq!(
+            pending.next(),
+            Some(ThemeFamily(aline_app_core::ThemeFamily::Notion))
+        );
+        assert_eq!(
+            pending.next(),
+            Some(CodeTheme(HighlightThemeChoice::FollowApp))
+        );
+        assert_eq!(
+            pending.next(),
+            Some(AppearanceMode(aline_app_core::AppearanceMode::Light))
+        );
+        assert_eq!(pending.next(), None);
+    }
 
     #[test]
     fn settings_write_failures_map_to_distinct_keys() {

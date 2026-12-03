@@ -220,6 +220,7 @@ pub struct PluginGate {
     lifecycle: Lifecycle,
     mermaid_generation: u64,
     asset_generation: u64,
+    highlight_generation: u64,
     theme_generation: u64,
     resource_generation: u64,
     next_request: u64,
@@ -233,6 +234,7 @@ impl PluginGate {
             lifecycle: Lifecycle::new(),
             mermaid_generation: 1,
             asset_generation: 1,
+            highlight_generation: 1,
             theme_generation: 1,
             resource_generation: 1,
             next_request: 1,
@@ -289,7 +291,15 @@ impl PluginGate {
         if mermaid_changed {
             self.mermaid_generation = self.mermaid_generation.saturating_add(1);
         }
+        if changed(CapabilityId::HIGHLIGHT) {
+            self.highlight_generation = self.highlight_generation.saturating_add(1);
+        }
         self.lifecycle.apply(enabled)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) const fn highlight_generation(&self) -> u64 {
+        self.highlight_generation
     }
 
     #[cfg(target_os = "macos")]

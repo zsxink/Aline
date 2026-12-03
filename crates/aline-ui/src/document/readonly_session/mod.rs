@@ -43,6 +43,7 @@ use aline_source::Cancellation;
 use super::ImageSettingsError;
 use super::persistence::WriteKind;
 use super::recovery::{MAX_RESOURCE_BYTES, MAX_RESOURCE_COUNT};
+use super::resources::migration::{FormerImageDirectories, ManagedRelativeAssets};
 use super::resources::place_body_image;
 use super::{
     ImageSettings, MigrationCompletion, MigrationError, ResourceCatalog, ResourceCleanupJob,
@@ -332,8 +333,12 @@ pub struct ReadonlyDocument {
     resources: Option<ResourceCatalog>,
     /// 会话注入的受检临时根；无根时插图返回 `UnsupportedPlatform`。
     temp_root: Option<TempRoot>,
-    /// 内部图片资产设置；4.2 不提供 UI、不持久化。
+    /// 当前新插图使用的目录配置。
     image_settings: ImageSettings,
+    /// 成功写入并关联的相对资产，其身份独立于新插图目录。
+    managed_relative_assets: ManagedRelativeAssets,
+    /// 设置切换前的相对目录保留旧文档资产发现范围。
+    former_image_directories: FormerImageDirectories,
     /// 首次保存/另存为的资源迁移与写盘关联。
     association: Option<AssociationState>,
     /// 已复制资源及尚未发布的引用候选；失败时保留目标与材料供受检重试。
@@ -583,6 +588,9 @@ impl ReadonlyDocument {
             {
                 placed.rollback();
                 return Err(ImageInsertError::Reference);
+            }
+            if let Some((path, identity)) = placed.into_managed_relative() {
+                self.managed_relative_assets.insert(path, identity);
             }
             return Ok(());
         }
@@ -1084,7 +1092,11 @@ impl ReadonlyDocument {
             self.limits.text(),
             cancellation,
         )
-        .with_history(history))
+        .with_history(history)
+        .with_document_assets(
+            self.managed_relative_assets.clone(),
+            self.former_image_directories.clone(),
+        ))
     }
 
     /// 迁移完成后按关联目标入队并生成后台写盘工作。
@@ -1145,6 +1157,9 @@ impl ReadonlyDocument {
             return AssociationStep::Settled(AssociationOutcome::Stale);
         }
         if completion.cancelled {
+            if let Ok(migration) = completion.result {
+                migration.rollback_assets();
+            }
             self.association = None;
             return AssociationStep::Settled(AssociationOutcome::Cancelled);
         }
@@ -1207,6 +1222,7 @@ impl ReadonlyDocument {
                         &source,
                         &history,
                         directory,
+                        &self.managed_relative_assets,
                         self.limits.text(),
                     )
                 })
@@ -1319,6 +1335,7 @@ impl ReadonlyDocument {
                 AssociationStep::Write(job)
             }
             Err(_) => {
+                migration.rollback_assets();
                 self.association = None;
                 AssociationStep::Settled(AssociationOutcome::Failed)
             }
@@ -1464,6 +1481,7 @@ impl ReadonlyDocument {
                                         source,
                                         &history,
                                         directory,
+                                        &self.managed_relative_assets,
                                         self.limits.text(),
                                     )
                                 })
@@ -1526,6 +1544,13 @@ impl ReadonlyDocument {
             }
             if let Some((path, baseline)) = settlement.association.clone() {
                 // 首次保存/另存为已发布：展示路径与实际基线一起改为新目标。
+                if let Some(migration) = self
+                    .pending_migration
+                    .as_mut()
+                    .and_then(|pending| pending.migration.as_mut())
+                {
+                    self.managed_relative_assets = std::mem::take(&mut migration.managed_targets);
+                }
                 self.path = path;
                 self.baseline = baseline;
                 self.external = None;
@@ -2606,6 +2631,12 @@ impl ReadonlySession {
             .validate()
             .map_err(|_| ImageSettingsError::Invalid)?;
         if let Some(document) = self.document.as_mut() {
+            if document.image_settings != settings
+                && let super::resources::ImageDirectory::Relative(directory) =
+                    &document.image_settings.directory
+            {
+                document.former_image_directories.insert(directory.clone());
+            }
             document.image_settings = settings.clone();
         }
         self.image_settings = settings;

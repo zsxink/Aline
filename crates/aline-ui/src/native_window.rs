@@ -6,6 +6,7 @@
 mod asset_preview;
 mod body_image_cache;
 mod code_controls;
+mod code_highlight;
 mod code_palette;
 mod context_menu;
 mod diagram_output;
@@ -1726,6 +1727,7 @@ impl NativeWindowCopy {
             "diagram.deleted",
             "diagram.no_asset",
             "export.waiting",
+            "export.preparing",
             "export.cancelled",
             "export.cancel_failed",
             "export.failed",
@@ -1742,6 +1744,7 @@ impl NativeWindowCopy {
             "theme.import_conflict",
             "theme.import_uncertain",
             "theme.directory_unavailable",
+            "theme.requested_unavailable",
             "settings.save_failed",
             "settings.save_uncertain",
             "settings.save_conflict",
@@ -2146,6 +2149,7 @@ struct NativeDocumentWindow {
     code_language_menu: Option<code_controls::LanguageMenu>,
     code_copy_receipt: Option<code_controls::CopyReceipt>,
     asset_preview: asset_preview::AssetPreview,
+    highlight_work: code_highlight::HighlightWork,
     diagram_settings: diagram_settings::DiagramSettings,
     diagram_output: Option<diagram_output::DiagramOutput>,
     document_export: document_export::DocumentExport,
@@ -2281,6 +2285,7 @@ impl NativeDocumentWindow {
             code_language_menu: None,
             code_copy_receipt: None,
             asset_preview: asset_preview::AssetPreview::new(),
+            highlight_work: code_highlight::HighlightWork::default(),
             diagram_settings,
             diagram_output: None,
             document_export,
@@ -2619,7 +2624,12 @@ impl NativeDocumentWindow {
     /// 当前内容插件呈现状态；每帧传给阅读面，不驻留在阅读面内。
     fn reader_plugin_state(&self) -> readonly_reader::ReaderPluginState {
         readonly_reader::ReaderPluginState {
-            code_palette: self.appearance.code_palette(),
+            code_palette: self.appearance.code_palette().filter(|_| {
+                self.plugins
+                    .check_capability(CapabilityId::HIGHLIGHT)
+                    .is_ok()
+            }),
+            highlight_generation: self.plugins.highlight_generation(),
             table_enhancements: self.content_plugins.table_enhancements(),
         }
     }
@@ -3857,19 +3867,8 @@ impl NativeDocumentWindow {
     /// 取走关闭/替换后待退役的恢复任务与资源清理任务，按序在同一后台链执行。
     fn drain_retired(&mut self, cx: &mut App) {
         let (recoveries, cleanups) = self.state.take_retired();
-        if recoveries.is_empty() && cleanups.is_empty() {
-            return;
-        }
-        cx.background_executor()
-            .spawn(async move {
-                for job in recoveries {
-                    job.run();
-                }
-                for job in cleanups {
-                    job.run();
-                }
-            })
-            .detach();
+        self.document_export
+            .retire_documents(recoveries, cleanups, cx.background_executor());
     }
 
     /// 关闭前捕获当前核心，关闭后在后台读磁盘并只创建证据文件。
@@ -4150,19 +4149,33 @@ impl NativeDocumentWindow {
             self.input_frame = Some(frame);
             return reader.wrap_input_row(document, row, input, geometry, context, None);
         }
+        if plugins.code_palette.is_some()
+            && self.highlight_work.is_idle()
+            && let Some(request) =
+                reader.request_highlight(document, row, plugins.highlight_generation)
+        {
+            self.highlight_work.defer(request, cx);
+        }
         let mut table_input = None;
         if document.is_editable()
             && let Some(range) = reader.input_row(document, row)
             && let Some(site) =
                 editable_input::InputSite::for_row(document, range, self.source_input_site.as_ref())
-            && let Some((input, frame, geometry)) = editable_input::render(
-                document,
-                site.clone(),
-                reader.input_appearance(row, site.cell().is_some()),
-                &self.appearance,
-                self.focus.clone(),
-                cx,
-            )
+            && let Some((input, frame, geometry)) = {
+                let syntax = document
+                    .is_parse_current()
+                    .then(|| reader.source_highlight(document.parsed(), row, plugins))
+                    .flatten();
+                editable_input::render(
+                    document,
+                    site.clone(),
+                    reader.input_appearance(row, site.cell().is_some()),
+                    &self.appearance,
+                    self.focus.clone(),
+                    cx,
+                    syntax,
+                )
+            }
         {
             self.source_input_site = frame.source_site();
             self.input_frame = Some(frame);
@@ -5056,6 +5069,7 @@ impl Render for NativeDocumentWindow {
                     .unwrap_or_else(|| message.clone()),
             );
         }
+        notices.extend(self.detached_export_feedback());
         let downgrade_notices = self
             .state
             .session()
