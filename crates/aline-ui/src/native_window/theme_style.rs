@@ -21,6 +21,9 @@ use super::{
     tokens::{self, CodePalette},
 };
 
+/// 正文与源码行高倍数的缺省值；主题未写该字段时使用。
+const LINE_HEIGHT_RATIO: f32 = 1.75;
+
 #[derive(Clone)]
 pub(super) struct NativeTheme {
     styles: Option<Rc<ThemeStyles>>,
@@ -201,6 +204,17 @@ impl NativeTheme {
         visual_number(self.markdown(), path, fallback)
     }
 
+    /// 当前正文的有效字号与行高倍数。
+    ///
+    /// 用户显式覆盖已并入内容样式，因此这里返回的就是屏幕上生效的值：
+    /// 没有覆盖时是主题值，覆盖后是覆盖值。
+    pub(super) fn body_typography(&self) -> (f32, f32) {
+        (
+            self.content_number(&["typography", "bodySize"], BODY_FONT_SIZE),
+            self.content_number(&["typography", "lineHeight"], LINE_HEIGHT_RATIO),
+        )
+    }
+
     pub(super) fn content_flag(&self, path: &[&str], fallback: bool) -> bool {
         self.markdown()
             .and_then(|style| style.boolean(path))
@@ -247,7 +261,7 @@ impl NativeTheme {
             size: dimension(&["typography", "bodySize"], BODY_FONT_SIZE),
             height: self.markdown().map_or(BODY_LINE_HEIGHT, |_| {
                 dimension(&["typography", "bodySize"], BODY_FONT_SIZE)
-                    * dimension(&["typography", "lineHeight"], 1.75)
+                    * dimension(&["typography", "lineHeight"], LINE_HEIGHT_RATIO)
             }),
             color: content("body"),
             alignment: align(self.markdown(), &["typography", "bodyAlign"]),
@@ -260,7 +274,8 @@ impl NativeTheme {
                 TextAppearance {
                     font: self.code.clone(),
                     size,
-                    height: size * dimension(&["typography", "sourceLineHeight"], 1.75),
+                    height: size
+                        * dimension(&["typography", "sourceLineHeight"], LINE_HEIGHT_RATIO),
                     color: content("body"),
                     alignment: TextAlign::Left,
                     wrap: self.wrap.source,
@@ -374,7 +389,7 @@ fn resolve_font(style: &ThemeStyle, path: &[&str], fallback: Font, available: &[
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct AppearanceKey {
     family: ThemeFamily,
     mode: AppearanceMode,
@@ -383,6 +398,10 @@ pub(super) struct AppearanceKey {
     installed_code_generation: Option<u64>,
     font_generation: u64,
     wrap: EditorWrap,
+    /// 用户显式正文字号；优先于主题排版。
+    body_size: Option<f64>,
+    /// 用户显式正文行高；优先于主题排版。
+    line_height: Option<f64>,
 }
 
 impl AppearanceKey {
@@ -394,6 +413,7 @@ impl AppearanceKey {
     ) -> (Rc<ThemeStyles>, Option<Rc<ThemeStyles>>) {
         let mode = ThemeMode::from_appearance(self.mode, false);
         let content = themes.styles(self.family, mode, content);
+        let content = apply_body_typography(content, self.body_size, self.line_height);
         let code = self.highlight.map(|highlight| {
             themes.styles(
                 highlight.resolve_theme(self.family),
@@ -402,6 +422,27 @@ impl AppearanceKey {
             )
         });
         (content, code)
+    }
+}
+
+/// 把用户显式字号与行高覆盖应用到内容样式。
+///
+/// 覆盖只在主题值之上生效一次：主题切换不清覆盖，越界或主题缺少排版字段时
+/// 保留主题值，不让一次失败的覆盖破坏当前外观。
+fn apply_body_typography(
+    styles: Rc<ThemeStyles>,
+    body_size: Option<f64>,
+    line_height: Option<f64>,
+) -> Rc<ThemeStyles> {
+    if body_size.is_none() && line_height.is_none() {
+        return styles;
+    }
+    match (*styles)
+        .clone()
+        .with_body_typography(body_size, line_height)
+    {
+        Ok(overridden) => Rc::new(overridden),
+        Err(_) => styles,
     }
 }
 
@@ -417,6 +458,7 @@ impl NativeDocumentWindow {
             .then_some(self.content_plugins.highlight);
         let installed_content = self.active_content_package();
         let installed_code = highlight.and_then(|highlight| self.active_code_package(highlight));
+        let effective = self.preferences.settings().effective();
         let key = AppearanceKey {
             family: self.content_plugins.app_theme,
             mode: self.content_plugins.app_mode,
@@ -424,7 +466,9 @@ impl NativeDocumentWindow {
             installed_content_generation: installed_content.map(|_| self.themes.generation()),
             installed_code_generation: installed_code.map(|_| self.themes.generation()),
             font_generation: self.fonts.generation(),
-            wrap: self.preferences.settings().effective().editor.into(),
+            wrap: effective.editor.into(),
+            body_size: effective.appearance.body_size,
+            line_height: effective.appearance.line_height,
         };
         if self.appearance_key == Some(key) {
             return;
@@ -507,6 +551,8 @@ mod tests {
             installed_code_generation: Some(1),
             font_generation: 0,
             wrap: EditorWrap::default(),
+            body_size: None,
+            line_height: None,
         };
         let (styles, highlight) = key.resolve_styles(&themes, Some(&content), Some(&code));
         assert_eq!(

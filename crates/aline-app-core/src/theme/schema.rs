@@ -38,12 +38,12 @@ pub(super) fn is_positive_layout_number(number: f64) -> bool {
 }
 
 /// 字号（px）是否在冻结范围内；NaN 与无穷一律拒绝。
-pub(super) fn is_font_size(number: f64) -> bool {
+pub fn is_font_size(number: f64) -> bool {
     (FONT_SIZE_RANGE.0..=FONT_SIZE_RANGE.1).contains(&number)
 }
 
 /// 行高倍数是否在冻结范围内。
-pub(super) fn is_line_height(number: f64) -> bool {
+pub fn is_line_height(number: f64) -> bool {
     (LINE_HEIGHT_RANGE.0..=LINE_HEIGHT_RANGE.1).contains(&number)
 }
 

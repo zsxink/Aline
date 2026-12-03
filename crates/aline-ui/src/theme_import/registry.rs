@@ -94,8 +94,18 @@ impl ThemeRegistry {
     }
 
     /// 只允许显式选择已验证且当前可用的包。
+    ///
+    /// 暂时读取失败的包保留上一版已验证内容，仍可显式选择；
+    /// 损坏、隔离或待准备字体的包不进入可选集合，选择一律拒绝。
     pub fn select(&self, id: &str) -> Option<InstalledThemeSelection> {
-        if !self.available.contains_key(id) || self.diagnostics.contains_key(id) {
+        if !self.available.contains_key(id) {
+            return None;
+        }
+        if self
+            .diagnostics
+            .get(id)
+            .is_some_and(|status| !may_retry(status))
+        {
             return None;
         }
         InstalledThemeSelection::restore(id.to_owned(), false)
@@ -197,7 +207,8 @@ mod tests {
         assert!(!registry.apply_refresh(older, BTreeMap::new(), &mut selections));
         assert_eq!(registry.generation(), newer);
         assert_eq!(registry.available().count(), 1);
-        assert!(registry.select(&id).is_none());
+        // 暂时不可读的包保留上一版已验证内容，仍可显式选择；原因另行诊断。
+        assert!(registry.select(&id).is_some());
         assert!(
             !selections[0]
                 .as_ref()

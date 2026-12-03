@@ -17,7 +17,7 @@ use super::document_export::{
     html_publish::HtmlPublishError,
     output_target::{OutputTarget, confirm_replace},
 };
-use crate::{DocumentId, PluginTaskKey};
+use crate::{DocumentId, EditorMode, PluginTaskKey};
 
 const MAX_PIXELS: u64 = 8_000_000;
 const MAX_PNG_BYTES: usize = 32_000_000;
@@ -146,9 +146,10 @@ impl NativeDocumentWindow {
                 .diagram_settings
                 .effective(self.content_plugins.app_mode),
         ) && self.state.session.document().is_some_and(|document| {
-            self.plugins
-                .validate_task(&output.ticket, document.core())
-                .is_ok()
+            let core = document.core();
+            core.mode() == EditorMode::Visual
+                && core.composition().is_none()
+                && self.plugins.validate_task(&output.ticket, core).is_ok()
         })
     }
 

@@ -14,7 +14,7 @@ use aline_source::{
 use gpui::{Context, PromptButton, PromptLevel, Window};
 
 use super::super::NativeDocumentWindow;
-use super::html_publish::{HtmlPublishError, publish_new};
+use super::html_publish::{HtmlPublishError, file_error, publish_new};
 use crate::document::MAX_RESOURCE_BYTES;
 
 pub(in crate::native_window) enum OutputTarget {
@@ -40,7 +40,7 @@ impl OutputTarget {
             return Err(HtmlPublishError::TargetConflict);
         }
         let parent = target.parent().ok_or(HtmlPublishError::Io)?;
-        let parent = verify_ordinary_directory(parent).map_err(|_| HtmlPublishError::Io)?;
+        let parent = verify_ordinary_directory(parent).map_err(file_error)?;
         match file_identity(&target) {
             Err(FsError::NotFound) => Ok(Self::New(target, parent)),
             Ok(identity) if file_identity(source).is_ok_and(|source| source == identity) => {
@@ -54,7 +54,7 @@ impl OutputTarget {
             )
             .map(|target| Self::Replace(Box::new(target), parent))
             .map_err(|error| replacement_error(&error)),
-            Err(_) => Err(HtmlPublishError::Io),
+            Err(error) => Err(file_error(error)),
         }
     }
 
@@ -151,6 +151,7 @@ fn replacement_error(error: &AtomicFailure) -> HtmlPublishError {
         AtomicFailureKind::Io { source, .. } if source.kind() == ErrorKind::NotFound => {
             HtmlPublishError::TargetConflict
         }
+        AtomicFailureKind::Io { source, .. } => HtmlPublishError::from_io(source.kind()),
         AtomicFailureKind::PublishedTargetUnverified { .. } => {
             HtmlPublishError::PublicationUncertain
         }

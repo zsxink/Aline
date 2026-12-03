@@ -2950,6 +2950,12 @@ fn named_insert_dedupes_and_suffixes_same_name() -> TestResult {
     std::fs::create_dir_all(original.parent().ok_or("target parent")?)?;
     std::fs::write(&original, b"\n")?;
     let mut session = editable_absolute_session(&original)?;
+    let defaults = aline_app_core::Settings::default().effective();
+    session
+        .configure_image_settings(ImageSettings {
+            directory: ImageDirectory::Relative(defaults.images.directory),
+        })
+        .map_err(|error| format!("{error:?}"))?;
     let png = media_sample("plain.png")?;
     let other_png = media_sample("anim.png")?;
 

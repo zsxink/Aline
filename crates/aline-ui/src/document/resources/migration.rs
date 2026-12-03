@@ -955,7 +955,11 @@ fn rollback_assets(directory: &Path, created: &[(PathBuf, FileIdentity)], remove
 fn reference_text(settings: &ImageSettings, target_dir: &Path, file_name: &str) -> String {
     match &settings.directory {
         ImageDirectory::Relative(dir) => {
-            let path = Path::new(dir).join(file_name);
+            let mut path: PathBuf = Path::new(dir)
+                .components()
+                .filter(|part| *part != Component::CurDir)
+                .collect();
+            path.push(file_name);
             format!("./{}", encode_destination_path(&path))
         }
         ImageDirectory::Absolute(_) => {

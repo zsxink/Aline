@@ -6,6 +6,7 @@ use aline_app_core::{
     HighlightThemeChoice, InstalledThemeSelection, LARGE_SOURCE_REASON_KEY, LanguagePreference,
     Locale, PluginOverrides, Section, Settings, SettingsField, SettingsIssue, SettingsIssueReason,
     ThemeFamily, Translator,
+    theme::{is_font_size, is_line_height},
 };
 
 const FULL_OVERRIDES: &str = r#"
@@ -506,4 +507,74 @@ fn settings_issue_keys_are_bilingual_and_placeholders_interpolate()
         assert!(rendered.contains(label), "{locale:?}: {rendered}");
     }
     Ok(())
+}
+
+#[test]
+fn typography_overrides_round_trip_and_only_appearance_reset_clears_them() {
+    let mut settings = Settings::load(FULL_OVERRIDES).settings;
+    settings.appearance.body_size = Some(19.5);
+    settings.appearance.line_height = Some(1.65);
+    let text = settings.to_toml_string();
+    assert!(text.contains("body_size = 19.5"), "{text}");
+    assert!(text.contains("line_height = 1.65"), "{text}");
+
+    let reloaded = Settings::load(&text);
+    assert!(reloaded.issues.is_empty(), "{:?}", reloaded.issues);
+    assert_eq!(reloaded.settings.appearance.body_size, Some(19.5));
+    assert_eq!(reloaded.settings.appearance.line_height, Some(1.65));
+    let effective = reloaded.settings.effective();
+    assert_eq!(effective.appearance.body_size, Some(19.5));
+    assert_eq!(effective.appearance.line_height, Some(1.65));
+
+    // 分区重置只清除外观分区：其它分区的显式覆盖保持不变。
+    let mut settings = reloaded.settings;
+    settings.reset_section(Section::Appearance);
+    assert_eq!(settings.appearance.body_size, None);
+    assert_eq!(settings.appearance.line_height, None);
+    assert_eq!(settings.appearance.theme, None);
+    assert_eq!(settings.general.language, Some(LanguagePreference::ZhCn));
+    assert_eq!(settings.editor.body_wrap, Some(false));
+    assert_eq!(settings.plugins.mermaid, Some(false));
+    assert_eq!(
+        settings.images.directory.as_deref(),
+        Some("./assets images")
+    );
+    assert_eq!(settings.effective().appearance.body_size, None);
+}
+
+#[test]
+fn integer_typography_values_are_read_as_numbers() {
+    let load = Settings::load("[appearance]\nbody_size = 18\nline_height = 2\n");
+    assert!(load.issues.is_empty(), "{:?}", load.issues);
+    assert_eq!(load.settings.appearance.body_size, Some(18.0));
+    assert_eq!(load.settings.appearance.line_height, Some(2.0));
+}
+
+#[test]
+fn out_of_range_typography_falls_back_to_theme_and_reports_issue() {
+    let load = Settings::load("[appearance]\nbody_size = 200.0\nline_height = 4.5\n");
+    assert_eq!(load.issues.len(), 2, "{:?}", load.issues);
+    assert!(load.issues.iter().any(|issue| {
+        issue.field == Some(SettingsField::AppearanceBodySize)
+            && issue.reason == SettingsIssueReason::InvalidValue
+    }));
+    assert!(load.issues.iter().any(|issue| {
+        issue.field == Some(SettingsField::AppearanceLineHeight)
+            && issue.reason == SettingsIssueReason::InvalidValue
+    }));
+    // 越界值不落到覆盖里：外观分区回到跟随主题。
+    assert_eq!(load.settings.appearance.body_size, None);
+    assert_eq!(load.settings.appearance.line_height, None);
+    assert_eq!(load.settings.effective().appearance.body_size, None);
+    assert_eq!(load.settings.effective().appearance.line_height, None);
+}
+
+#[test]
+fn frozen_typography_ranges_accept_only_their_boundaries() {
+    assert!(is_font_size(8.0) && is_font_size(96.0));
+    assert!(!is_font_size(7.99) && !is_font_size(96.01));
+    assert!(!is_font_size(f64::NAN) && !is_font_size(f64::INFINITY));
+    assert!(is_line_height(1.0) && is_line_height(3.0));
+    assert!(!is_line_height(0.99) && !is_line_height(3.01));
+    assert!(!is_line_height(f64::NAN) && !is_line_height(f64::NEG_INFINITY));
 }

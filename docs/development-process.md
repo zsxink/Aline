@@ -4,7 +4,7 @@
 
 ## 1. 开发阶段
 
-按架构指引 §13 的 `M0 → M1 → M2 → M3 → M4 → M5 → M6` 顺序推进。M1 于 2026-11-13 按决定 §43 在 macOS arm64 范围收口；M2 于 2026-11-23 按[决定 §46](./decisions.md#46-2026-11-23-m2-阶段出口验收macos-arm64-范围)在当前 macOS arm64 范围通过最小出口，[`m2-editable-core`](../openspec/changes/archive/2026-11-23-m2-editable-core/tasks.md)、W4/W5 已完成验证、同步主规格并归档，M3 随后于 2026-11-24 完成当前 macOS arm64、中文 2× 范围的出口核对，[变更](../openspec/changes/archive/2026-11-24-m3-commands-and-tables/tasks.md) 已同步并归档。V-08 身份/事务方案的独立审查前置已通过，不再处于等待状态。阶段出口仍按架构指引 §13 与验证计划逐项核对；OpenSpec 任务完成或归档不使 V 项、完整 AC、其他平台或发布门禁自动通过。
+按架构指引 §13 的 `M0 → M1 → M2 → M3 → M4 → M5 → M6` 顺序推进。M1 于 2026-11-13 按决定 §43 在 macOS arm64 范围收口；M2 于 2026-11-23 按[决定 §46](./decisions.md#46-2026-11-23-m2-阶段出口验收macos-arm64-范围)在当前 macOS arm64 范围通过最小出口，[`m2-editable-core`](../openspec/changes/archive/2026-11-23-m2-editable-core/tasks.md)、W4/W5 已完成验证、同步主规格并归档，M3 随后于 2026-11-24 完成当前 macOS arm64、中文 2× 范围的出口核对，[变更](../openspec/changes/archive/2026-11-24-m3-commands-and-tables/tasks.md) 已同步并归档。M4 又于 2026-12-03 按[决定 §47](./decisions.md#47-2026-12-03-m4-阶段出口验收macos-arm64-范围)在当前 macOS arm64、中文界面、已测 scale 2 范围通过出口，[变更](../openspec/changes/archive/2026-12-03-m4-plugins-and-themes/tasks.md) 已同步主规格并归档，M5 入口解锁。V-08 身份/事务方案的独立审查前置已通过，不再处于等待状态。阶段出口仍按架构指引 §13 与验证计划逐项核对；OpenSpec 任务完成或归档不使 V 项、完整 AC、其他平台或发布门禁自动通过。
 
 | 阶段 | 范围 | 交接要求 |
 |---|---|---|
@@ -69,7 +69,7 @@ OpenSpec 使用仓库根目录 `openspec/` 下的 `spec-driven` schema，所有�
 | W7 | [`m1-engineering-evidence-gates`](../openspec/changes/archive/2026-11-13-m1-engineering-evidence-gates/tasks.md) |
 
 - 随机测试失败必须留下可复跑的 seed、步号、操作日志和最小输入；最小输入整理成正式夹具后提交，原始日志只留 `logs/validation/`。不得用测试辅助函数把已知语义丢失规范化后当作通过。
-- W1/W2/W3/W6/W7 已在 M1 范围完成并归档（2026-11-13）；W4/W5 已在 M2 当前 macOS 范围完成并归档（2026-11-23），其 V-08 身份/事务方案前置已通过独立审查。M4 完整主题、vendor 或新依赖仍须具体裁决；其他平台和完整 V 项继续按验证计划取证。
+- W1/W2/W3/W6/W7 已在 M1 范围完成并归档（2026-11-13）；W4/W5 已在 M2 当前 macOS 范围完成并归档（2026-11-23），其 V-08 身份/事务方案前置已通过独立审查。M4 已于 2026-12-03 按[决定 §47](./decisions.md#47-2026-12-03-m4-阶段出口验收macos-arm64-范围)在当前 macOS arm64 范围通过出口并归档：完整主题行为按本版范围交付，本版不发布自带字体导入（后续若发布须另立依赖准入裁决），vendor 与新依赖未在 M4 引入；其他平台和完整 V 项继续按验证计划取证。
 - W2 实测后的最小修复准备另由 [`m1-cjk-linebreak-core-fix`](../openspec/changes/archive/2026-11-13-m1-cjk-linebreak-core-fix/tasks.md) 承接；用户方向决定见[决定 §28](./decisions.md#28-2026-11-09-w2-中文断行最小修复准备)，具体来源准入与修复实测尚未完成。
 - 2026-11-12：[决定 §35](./decisions.md#35-2026-11-12-m1-剩余七项裁决与受控失败实验) 对 W2 的「先测量后决定是否 vendor」给出结论——M1 接受中文避头尾已知限制、vendor 推到 M2 出现 caret/IME 后重新评估，`m1-cjk-linebreak-core-fix` 以 evidence-only 收尾。上表 W2 行的「先测量后决定」与「不先 fork 三个 gpui-pre 包」仍然成立；M2 若决定 vendor，仍须重走依赖准入与具体裁决。
 

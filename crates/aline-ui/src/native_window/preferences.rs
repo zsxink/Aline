@@ -35,6 +35,24 @@ pub(crate) struct Preferences {
     task: Option<Task<()>>,
     page: Option<SettingsPage>,
     appearance_controls: appearance::AppearanceControls,
+    /// 写入在途期间用户改动的单项选择；写入结算后按最新状态重放。
+    deferred: Option<DeferredChoice>,
+}
+
+/// 写入在途期间被推迟的单项选择。
+///
+/// 推迟的是“选哪一项”这一意图，不是整份设置快照；结算后按最新设置重放，
+/// 因此不会覆盖在途写入已经落地的其它改动。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum DeferredChoice {
+    /// 外观模式。
+    AppearanceMode(aline_app_core::AppearanceMode),
+    /// 内置主题家族。
+    ThemeFamily(ThemeFamily),
+    /// 已导入内容主题的标识。
+    InstalledTheme(String),
+    /// 已导入代码主题的标识。
+    InstalledCodeTheme(String),
 }
 
 impl Preferences {
@@ -53,6 +71,7 @@ impl Preferences {
             task: None,
             page: None,
             appearance_controls: appearance::AppearanceControls::new(),
+            deferred: None,
         }
     }
 
@@ -79,6 +98,11 @@ impl Preferences {
         self.task.is_some()
     }
 
+    /// 记下写入在途期间的单项选择，结算后重放。
+    pub(super) fn defer(&mut self, choice: DeferredChoice) {
+        self.deferred = Some(choice);
+    }
+
     pub(super) fn is_open(&self) -> bool {
         self.page.is_some()
     }
@@ -102,6 +126,12 @@ struct SettingsPage {
     threshold: Entity<TextField>,
     threshold_invalid: bool,
     _threshold_events: Subscription,
+    body_size: Entity<TextField>,
+    body_size_invalid: bool,
+    _body_size_events: Subscription,
+    line_height: Entity<TextField>,
+    line_height_invalid: bool,
+    _line_height_events: Subscription,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -229,6 +259,58 @@ impl NativeDocumentWindow {
             field.set_colors(colors, cx);
             field
         });
+        let (body_size_value, line_height_value) = self.appearance.body_typography();
+        let body_size = cx.new(|cx| {
+            let mut field = TextField::new(
+                "body-size-input",
+                label(&self.copy.translator, "settings.body_size"),
+                px(120.),
+                appearance::format_body_size(body_size_value).into(),
+                cx,
+            );
+            field.set_colors(colors, cx);
+            field
+        });
+        let body_size_events =
+            cx.subscribe_in(
+                &body_size,
+                window,
+                |this, _, event, window, cx| match event {
+                    TextFieldEvent::Submit { .. } => this.submit_body_size(window, cx),
+                    TextFieldEvent::Changed => {
+                        if let Some(page) = &mut this.preferences.page {
+                            page.body_size_invalid = false;
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            );
+        let line_height = cx.new(|cx| {
+            let mut field = TextField::new(
+                "line-height-input",
+                label(&self.copy.translator, "settings.line_height"),
+                px(120.),
+                appearance::format_line_height(line_height_value).into(),
+                cx,
+            );
+            field.set_colors(colors, cx);
+            field
+        });
+        let line_height_events = cx.subscribe_in(
+            &line_height,
+            window,
+            |this, _, event, window, cx| match event {
+                TextFieldEvent::Submit { .. } => this.submit_line_height(window, cx),
+                TextFieldEvent::Changed => {
+                    if let Some(page) = &mut this.preferences.page {
+                        page.line_height_invalid = false;
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
         let image_directory_events = cx.subscribe_in(
             &image_directory,
             window,
@@ -254,6 +336,12 @@ impl NativeDocumentWindow {
             threshold,
             threshold_invalid: false,
             _threshold_events: threshold_events,
+            body_size,
+            body_size_invalid: false,
+            _body_size_events: body_size_events,
+            line_height,
+            line_height_invalid: false,
+            _line_height_events: line_height_events,
         });
         cx.notify();
     }
@@ -369,7 +457,7 @@ impl NativeDocumentWindow {
             .when_some(
                 self.state
                     .feedback
-                    .filter(|key| *key == "settings.save_failed" || key.starts_with("diagram.")),
+                    .filter(|key| key.starts_with("settings.save_") || key.starts_with("diagram.")),
                 |page, key| page.child(div().px_3().py_1().text_sm().child(text(key))),
             )
             .child(
@@ -714,6 +802,11 @@ impl NativeDocumentWindow {
     }
 
     fn theme_notice(&self) -> Option<AnyElement> {
+        // 导入进行中先报处理中，避免上一条反馈被误读成本次结果。
+        if self.themes.importing() {
+            let message = label(&self.copy.translator, "theme.importing");
+            return Some(div().mt_3().text_sm().child(message).into_any_element());
+        }
         let key = self
             .state
             .feedback
@@ -1048,7 +1141,14 @@ impl NativeDocumentWindow {
     ) {
         let repair =
             !self.preferences.startup_issues.is_empty() && self.preferences.baseline.is_some();
-        if self.preferences.task.is_some() || (!repair && self.preferences.settings == candidate) {
+        if self.preferences.task.is_some() {
+            // 写入在途时不能并发写盘；主题与外观类选择已由延迟重放覆盖，
+            // 其余字段本次不写入，并明确告知用户稍后重试，不静默丢弃。
+            self.state.feedback = Some("settings.save_busy");
+            cx.notify();
+            return;
+        }
+        if !repair && self.preferences.settings == candidate {
             return;
         }
         let locale = crate::native::startup_locale(
@@ -1064,13 +1164,13 @@ impl NativeDocumentWindow {
                 .map_err(|error| error.to_string())
                 .and_then(NativeWindowCopy::new)
             else {
-                self.setting_write_failed(cx);
+                self.setting_write_failed("settings.save_failed", cx);
                 return;
             };
             Some(copy)
         };
         let Some(store) = self.preferences.store.take() else {
-            self.setting_write_failed(cx);
+            self.setting_write_failed("settings.save_failed", cx);
             return;
         };
         let baseline = self.preferences.baseline.take();
@@ -1098,21 +1198,40 @@ impl NativeDocumentWindow {
                         this.preferences.baseline = Some(*saved);
                         this.preferences.startup_issues.clear();
                         this.publish_preferences(candidate, copy, window, cx);
-                        if this.state.feedback == Some("settings.save_failed") {
+                        if is_settings_write_feedback(this.state.feedback) {
                             this.state.feedback = None;
                         }
                     }
                     _ => {
                         this.preferences.baseline = baseline;
-                        this.setting_write_failed(cx);
+                        let key = settings_failure_key(&result);
+                        this.setting_write_failed(key, cx);
                     }
                 }
                 this.update_menu(cx);
                 this.persist_theme_reselections(window, cx);
+                this.apply_deferred_choice(window, cx);
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    /// 重放在途写入期间被推迟的单项选择。
+    ///
+    /// 推迟项只改一项选择，重放时基于结算后的最新设置，不会覆盖其它改动。
+    fn apply_deferred_choice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(choice) = self.preferences.deferred.take() else {
+            return;
+        };
+        match choice {
+            DeferredChoice::AppearanceMode(mode) => self.select_appearance_mode(mode, window, cx),
+            DeferredChoice::ThemeFamily(family) => self.select_bundled_theme(family, window, cx),
+            DeferredChoice::InstalledTheme(id) => self.select_installed_theme(&id, window, cx),
+            DeferredChoice::InstalledCodeTheme(id) => {
+                self.select_installed_code_theme(&id, window, cx);
+            }
+        }
     }
 
     fn publish_preferences(
@@ -1161,6 +1280,14 @@ impl NativeDocumentWindow {
             self.content_plugins.app_mode =
                 super::effective_content_mode(effective.appearance.mode, window.appearance());
             self.plugins.advance_theme_generation();
+        }
+        if effective.appearance.body_size != previous.appearance.body_size
+            || effective.appearance.line_height != previous.appearance.line_height
+        {
+            // 先让外观跟上新覆盖，再把生效值写回输入框：
+            // 清除覆盖后输入框要立刻显示主题值而不是旧的覆盖值。
+            self.synchronize_appearance(window, cx);
+            self.refresh_typography_fields(cx);
         }
         self.document_export
             .apply_preferences(self.preferences.settings.export);
@@ -1218,6 +1345,12 @@ impl NativeDocumentWindow {
                 let placeholder = label(&copy.translator, "settings.image_directory");
                 page.image_directory
                     .update(cx, |field, cx| field.set_placeholder(placeholder, cx));
+                let placeholder = label(&copy.translator, "settings.body_size");
+                page.body_size
+                    .update(cx, |field, cx| field.set_placeholder(placeholder, cx));
+                let placeholder = label(&copy.translator, "settings.line_height");
+                page.line_height
+                    .update(cx, |field, cx| field.set_placeholder(placeholder, cx));
             }
             self.copy = copy;
             self.invalidate_statistics();
@@ -1225,10 +1358,37 @@ impl NativeDocumentWindow {
         }
     }
 
-    fn setting_write_failed(&mut self, cx: &mut Context<Self>) {
-        self.state.feedback = Some("settings.save_failed");
+    fn setting_write_failed(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        self.state.feedback = Some(key);
         cx.notify();
     }
+}
+
+/// 设置写入失败的反馈键。
+///
+/// 不同原因给出不同说明：未确认写入、目标被改动、目标不可写、超限、
+/// 内容未通过校验都各有处置方式，不能共用一句“保存失败”。
+fn settings_failure_key(
+    result: &Option<Result<SettingsWrite, SettingsStoreError>>,
+) -> &'static str {
+    match result {
+        Some(Ok(SettingsWrite::PublishedUncertain)) => "settings.save_uncertain",
+        Some(Ok(SettingsWrite::Saved(_))) => "settings.save_failed",
+        Some(Err(SettingsStoreError::InvalidPath)) => "settings.save_path",
+        Some(Err(SettingsStoreError::InvalidValues)) => "settings.save_invalid",
+        Some(Err(SettingsStoreError::TooLarge)) => "settings.save_too_large",
+        Some(Err(SettingsStoreError::TargetChanged)) => "settings.save_conflict",
+        Some(Err(SettingsStoreError::TargetRefused)) => "settings.save_refused",
+        Some(Err(SettingsStoreError::CleanupFailed(_))) => "settings.save_failed",
+        Some(Err(SettingsStoreError::Io(_))) => "settings.save_failed",
+        // 没有基线说明磁盘上的设置已被改动，本次没有写入。
+        None => "settings.save_conflict",
+    }
+}
+
+/// 反馈键是否属于设置写入结果；成功写入后这类提示应一并清除。
+fn is_settings_write_feedback(key: Option<&'static str>) -> bool {
+    key.is_some_and(|key| key.starts_with("settings.save_") || key == "settings.saving")
 }
 
 /// 新操作可重新观察磁盘。外部写入的其它覆盖绝不被本会话旧快照覆盖。
@@ -1346,8 +1506,45 @@ impl NativeDocumentWindow {
         let Some(page) = &self.preferences.page else {
             return;
         };
-        for field in [&page.image_directory, &page.threshold] {
+        for field in [
+            &page.image_directory,
+            &page.threshold,
+            &page.body_size,
+            &page.line_height,
+        ] {
             field.update(cx, |field, cx| field.set_colors(colors, cx));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SettingsStoreError, SettingsWrite, settings_failure_key};
+
+    #[test]
+    fn settings_write_failures_map_to_distinct_keys() {
+        let uncertain = Some(Ok(SettingsWrite::PublishedUncertain));
+        assert_eq!(settings_failure_key(&uncertain), "settings.save_uncertain");
+        let changed = Some(Err(SettingsStoreError::TargetChanged));
+        assert_eq!(settings_failure_key(&changed), "settings.save_conflict");
+        let refused = Some(Err(SettingsStoreError::TargetRefused));
+        assert_eq!(settings_failure_key(&refused), "settings.save_refused");
+        let too_large = Some(Err(SettingsStoreError::TooLarge));
+        assert_eq!(settings_failure_key(&too_large), "settings.save_too_large");
+        let invalid = Some(Err(SettingsStoreError::InvalidValues));
+        assert_eq!(settings_failure_key(&invalid), "settings.save_invalid");
+        let invalid_path = Some(Err(SettingsStoreError::InvalidPath));
+        assert_eq!(settings_failure_key(&invalid_path), "settings.save_path");
+        let io = Some(Err(SettingsStoreError::Io(
+            std::io::ErrorKind::PermissionDenied,
+        )));
+        assert_eq!(settings_failure_key(&io), "settings.save_failed");
+        let cleanup = Some(Err(SettingsStoreError::CleanupFailed(
+            std::io::ErrorKind::PermissionDenied,
+        )));
+        assert_eq!(settings_failure_key(&cleanup), "settings.save_failed");
+        // 没有基线说明磁盘上的设置已被改动，本次没有写入。
+        let missing: Option<Result<SettingsWrite, SettingsStoreError>> = None;
+        assert_eq!(settings_failure_key(&missing), "settings.save_conflict");
     }
 }

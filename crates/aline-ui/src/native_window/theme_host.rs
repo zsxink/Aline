@@ -22,10 +22,12 @@ use gpui::{
 
 use crate::theme_import::{
     ThemeDirectoryStatus, ThemeDiscoveryError, ThemeImportCandidate, ThemeInstallError,
-    ThemeInstallOutcome, ThemeRegistry, decode_theme_preview, ensure_builtin_copy,
-    prepare_install_root, read_theme_directory, scan_theme_directory,
+    ThemeInstallOutcome, ThemeRegistry, decode_theme_preview,
+    diagnostic::{ThemeDiagnostic, ThemeDiagnosticCategory},
+    ensure_builtin_copy, prepare_install_root, read_theme_directory, scan_theme_directory,
 };
 
+use super::preferences::DeferredChoice;
 use super::{NativeDocumentWindow, theme_assets};
 
 gpui::actions!(
@@ -35,6 +37,8 @@ gpui::actions!(
 
 // 单窗口刷新在安装根枚举至多此数量的直接条目；单包另有其导入预算。
 const MAX_SCAN_ENTRIES: usize = 512;
+// 诊断汇总的条数上限；超出部分不展开，避免为收集错误耗尽资源。
+const MAX_DIAGNOSTICS: usize = 20;
 
 pub(super) struct ThemeHost {
     root: Option<PathBuf>,
@@ -51,6 +55,27 @@ pub(super) struct ThemeHost {
     preview_cancel: Option<Cancellation>,
     preview_request: Option<PreviewRequest>,
     preview: Option<Arc<RenderImage>>,
+    /// 最近一次导入失败的诊断；设置页可再次展开。
+    import_diagnostic: Option<ThemeDiagnosticEntry>,
+    /// 最近一次扫描发现的诊断；损坏包以错误条目隔离。
+    package_diagnostics: Vec<ThemeDiagnosticEntry>,
+}
+
+/// 一条可再次查看的主题诊断。
+#[derive(Clone, Debug)]
+pub(super) struct ThemeDiagnosticEntry {
+    /// 主题包标识或目录名；导入失败时为空。
+    pub(super) subject: String,
+    /// 失败详情。
+    pub(super) diagnostic: ThemeDiagnostic,
+}
+
+/// 导入失败：界面反馈的目录键与可展开的诊断。
+struct ThemeImportFailure {
+    /// 界面反馈使用的目录键。
+    key: &'static str,
+    /// 失败详情。
+    diagnostic: ThemeDiagnostic,
 }
 
 struct CompletedScan {
@@ -102,6 +127,8 @@ impl ThemeHost {
             preview_cancel: None,
             preview_request: None,
             preview: None,
+            import_diagnostic: None,
+            package_diagnostics: Vec::new(),
         }
     }
 
@@ -138,6 +165,7 @@ impl ThemeHost {
         {
             return Some(ScanOutcome::Stale);
         }
+        self.refresh_package_diagnostics();
         self.invalidate_preview();
         let [previous_content, previous_code] = &previous;
         let [content, code] = &selections;
@@ -169,6 +197,34 @@ impl ThemeHost {
 
     pub(super) fn installed_packages(&self) -> impl Iterator<Item = &ThemePackage> {
         self.registry.available()
+    }
+
+    /// 最近一次导入失败的诊断。
+    pub(super) const fn import_diagnostic(&self) -> Option<&ThemeDiagnosticEntry> {
+        self.import_diagnostic.as_ref()
+    }
+
+    /// 扫描发现的诊断条目；损坏包以只读错误条目隔离，不进入可选集合。
+    pub(super) fn package_diagnostics(&self) -> &[ThemeDiagnosticEntry] {
+        &self.package_diagnostics
+    }
+
+    /// 按注册表的诊断表重建只读错误条目。
+    fn refresh_package_diagnostics(&mut self) {
+        self.package_diagnostics = self
+            .registry
+            .diagnostics()
+            .iter()
+            .filter_map(|(id, status)| {
+                ThemeDiagnostic::from_directory_status(status).map(|diagnostic| {
+                    ThemeDiagnosticEntry {
+                        subject: id.clone(),
+                        diagnostic,
+                    }
+                })
+            })
+            .take(MAX_DIAGNOSTICS)
+            .collect();
     }
 
     pub(super) fn installed_preview(&self, id: &str, mode: ThemeMode) -> Option<&Arc<RenderImage>> {
@@ -257,6 +313,11 @@ impl NativeDocumentWindow {
             return;
         };
         if self.preferences.writing() {
+            // 写入在途时先记下这次选择，结算后重放，不静默丢弃用户的选择。
+            self.preferences
+                .defer(DeferredChoice::InstalledTheme(id.to_owned()));
+            self.state.feedback = Some("settings.saving");
+            cx.notify();
             return;
         }
         let mut candidate = self.preferences.settings().clone();
@@ -279,6 +340,11 @@ impl NativeDocumentWindow {
             return;
         };
         if self.preferences.writing() {
+            // 写入在途时先记下这次选择，结算后重放，不静默丢弃用户的选择。
+            self.preferences
+                .defer(DeferredChoice::InstalledCodeTheme(id.to_owned()));
+            self.state.feedback = Some("settings.saving");
+            cx.notify();
             return;
         }
         let mut candidate = self.preferences.settings().clone();
@@ -374,8 +440,9 @@ impl NativeDocumentWindow {
                     worker_cancel.is_cancelled()
                 })
                 .ok()?;
-            let bytes = files.remove(package.manifest().preview(mode))?;
-            decode_theme_preview(&bytes, &renderer).ok()
+            let path = package.manifest().preview(mode);
+            let bytes = files.remove(path)?;
+            decode_theme_preview(&bytes, path, &renderer).ok()
         });
         self.themes.preview_request = Some(request.clone());
         self.themes.preview_cancel = Some(cancellation.clone());
@@ -438,14 +505,14 @@ impl NativeDocumentWindow {
                     Some(
                         executor
                             .spawn(async move {
-                                let path = path.ok_or("theme.import_failed")?;
+                                let path = path.ok_or_else(source_unavailable)?;
                                 install_theme_package(&path, &root, &renderer, &cancellation)
                             })
                             .await,
                     )
                 }
                 Ok(Ok(None)) => None,
-                _ => Some(Err("theme.import_failed")),
+                _ => Some(Err(source_unavailable())),
             };
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.themes.task = None;
@@ -454,6 +521,7 @@ impl NativeDocumentWindow {
                 if let Some(result) = result {
                     let (notice, refresh) = match result {
                         Ok(ThemeInstallOutcome::Published(package)) => {
+                            this.themes.import_diagnostic = None;
                             if this.themes.registry.apply_install(request, package) {
                                 this.themes.invalidate_preview();
                                 this.synchronize_appearance(window, cx);
@@ -467,7 +535,14 @@ impl NativeDocumentWindow {
                             ("theme.import_uncertain", true)
                         }
                         Ok(ThemeInstallOutcome::RegistryRejected) => ("theme.import_failed", false),
-                        Err(key) => (key, false),
+                        Err(failure) => {
+                            // 失败详情另行保留，供设置页再次展开，不被后续反馈覆盖。
+                            this.themes.import_diagnostic = Some(ThemeDiagnosticEntry {
+                                subject: String::new(),
+                                diagnostic: failure.diagnostic,
+                            });
+                            (failure.key, false)
+                        }
                     };
                     this.state.feedback = Some(notice);
                     if refresh {
@@ -627,25 +702,49 @@ fn install_theme_package(
     root: &Path,
     renderer: &SvgRenderer,
     cancellation: &Cancellation,
-) -> Result<ThemeInstallOutcome<ThemePackage>, &'static str> {
+) -> Result<ThemeInstallOutcome<ThemePackage>, ThemeImportFailure> {
     let source = ExistingTarget::observe(
         path,
         DiskVersion::initial(),
         IoBudget::new(MAX_THEME_ZIP_BYTES),
         cancellation,
     )
-    .map_err(|_| "theme.import_failed")?;
+    .map_err(|_| source_unavailable())?;
     let candidate = ThemeImportCandidate::validate(source.storage().bytes(), renderer, || {
         cancellation.is_cancelled()
     })
-    .map_err(|_| "theme.import_invalid")?;
+    .map_err(|error| ThemeImportFailure {
+        key: "theme.import_invalid",
+        diagnostic: ThemeDiagnostic::from_import_error(&error),
+    })?;
     if !candidate.package().manifest().fonts().is_empty() {
-        return Err("theme.import_font_unavailable");
+        return Err(ThemeImportFailure {
+            key: "theme.import_font_unavailable",
+            diagnostic: ThemeDiagnostic::plain(
+                ThemeDiagnosticCategory::Font,
+                "theme.diagnostic.fact_font_pending",
+                "theme.diagnostic.fix_font",
+            ),
+        });
     }
     if cancellation.is_cancelled() {
-        return Err("theme.import_failed");
+        return Err(ThemeImportFailure {
+            key: "theme.import_failed",
+            diagnostic: ThemeDiagnostic::plain(
+                ThemeDiagnosticCategory::Cancelled,
+                "theme.diagnostic.fact_cancelled",
+                "theme.diagnostic.fix_none",
+            ),
+        });
     }
-    prepare_install_root(root).map_err(|_| "theme.directory_unavailable")?;
+    prepare_install_root(root).map_err(|_| ThemeImportFailure {
+        key: "theme.directory_unavailable",
+        diagnostic: ThemeDiagnostic::plain(
+            ThemeDiagnosticCategory::Disk,
+            "theme.diagnostic.fact_disk",
+            "theme.diagnostic.fix_retry",
+        ),
+    })?;
     candidate
         .publish_without_fonts(
             root,
@@ -653,9 +752,35 @@ fn install_theme_package(
             |package| Some(package.clone()),
         )
         .map_err(|error| match error {
-            ThemeInstallError::Conflict => "theme.import_conflict",
-            _ => "theme.import_failed",
+            ThemeInstallError::Conflict => ThemeImportFailure {
+                key: "theme.import_conflict",
+                diagnostic: ThemeDiagnostic::plain(
+                    ThemeDiagnosticCategory::Configuration,
+                    "theme.diagnostic.fact_id_conflict",
+                    "theme.diagnostic.fix_remove",
+                ),
+            },
+            _ => ThemeImportFailure {
+                key: "theme.import_failed",
+                diagnostic: ThemeDiagnostic::plain(
+                    ThemeDiagnosticCategory::Disk,
+                    "theme.diagnostic.fact_disk",
+                    "theme.diagnostic.fix_retry",
+                ),
+            },
         })
+}
+
+/// 所选来源不可读或不是普通文件。
+fn source_unavailable() -> ThemeImportFailure {
+    ThemeImportFailure {
+        key: "theme.import_failed",
+        diagnostic: ThemeDiagnostic::plain(
+            ThemeDiagnosticCategory::Disk,
+            "theme.diagnostic.fact_source",
+            "theme.diagnostic.fix_reimport",
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -768,7 +893,7 @@ mod tests {
         let install = || install_theme_package(&input, &root, &renderer, &cancellation);
 
         fs::write(&input, b"invalid")?;
-        assert!(matches!(install(), Err("theme.import_invalid")));
+        assert!(matches!(install(), Err(failure) if failure.key == "theme.import_invalid"));
         assert!(!root.exists());
 
         let valid = include_bytes!("../../../../scripts/fixtures/m4-v04-v06/minimal-theme.zip");
@@ -776,14 +901,14 @@ mod tests {
         let alias_target = system_dir.0.join("other");
         fs::create_dir(&alias_target)?;
         symlink(&alias_target, system_dir.0.join("Aline"))?;
-        assert!(matches!(install(), Err("theme.directory_unavailable")));
+        assert!(matches!(install(), Err(failure) if failure.key == "theme.directory_unavailable"));
         assert!(!alias_target.join("themes").exists());
         fs::remove_file(system_dir.0.join("Aline"))?;
 
         assert!(matches!(install(), Ok(ThemeInstallOutcome::Published(_))));
         let manifest = root.join("simple-note/theme.json");
         let original = fs::read(&manifest)?;
-        assert!(matches!(install(), Err("theme.import_conflict")));
+        assert!(matches!(install(), Err(failure) if failure.key == "theme.import_conflict"));
         assert_eq!(fs::read(manifest)?, original);
         assert_eq!(fs::read_dir(root)?.count(), 1);
         Ok(())

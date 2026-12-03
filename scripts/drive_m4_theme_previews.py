@@ -166,12 +166,13 @@ def open_fixture(cua, pid, main_id, document):
         'pid': pid, 'window_id': panel_id, 'session': SESSION, 'max_elements': 40,
         'include_screenshot': False}, '读取面板')
     tree = state.get('tree_markdown') or ''
-    field = re.search(r'\[(\d+)\][^\n]*(?:PathTextField|AXTextField|text field)', tree)
+    field = re.search(r'\[(\d+)\]\s+AXTextField[^\n]*\[id=PathTextField(?:\s|\])', tree)
     if not field:
         raise DriverError('未找到前往文件夹的路径输入框：' + tree[:600])
     token = f"{state['snapshot_id']}:{field.group(1)}"
     cua.call('set_value', {'pid': pid, 'window_id': panel_id, 'session': SESSION,
-                           'element_token': token, 'value': str(document)}, '写入路径')
+                           'element_token': token, 'value': str(document)}, '写入夹具路径')
+    time.sleep(0.4)
     for attempt in range(3):
         cua.call('press_key', {'pid': pid, 'window_id': panel_id, 'session': SESSION,
                                'key': 'return', 'delivery_mode': 'foreground'}, f'回车 {attempt + 1}')

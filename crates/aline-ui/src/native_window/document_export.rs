@@ -515,14 +515,22 @@ impl NativeDocumentWindow {
         let Some((id, handle, _)) = self.document_export.waiting.take() else {
             return;
         };
-        if let Some(document) = self.state.session.document_mut()
+        // 取消结果决定文案：等待已被平台结束或文档已不可写时不能谎称已取消。
+        let cancelled = if let Some(document) = self.state.session.document_mut()
             && document.core().document_id() == &id
         {
-            let _ = document
+            document
                 .edit_core()
-                .and_then(|core| core.request_cancel_wait(handle));
-        }
-        self.state.feedback = Some("export.cancelled");
+                .and_then(|core| core.request_cancel_wait(handle))
+                .is_ok()
+        } else {
+            false
+        };
+        self.state.feedback = Some(if cancelled {
+            "export.cancelled"
+        } else {
+            "export.cancel_failed"
+        });
         self.update_menu(cx);
         cx.notify();
     }
@@ -671,7 +679,7 @@ impl NativeDocumentWindow {
                     .flatten()
                     .ok_or(HtmlPublishError::Cancelled)?;
                 if !confirmation.await {
-                    return Err(HtmlPublishError::Cancelled);
+                    return Err(HtmlPublishError::OverwriteDeclined);
                 }
                 let live = weak
                     .update_in(cx, |this, _, _| {
@@ -691,7 +699,8 @@ impl NativeDocumentWindow {
                         )
                         .map_err(|error| match error {
                             ParseError::Cancelled => HtmlPublishError::Cancelled,
-                            _ => HtmlPublishError::Io,
+                            ParseError::BudgetExceeded => HtmlPublishError::Budget,
+                            _ => HtmlPublishError::ParseFailed,
                         })?;
                         match options {
                             ExportFormat::Html(options) => html_publish::publish_html(
@@ -723,7 +732,9 @@ impl NativeDocumentWindow {
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.document_export.task = None;
                 this.document_export.cancellation = None;
-                if let Some(document) = this.state.session.document()
+                if this.plugins.plugin_generation() == generation
+                    && this.plugins.check_capability(CapabilityId::EXPORT).is_ok()
+                    && let Some(document) = this.state.session.document()
                     && document.core().document_id() == &id
                 {
                     focus.focus(window, cx);

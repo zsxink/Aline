@@ -59,3 +59,20 @@ M4 的图片预览按 spec delta 以主窗口内的独立视口承载；与 Mark
 | 文件树选中 | 文件树打开图片与入口打开同一路径等价，选中态跟随当前 tab |
 | 关闭与恢复 | 关闭 tab 不复活；常规重启不恢复图片 tab（PL-03） |
 | 插件关闭 | 保留仍打开 tab 的路径/模式/视口，再启用按 PL-03 恢复；新预览请求被拦截 |
+
+## 2026-12-03 覆盖状态更正
+
+上文表格与「规范覆盖」表按本条追加更正，不改写原文。
+
+- **设置页开关已实现。** 表格「设置页开关」行记「未实现」，现更正为：设置页插件分区已渲染六项开关
+  （`crates/aline-ui/src/native_window/preferences.rs:827-871`，`Section::Plugins`），逐项经
+  `setting_switch` 读写 `MermaidEnabled`／`TableEnabled`／`ExportEnabled`／`MathEnabled`／
+  `HighlightEnabled`／`ImagePreviewEnabled`，分区重置入口同页。入口所属任务仍记 5.4。
+- **面板主题化逐处复核（更正验证计划同日「面板主题化缺口登记」）。** `find_panel.rs` 与
+  `insert_dialog.rs` 无 `tokens::` 直接引用，底色、文字、强调与悬停色经 `ChromeColors` 随主题下发；
+  `preferences.rs` 的面板底色、文字与边框走 `appearance.chrome(...)`，`tokens::` 只作回退值；
+  `readonly_reader.rs` 的写死 token 除 `==mark==` 背景（`readonly_reader.rs:241` 直接取
+  `tokens::MARK_SURFACE`，不经主题查询）外，均为 `theme.content(...)`／`theme.chrome(...)` 的回退值。
+  `inline.mark` 不在封闭字段集内（`crates/aline-app-core/src/theme/schema.rs` 的 `inline` 只有
+  `strong`／`emphasis`／`strike`／`link`／`codeSpan`），补该字段要改封闭字段集、内置主题资源与受保护根
+  完整性核对，属产品决定，未自行改动，登记为待裁决项。

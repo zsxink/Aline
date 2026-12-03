@@ -267,6 +267,8 @@ impl Section {
                 SettingsField::Theme,
                 SettingsField::AppearanceInstalledTheme,
                 SettingsField::Mode,
+                SettingsField::AppearanceBodySize,
+                SettingsField::AppearanceLineHeight,
             ],
             Self::Editor => &[
                 SettingsField::BodyWrap,
@@ -316,6 +318,10 @@ pub enum SettingsField {
     AppearanceInstalledTheme,
     /// 外观模式。
     Mode,
+    /// 用户显式正文字号。
+    AppearanceBodySize,
+    /// 用户显式正文行高。
+    AppearanceLineHeight,
     /// 正文自动换行。
     BodyWrap,
     /// 源码视图自动换行。
@@ -373,6 +379,8 @@ impl SettingsField {
             Self::Theme => "theme",
             Self::AppearanceInstalledTheme | Self::HighlightInstalledTheme => "installed_theme",
             Self::Mode => "mode",
+            Self::AppearanceBodySize => "body_size",
+            Self::AppearanceLineHeight => "line_height",
             Self::BodyWrap => "body_wrap",
             Self::SourceWrap => "source_wrap",
             Self::CodeWrap => "code_wrap",
@@ -403,6 +411,7 @@ impl SettingsField {
         match self {
             Self::Language | Self::Autosave => Section::General,
             Self::Theme | Self::AppearanceInstalledTheme | Self::Mode => Section::Appearance,
+            Self::AppearanceBodySize | Self::AppearanceLineHeight => Section::Appearance,
             Self::BodyWrap
             | Self::SourceWrap
             | Self::CodeWrap
@@ -440,7 +449,9 @@ pub struct GeneralOverrides {
 }
 
 /// 外观分区的显式覆盖。
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+///
+/// 排版覆盖是浮点数，`f64` 不满足 `Eq`，因此本类型只实现 `PartialEq`。
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppearanceOverrides {
     /// 内容主题家族覆盖。
     pub theme: Option<ThemeFamily>,
@@ -448,6 +459,10 @@ pub struct AppearanceOverrides {
     pub installed_theme: Option<InstalledThemeSelection>,
     /// 外观模式覆盖。
     pub mode: Option<AppearanceMode>,
+    /// 用户显式正文字号（逻辑 px）；优先于主题的 `typography.bodySize`。
+    pub body_size: Option<f64>,
+    /// 用户显式正文行高（倍数）；优先于主题的 `typography.lineHeight`。
+    pub line_height: Option<f64>,
 }
 
 /// 编辑器分区的显式覆盖。
@@ -499,7 +514,7 @@ pub struct HighlightOverrides {
 }
 
 /// 全局设置的显式覆盖集合；默认实例表示全部沿用默认值。
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     /// 通用分区覆盖。
     pub general: GeneralOverrides,
@@ -530,6 +545,8 @@ impl Settings {
             SettingsField::Theme => self.appearance.theme.is_some(),
             SettingsField::AppearanceInstalledTheme => self.appearance.installed_theme.is_some(),
             SettingsField::Mode => self.appearance.mode.is_some(),
+            SettingsField::AppearanceBodySize => self.appearance.body_size.is_some(),
+            SettingsField::AppearanceLineHeight => self.appearance.line_height.is_some(),
             SettingsField::BodyWrap => self.editor.body_wrap.is_some(),
             SettingsField::SourceWrap => self.editor.source_wrap.is_some(),
             SettingsField::CodeWrap => self.editor.code_wrap.is_some(),
@@ -605,6 +622,8 @@ impl Settings {
                     self.appearance.theme.unwrap_or(defaults.appearance.theme)
                 },
                 mode: self.appearance.mode.unwrap_or(defaults.appearance.mode),
+                body_size: self.appearance.body_size,
+                line_height: self.appearance.line_height,
             },
             editor: EffectiveEditor {
                 body_wrap: self.editor.body_wrap.unwrap_or(defaults.editor.body_wrap),
@@ -663,12 +682,18 @@ pub struct EffectiveGeneral {
 }
 
 /// 解析后的外观分区。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+///
+/// 排版覆盖是浮点数，`f64` 不满足 `Eq`，因此本类型只实现 `PartialEq`。
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EffectiveAppearance {
     /// 有效内容主题家族。
     pub theme: ThemeFamily,
     /// 有效外观模式。
     pub mode: AppearanceMode,
+    /// 用户显式正文字号；`None` 表示跟随当前主题。
+    pub body_size: Option<f64>,
+    /// 用户显式正文行高；`None` 表示跟随当前主题。
+    pub line_height: Option<f64>,
 }
 
 /// 解析后的编辑器分区。
@@ -743,7 +768,7 @@ impl Default for EffectiveHighlight {
 }
 
 /// 解析后的有效设置；UI 与插件只消费这一层，不自行合并覆盖。
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EffectiveSettings {
     /// 通用分区。
     pub general: EffectiveGeneral,
@@ -770,6 +795,8 @@ impl Default for EffectiveSettings {
             appearance: EffectiveAppearance {
                 theme: ThemeFamily::GitHub,
                 mode: AppearanceMode::FollowSystem,
+                body_size: None,
+                line_height: None,
             },
             editor: EffectiveEditor {
                 body_wrap: true,

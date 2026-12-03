@@ -48,7 +48,7 @@ pub struct SettingsIssue {
 }
 
 /// 设置读取结果：可用实例与逐字段诊断。
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SettingsLoad {
     /// 回退后的覆盖集合，可直接用于 `effective()`。
     pub settings: Settings,
@@ -96,6 +96,18 @@ impl Settings {
                     table,
                     SettingsField::Mode,
                     AppearanceMode::parse,
+                    &mut issues,
+                ),
+                body_size: read_number(
+                    table,
+                    SettingsField::AppearanceBodySize,
+                    crate::theme::is_font_size,
+                    &mut issues,
+                ),
+                line_height: read_number(
+                    table,
+                    SettingsField::AppearanceLineHeight,
+                    crate::theme::is_line_height,
                     &mut issues,
                 ),
             };
@@ -220,6 +232,20 @@ impl Settings {
         );
         if let Some(mode) = self.appearance.mode {
             write_string(&mut appearance, SettingsField::Mode.key(), mode.token());
+        }
+        if let Some(body_size) = self.appearance.body_size {
+            write_float(
+                &mut appearance,
+                SettingsField::AppearanceBodySize.key(),
+                body_size,
+            );
+        }
+        if let Some(line_height) = self.appearance.line_height {
+            write_float(
+                &mut appearance,
+                SettingsField::AppearanceLineHeight.key(),
+                line_height,
+            );
         }
         push_block(&mut blocks, Section::Appearance, appearance);
         let mut editor = String::new();
@@ -432,6 +458,33 @@ fn read_threshold(table: &Table, issues: &mut Vec<SettingsIssue>) -> Option<u64>
     }
 }
 
+/// 读取用户显式排版数值；整数按数值读取，浮点按冻结范围校验。
+///
+/// 越界、非有限或类型不符时按字段降级：该字段回到跟随主题，并记一条诊断。
+fn read_number(
+    table: &Table,
+    field: SettingsField,
+    valid: fn(f64) -> bool,
+    issues: &mut Vec<SettingsIssue>,
+) -> Option<f64> {
+    let number = match table.get(field.key()) {
+        None => return None,
+        Some(Value::Float(value)) => *value,
+        // TOML 整数可能表示 `16` 这样的字号；转成浮点后再按冻结范围校验。
+        Some(Value::Integer(value)) => *value as f64,
+        Some(_) => {
+            invalid(field, issues);
+            return None;
+        }
+    };
+    if valid(number) {
+        Some(number)
+    } else {
+        invalid(field, issues);
+        None
+    }
+}
+
 fn read_directory(table: &Table, issues: &mut Vec<SettingsIssue>) -> Option<String> {
     let field = SettingsField::ImageDirectory;
     match table.get(field.key()) {
@@ -482,6 +535,17 @@ fn write_bool(out: &mut String, key: &str, value: bool) {
 
 fn write_integer(out: &mut String, key: &str, value: u64) {
     let _ = writeln!(out, "{key} = {value}");
+}
+
+/// 写出有限小数；整数值补小数点，回读时仍是浮点。
+fn write_float(out: &mut String, key: &str, value: f64) {
+    let text = value.to_string();
+    let text = if text.contains('.') || text.contains('e') || text.contains('E') {
+        text
+    } else {
+        format!("{text}.0")
+    };
+    let _ = writeln!(out, "{key} = {text}");
 }
 
 fn write_string(out: &mut String, key: &str, value: &str) {

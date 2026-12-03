@@ -373,14 +373,19 @@ def run(driver, document, png_path):
     driver.call(["hotkey", "--key", "cmd+s"], "保存文档")
     # 保存异步落盘：等磁盘文档变成引用文本再继续，避免关闭时仍在写。
     deadline = time.monotonic() + 10.0
+    expected = REFERENCE_TEXT.encode("utf-8")
+    observed = b""
     saved = False
     while time.monotonic() < deadline:
-        if document.read_bytes() == REFERENCE_TEXT.encode("utf-8"):
+        observed = document.read_bytes()
+        if observed == expected:
             saved = True
             break
         time.sleep(0.3)
     write_json(driver.evidence / "save-wait.json", {
         "saved": saved,
+        "expected": REFERENCE_TEXT,
+        "observed": observed.decode("utf-8", "replace"),
         "note": "Cmd+S 后轮询磁盘文档等于引用文本",
     })
     _assert(saved, "保存后磁盘文档没有变成引用文本")
@@ -502,6 +507,10 @@ def main():
 
     original_clipboard = clipboard_text()
     env = dict(os.environ)
+    # 不将真实用户设置带入默认图片路径与自动保存验收。
+    test_home = fixture_root / "home"
+    test_home.mkdir()
+    env["HOME"] = str(test_home)
     env["ALINE_M2_EVIDENCE_DIR"] = str(evidence)
     env["ALINE_M1_READONLY_EVIDENCE_DIR"] = str(evidence)
     # 应用输出落文件而不是管道：无人读取的管道写满会阻塞应用主线程。
@@ -512,7 +521,7 @@ def main():
     write_json(evidence / "launch.json", {
         "pid": proc.pid,
         "binary": "target/debug/aline",
-        "env": {"ALINE_M2_EVIDENCE_DIR": "<evidence>",
+        "env": {"HOME": "<tmp>", "ALINE_M2_EVIDENCE_DIR": "<evidence>",
                 "ALINE_M1_READONLY_EVIDENCE_DIR": "<evidence>"},
         "note": "不带文档参数启动；证据目录由环境变量显式启用；应用输出写入 app-stdout.txt/app-stderr.txt",
     })
@@ -530,9 +539,9 @@ def main():
                 "保存后磁盘文档等于引用文本",
             ],
             "limits": [
-                "未命名文档插入无生产 UI 入口（应用尚无新建命令），只由文档层测试覆盖",
+                "本驱动只覆盖命名文档，未执行 Cmd+N 后插图及首次保存",
                 "拖放适配器只由单元测试覆盖；真实 Finder 拖拽未自动化",
-                "绝对图片目录设置无设置页入口，只由文档层测试覆盖",
+                "本驱动使用默认相对图片目录，未执行绝对图片目录用例",
             ],
         })
     finally:

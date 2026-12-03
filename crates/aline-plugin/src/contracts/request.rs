@@ -37,7 +37,11 @@ pub struct HostRequest {
     pub request_id: RequestId,
     /// 目标能力。
     pub capability: CapabilityId,
-    /// 发起请求时的插件代次；派发时与当前代次不一致即拒绝。
+    /// 派发时的宿主生命周期代次；派发时与当前代次不一致即拒绝。
+    ///
+    /// 该字段属于派发通道，语义固定为 `Lifecycle::generation()`；带专属
+    /// 代次的任务（如独立图表任务）在采纳前由宿主按任务类型单独校验，
+    /// 不写入本字段。
     pub generation: u64,
     /// 只读输入。
     pub input: RequestInput,

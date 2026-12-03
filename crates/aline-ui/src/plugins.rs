@@ -380,6 +380,17 @@ impl PluginGate {
         })
     }
 
+    /// 任务冻结的插件代次：独立图表任务用图表代次，其余用宿主生命周期代次。
+    ///
+    /// 采纳校验按任务类型取同一代次，与 `begin_bound_task` 的冻结口径一致。
+    fn task_generation(&self, task: &PluginTaskKey) -> u64 {
+        if task.independent_diagram {
+            self.mermaid_generation
+        } else {
+            self.lifecycle.generation()
+        }
+    }
+
     pub(crate) fn validate_task(
         &self,
         task: &PluginTaskKey,
@@ -394,11 +405,7 @@ impl PluginGate {
         if document.version() != task.version {
             return Err(PluginGateError::StaleWorkingVersion);
         }
-        let current_generation = if task.independent_diagram {
-            self.mermaid_generation
-        } else {
-            self.lifecycle.generation()
-        };
+        let current_generation = self.task_generation(task);
         if current_generation != task.plugin_generation {
             return Err(PluginGateError::StalePluginGeneration {
                 expected: task.plugin_generation,
@@ -431,6 +438,9 @@ impl PluginGate {
         input: RequestInput,
     ) -> Result<DispatchOutcome, PluginGateError> {
         self.validate_task(task, document)?;
+        // 请求字段填宿主生命周期代次：`dispatch` 以它与当前 lifecycle 代次比对，
+        // 该字段因此定义在派发通道上。独立图表任务另有专属代次，
+        // 已在 `validate_task` 里按任务类型校验，不写进请求字段。
         let request = HostRequest::new(
             task.request,
             task.capability,

@@ -7,6 +7,7 @@ mod style;
 
 pub(crate) use manifest::valid_theme_id;
 pub use manifest::{ThemeFont, ThemeManifest};
+pub use schema::{is_font_size, is_line_height};
 pub use style::{ThemeStyle, ThemeStyles};
 
 use std::fmt;

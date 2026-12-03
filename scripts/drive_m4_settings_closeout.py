@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 import time
 
+from PIL import Image, ImageOps, ImageStat
+
 from drive_m4_theme_previews import Cua, DriverError, ROOT, SESSION, open_fixture, wait_window
 from evidence_paths import resolve_path, write_json, write_text
 from validation_output import require_validation_path
@@ -85,17 +87,25 @@ def capture(cua, target, fixture, name, actions=()):
         state = cua.json("get_window_state", {**target, **options}, name)
     if not path.is_file():
         raise DriverError(f"{name} 未生成窗口截图")
-    read = subprocess.run(
-        [str(fixture), str(path), "zh-Hans", "en-US"], capture_output=True,
-        text=True, check=True, timeout=20,
-    )
+    with tempfile.TemporaryDirectory(prefix="aline-m4-settings-ocr-") as directory:
+        ocr_path = path
+        with Image.open(path) as screenshot:
+            gray = screenshot.convert("L")
+            if ImageStat.Stat(gray).mean[0] < 128:
+                # 保留原始截图。仅调整识别副本的亮暗，坐标保持一致。
+                ocr_path = Path(directory) / "light-for-ocr.png"
+                ImageOps.invert(gray).save(ocr_path)
+        read = subprocess.run(
+            [str(fixture), str(ocr_path), "zh-Hans", "en-US"], capture_output=True,
+            text=True, check=True, timeout=20,
+        )
     observed = json.loads(read.stdout)
     write_json(cua.evidence / f"{name}.ocr.json", observed)
     return state, observed["regions"]
 
 
 def find_text(regions, content, *, x_range=(0, 1), y_range=(0, 1)):
-    compact = lambda value: "".join(value.lower().split())
+    compact = lambda value: "".join(value.lower().replace("換", "换").split())
     hits = [region for region in regions
             if compact(content) in compact(region["text"])
             and x_range[0] <= region["x"] <= x_range[1]
@@ -127,7 +137,7 @@ def document_settings(cua, target, ocr, document, settings):
     opened = capture(cua, target, ocr, "07-document-open")
     edited = capture(cua, target, ocr, "08-draft", [
         click(opened, "WrapProbeToken"), key("end"),
-        {"tool": "type_text", "args": {"text": "M4SettingsDraft"}},
+        {"tool": "type_text", "args": {"text": "M4SettingsDraft "}},
     ])
     find_text(edited[1], "M4SettingsDraft")
     general = capture(cua, target, ocr, "09-settings-during-edit", [key("cmd", ",")])
@@ -179,6 +189,7 @@ def run(work, evidence):
     document = work / "设置验收.md"
     document.write_bytes(FIXTURE)
     cua = Cua(evidence)
+    cua.call("start_session", {"session": SESSION}, "启动设置验证会话")
     launched = cua.json("launch_app", {"session": SESSION, "name": str(bundle),
                                         "additional_arguments": [str(settings)]}, "启动隔离窗口")
     pid = launched["pid"]
@@ -228,8 +239,9 @@ def main():
     args = parser.parse_args()
     if not args.foreground:
         parser.error("此用例包含前台操作，需要 --foreground")
-    evidence = args.evidence.resolve()
-    require_validation_path(evidence)
+    evidence = require_validation_path(args.evidence)
+    evidence.mkdir(parents=True, exist_ok=False)
+    (evidence / "calls").mkdir()
     with tempfile.TemporaryDirectory(prefix="aline-m4-settings-") as directory:
         run(Path(directory), evidence)
 

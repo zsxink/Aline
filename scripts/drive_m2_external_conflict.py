@@ -206,12 +206,24 @@ def activate_cycle(driver):
                               + result.stderr[-600:])
         time.sleep(0.6 if name == "Finder" else 1.3)
     # 前台核对：激活必须落在被测实例上，否则后续静默检查不会发生。
-    probe = subprocess.run(
-        ["osascript", "-e",
-         'tell application "System Events" to get unix id of first application '
-         'process whose frontmost is true'],
-        text=True, capture_output=True)
-    front = probe.stdout.strip()
+    # 同机其它前台应用会在输出更新时抢回前台，一次置前不足以保证落点；
+    # 未落在本实例时按 pid 重新置前并重试，仍不落点才算失败。
+    front = ""
+    for attempt in range(6):
+        probe = subprocess.run(
+            ["osascript", "-e",
+             'tell application "System Events" to get unix id of first application '
+             'process whose frontmost is true'],
+            text=True, capture_output=True)
+        front = probe.stdout.strip()
+        if front == str(driver.pid):
+            break
+        subprocess.run(
+            ["osascript", "-e",
+             'tell application "System Events" to set frontmost of '
+             f'(first process whose unix id is {driver.pid}) to true'],
+            text=True, capture_output=True)
+        time.sleep(0.4)
     write_text(driver.evidence / "frontmost-after-activation.txt",
                f"expected={driver.pid} actual={front}\n")
     if front != str(driver.pid):

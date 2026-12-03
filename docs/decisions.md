@@ -1477,3 +1477,31 @@ V-07/V-09 的补齐或已知限制收口。本裁决只判 `docs/v1-architecture
 保留的完整验收边界：Windows/Linux/Intel Mac、其他系统版本与不同缩放未测；完整生产插图及 AC-10 全链路归 M4；clean 自动重载与两个历史入口在同次原生组合链中的覆盖、断电/网络卷保证及完整 V-07/V-08 继续留待后续验证。M2 通过与 OpenSpec 归档不使任一 V 项或完整 AC 自动通过，不改变正式 V1 三平台同发、M0 豁免缺口和已确认安全/依赖限制。
 
 **2026-11-23 收尾授权：** 用户要求提交本轮变更、合并至 main，然后删除 `logs` 内验证记录。保留已回填的验收摘要、可复跑脚本/测试及独立输入，不提交原始运行输出；日志路径保留为历史定位，清理后不再视为可读原始证据。该次清理授权覆盖本机 `logs/validation/`，不改变后续验证的产物规则或发布出口。
+
+## 47. 2026-12-03 M4 阶段出口验收（macOS arm64 范围）
+
+用户在 M4 收尾阶段按四项裁决给出出口处置：**按 macOS arm64 范围通过出口并归档**；**本版不发布自带字体导入**；**`==mark==` 背景色不补字段，按已知限制登记**；**出口前只补齐隐藏 staging/隔离目录的清理与独立诊断这一项**（明确不补 `M4Preferences` 快捷键上下文、不补查找面板 `dead_code` 豁免）。按架构 §13 的 M4 出口行与决定 §45 的平台范围复核，M4 在当前 macOS 27.2.1 (26B131) arm64、简体中文界面、已测 backing scale 2 范围验收通过，允许推进 M5；M4 变更同步主规格后归档。
+
+### 出口依据
+
+6.2 的实窗复验分项记录是本轮出口的主要证据（原始产物在 `logs/validation/m4-plugins-and-themes/2026-12-03-task-6.2-native/`，八个原生驱动串行执行，每个驱动独占前台）。逐 AC 覆盖：AC-12、AC-13 覆盖；AC-11、AC-15、AC-20 部分覆盖；AC-10 实窗未覆盖；AC-14 本轮未重做窗口导出（沿用 4.4 的 25/25 回读）；AC-19 沿用 3.3 取证。分项数字以产物内的 report/result 为准：`highlight_table-round4` 24 项检查中 23 项通过，唯一失败项「表格矩形可定位」属取证脚本限制（无障碍树未暴露表格矩形），表格段由独立进程复测 8/8 通过；`theme_install-round9` 的 `theme-import-results.json` 与 `settings_closeout` 的 `settings-results.json` 均为 `passed: true`；`code_controls-round2` 三项为 true；`inline_math-round2` 5/5；`list_rows-round2` 的 `opened`/`source_unchanged` 为 true；`body_media-round2` 由九份分项产物逐份取证；`image_insert-round2` 与 `image_preview` 的 `status` 均为「通过」。
+
+**M4 通过与 OpenSpec 归档不使任一 V 项整项通过**：V-01～V-09 均未整项完成，V-04/V-06 尤其只完成分项；剩余量见 `docs/v1-validation-plan.md`。本轮同时不追认 AC-10 的实窗覆盖，也不把「未命名插图」「首次保存」「另存为」路径算作实窗通过。
+
+### 出口前补齐的一项
+
+`docs/theme-package-spec.md:303` 要求崩溃或注册表拒绝遗留的隐藏 staging/隔离目录在重启时先清理再扫描，清理失败独立返回诊断并标记不可发现。实现落在 `crates/aline-ui/src/theme_import/`：启动扫描在排他锁证明没有安装事务在途时，先按目录句柄递归删除保留命名空间（`.aline-theme-`）里的遗留条目；删除不跟随符号链接、只解除链接自身、删除前复核条目身份，并受条目数与 2 秒预算限制；清理失败登记为独立诊断 `ThemeDirectoryStatus::CleanupFailed`（诊断类别 `Cleanup`，状态「清理失败」），中英双语 catalog 同步新增 `category_cleanup`/`status_cleanup`/`fact_cleanup`/`fix_cleanup`。隔离区仍永不算主题，原主题与当前文档不受影响。回归覆盖保留条目在扫描可见主题前被清理、符号链接目标不受影响、目录不可写时登记独立诊断、别名链接不被清理且仍触发容量错误。
+
+### 保留的已知限制与未测边界
+
+自带字体主题包本版不发布：生产 ZIP 仍在发布前明确失败并保留原主题与当前文档，符合 `docs/theme-package-spec.md:261` 的失败保全要求；按包绑定、撤回与验真的后端能力缺口原样登记。`==mark==` 背景色仍取固定 token，是本版已知限制，补该字段要改封闭字段集、内置主题资源与受保护根完整性核对，属产品决定。快捷键列表未收录 `M4Preferences` 上下文、查找面板焦点迁移仍带 `#[expect(dead_code)]` 豁免、侧栏与位置标题只随滚轮事件同步、设置持久化只在 macOS arm64 取证——四项按用户裁决原样登记，不在本轮闭合。事务式安装的真实窗口端到端（拒绝覆盖、注册表拒绝后的隔离、磁盘替换删除后的显式重选）仍只有无头回归与合法 ZIP 安装取证。
+
+公共 API 变化：`AppearanceOverrides`、`Settings`、`EffectiveAppearance`、`EffectiveSettings`、`SettingsLoad` 因新增 `f64` 字段失去 `Eq` 派生，`AppearanceOverrides`/`EffectiveAppearance` 新增 `body_size`/`line_height`，`SettingsField` 新增 `AppearanceBodySize`/`AppearanceLineHeight`。该变化不进入 M0 公共 API 门禁的边界（门禁只编译 `aline-buffer`/`aline-markdown`/`aline-source`）。
+
+CodeGraph 索引状态：`codegraph sync` 报「无文件变更」，`codegraph_explore` 读回的源码与磁盘一致；索引由较早版本引擎建立，本轮未做全量重建 `codegraph index`。
+
+M5 交接依赖：共用标签栏、文件树与多窗路径回归（`plugin-ui-coverage.md` 六项）、V-08 的文件树拖拽/跨卷/外部拖放/回收站/多窗口路径，以及跨平台验证依赖。
+
+**范围限制：** Windows/Linux/Intel Mac、其他系统版本与不同缩放未测；正式 V1 仍是三平台同发目标，当前开发验收仅限 macOS。M4 的通过不改变正式发布出口，也不改变已确认的安全/依赖限制。
+
+**文档索引同步：** 出口与归档同时把 `AGENTS.md` 的当前状态、`docs/development-process.md` 的阶段序列与 W 轨状态、`docs/v1-architecture.md` §13 的 M4 行补写为 M4 已出口并归档，与 `docs/README.md`、验证计划和本决定保持一致。这些是现状索引的补写，不改写既往阶段的记录。

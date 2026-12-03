@@ -34,9 +34,13 @@ const ASSETS: &str = "assets";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::native_window) enum HtmlPublishError {
     Cancelled,
+    OverwriteDeclined,
     TargetConflict,
     Image,
     Budget,
+    PermissionDenied,
+    DiskFull,
+    ParseFailed,
     Io,
     PublicationUncertain,
 }
@@ -45,11 +49,25 @@ impl HtmlPublishError {
     pub(in crate::native_window) const fn message_key(self) -> &'static str {
         match self {
             Self::Cancelled => "export.cancelled",
+            Self::OverwriteDeclined => "export.overwrite_declined",
             Self::TargetConflict => "export.target_conflict",
             Self::Image => "export.image_unavailable",
             Self::Budget => "export.budget",
+            Self::PermissionDenied => "export.permission_denied",
+            Self::DiskFull => "export.disk_full",
+            Self::ParseFailed => "export.parse_failed",
             Self::Io => "export.failed",
             Self::PublicationUncertain => "export.publication_uncertain",
+        }
+    }
+
+    pub(super) fn from_io(kind: std::io::ErrorKind) -> Self {
+        match kind {
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+                Self::PermissionDenied
+            }
+            std::io::ErrorKind::StorageFull => Self::DiskFull,
+            _ => Self::Io,
         }
     }
 }
@@ -350,11 +368,11 @@ fn check_cancel(cancellation: &Cancellation) -> Result<(), HtmlPublishError> {
     }
 }
 
-fn file_error(error: FsError) -> HtmlPublishError {
-    if matches!(error, FsError::AlreadyExists) {
-        HtmlPublishError::TargetConflict
-    } else {
-        HtmlPublishError::Io
+pub(super) fn file_error(error: FsError) -> HtmlPublishError {
+    match error {
+        FsError::AlreadyExists => HtmlPublishError::TargetConflict,
+        FsError::Io { kind, .. } => HtmlPublishError::from_io(kind),
+        _ => HtmlPublishError::Io,
     }
 }
 

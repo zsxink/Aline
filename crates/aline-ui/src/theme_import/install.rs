@@ -1,15 +1,16 @@
 //! 在私有准备目录中写完主题，再用目录句柄原子发布。
 
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::fd::OwnedFd;
 use rustix::fs::{
-    AtFlags, CWD, Dir, FlockOperation, Mode, OFlags, RenameFlags, Stat, flock, fstat, fsync,
-    mkdirat, openat, renameat_with, statat, unlinkat,
+    AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat, flock, fstat,
+    fsync, mkdirat, openat, renameat_with, statat, unlinkat,
 };
 use rustix::io::Errno;
 
@@ -24,6 +25,9 @@ pub(super) const DIRECTORY: OFlags = OFlags::RDONLY
 const PRIVATE_DIR: Mode = Mode::RUSR.union(Mode::WUSR).union(Mode::XUSR);
 const PRIVATE_FILE: Mode = Mode::RUSR.union(Mode::WUSR);
 const PENDING_MARKER: &str = ".aline-install-pending";
+const STAGE_PREFIX: &str = ".aline-theme-";
+const CLEANUP_ENTRY_LIMIT: usize = 512;
+const CLEANUP_TIME_LIMIT: Duration = Duration::from_secs(2);
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
 /// 主题目录发布的结果。
@@ -342,9 +346,124 @@ pub(super) fn stage_name() -> Result<String, ThemeInstallError> {
         .as_nanos();
     let sequence = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
     Ok(format!(
-        ".aline-theme-{}-{time:x}-{sequence}",
+        "{STAGE_PREFIX}{}-{time:x}-{sequence}",
         std::process::id()
     ))
+}
+
+pub(super) fn is_retained_stage(parent: &OwnedFd, parent_info: &Stat, name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix(STAGE_PREFIX) else {
+        return false;
+    };
+    let mut fields = suffix.split('-');
+    let (Some(pid), Some(time), Some(sequence), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    if pid.parse::<u32>().is_err()
+        || !pid.bytes().all(|byte| byte.is_ascii_digit())
+        || u128::from_str_radix(time, 16).is_err()
+        || !time.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || sequence.parse::<u64>().is_err()
+        || !sequence.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
+    // 历史目录没有可用于安全删除的所有权记录，只识别保留命名空间内的私有条目。
+    statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|metadata| {
+        metadata.st_uid == parent_info.st_uid
+            && !Mode::from_raw_mode(metadata.st_mode).intersects(Mode::RWXG | Mode::RWXO)
+            && match FileType::from_raw_mode(metadata.st_mode) {
+                FileType::Directory => true,
+                FileType::RegularFile => metadata.st_nlink == 1,
+                _ => false,
+            }
+    })
+}
+
+/// 清理保留条目的失败原因。
+#[derive(Clone, Copy, Debug)]
+pub(super) enum CleanupError {
+    /// 磁盘操作失败。
+    Disk,
+    /// 超过本次清理的条目或耗时预算。
+    Budget,
+}
+
+/// 单次清理的条目数与耗时预算。
+///
+/// 预算用尽即停止清理；已删除的部分保留，下次扫描继续处理剩余条目。
+pub(super) struct CleanupBudget {
+    entries: usize,
+    deadline: Instant,
+}
+
+impl CleanupBudget {
+    /// 开始一次受限清理。
+    pub(super) fn new() -> Self {
+        Self {
+            entries: 0,
+            deadline: Instant::now() + CLEANUP_TIME_LIMIT,
+        }
+    }
+
+    /// 记一次访问；超限时给出预算不足。
+    fn take(&mut self) -> Result<(), CleanupError> {
+        self.entries += 1;
+        if self.entries > CLEANUP_ENTRY_LIMIT || Instant::now() >= self.deadline {
+            Err(CleanupError::Budget)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// 递归删除保留的暂存或隔离条目。
+///
+/// 只按目录句柄相对删除，不跟随符号链接：链接只解除自身，不触碰目标。
+pub(super) fn remove_retained_stage(
+    parent: &OwnedFd,
+    name: &str,
+    budget: &mut CleanupBudget,
+) -> Result<(), CleanupError> {
+    let name = CString::new(name).map_err(|_| CleanupError::Budget)?;
+    remove_entry(parent, &name, budget)
+}
+
+fn remove_entry(
+    parent: &OwnedFd,
+    name: &CStr,
+    budget: &mut CleanupBudget,
+) -> Result<(), CleanupError> {
+    budget.take()?;
+    let observed =
+        statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| CleanupError::Disk)?;
+    if FileType::from_raw_mode(observed.st_mode) == FileType::Directory {
+        // 重新打开并复核身份，避免删掉被替换后的同名路径。
+        let directory =
+            openat(parent, name, DIRECTORY, Mode::empty()).map_err(|_| CleanupError::Disk)?;
+        let current = fstat(&directory).map_err(|_| CleanupError::Disk)?;
+        if !same_identity(&observed, &current) {
+            return Err(CleanupError::Disk);
+        }
+        remove_children(&directory, budget)?;
+        unlinkat(parent, name, AtFlags::REMOVEDIR).map_err(|_| CleanupError::Disk)
+    } else {
+        unlinkat(parent, name, AtFlags::empty()).map_err(|_| CleanupError::Disk)
+    }
+}
+
+fn remove_children(directory: &OwnedFd, budget: &mut CleanupBudget) -> Result<(), CleanupError> {
+    for entry in Dir::read_from(directory).map_err(|_| CleanupError::Disk)? {
+        let entry = entry.map_err(|_| CleanupError::Disk)?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        remove_entry(directory, name, budget)?;
+    }
+    Ok(())
 }
 
 struct Staging<'a> {
@@ -479,7 +598,7 @@ fn matching_entry_count(directory: &OwnedFd, expected: usize) -> bool {
 mod tests {
     use std::{
         fs,
-        os::unix::fs::{DirBuilderExt, symlink},
+        os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
         path::PathBuf,
         sync::{Arc, atomic::AtomicUsize},
     };
@@ -552,14 +671,38 @@ mod tests {
         );
 
         let pending = candidate()?;
+        let concurrent_scan_ok = std::sync::atomic::AtomicBool::new(false);
         let unwound = std::panic::catch_unwind(|| {
             let _ = pending.publish_without_fonts::<()>(
                 &root.0,
                 || false,
-                |_| std::panic::resume_unwind(Box::new("注册表准备中断")),
+                |_| {
+                    let renderer = SvgRenderer::new(Arc::new(()));
+                    let during_install = super::super::scan_theme_directory(
+                        &root.0,
+                        1,
+                        &renderer,
+                        |_| aline_app_core::theme::ThemeOrigin::Installed,
+                        || false,
+                    );
+                    let valid = during_install.is_ok_and(|entries| {
+                        entries.len() == 1
+                            && matches!(
+                                entries.get(id),
+                                Some(super::super::ThemeDirectoryStatus::Rejected(
+                                    super::super::ThemeDiscoveryError::Disk(ThemeInstallError::Io(
+                                        io::ErrorKind::WouldBlock
+                                    ))
+                                ))
+                            )
+                    });
+                    concurrent_scan_ok.store(valid, Ordering::Relaxed);
+                    std::panic::resume_unwind(Box::new("注册表准备中断"));
+                },
             );
         });
         assert!(unwound.is_err());
+        assert!(concurrent_scan_ok.load(Ordering::Relaxed));
         assert_eq!(theme_install_pending(&root.0, id), Ok(true));
         assert!(matches!(
             read(),
@@ -570,7 +713,8 @@ mod tests {
             Some(super::super::ThemeDirectoryStatus::Quarantined)
         ));
         assert!(!root.0.join(id).exists());
-        assert_eq!(fs::read_dir(&root.0)?.count(), 2);
+        // 上次失败发布遗留的隐藏条目已在扫描前清理，只剩本次隔离产生的条目。
+        assert_eq!(fs::read_dir(&root.0)?.count(), 1);
 
         assert_eq!(
             candidate()?.publish_without_fonts(
@@ -589,9 +733,36 @@ mod tests {
         assert_eq!(loaded.manifest().id(), id);
         assert_eq!(files.len(), 7);
 
+        let entries = scan(1)?;
+        // 隐藏条目已被清理，不再作为隔离条目出现在结果里。
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(
+            entries.get(id),
+            Some(super::super::ThemeDirectoryStatus::Available(_))
+        ));
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|(name, status)| {
+                    name.starts_with(STAGE_PREFIX)
+                        && matches!(status, super::super::ThemeDirectoryStatus::Quarantined)
+                })
+                .count(),
+            0
+        );
+        // 精确命名但不是私有普通条目的对象不能藏过扫描计数，也不能被清理。
+        let alias = root
+            .0
+            .join(stage_name().map_err(|error| format!("{error:?}"))?);
+        symlink(id, &alias)?;
+        assert!(scan(1).is_err());
+        assert!(fs::symlink_metadata(&alias)?.is_symlink());
+        fs::remove_file(alias)?;
+        assert_eq!(fs::read_dir(&root.0)?.count(), 1);
+
         fs::create_dir(root.0.join("damaged-theme"))?;
         assert!(scan(0).is_err());
-        let entries = scan(16)?;
+        let entries = scan(2)?;
         assert_eq!(entries.len(), 2);
         assert!(matches!(
             entries.get(id),
@@ -639,7 +810,7 @@ mod tests {
         assert!(matches!(
             read(),
             Err(super::super::ThemeDiscoveryError::Invalid(
-                super::super::ThemeImportError::Resources
+                super::super::ThemeImportError::Resources { .. }
             ))
         ));
         Ok(())
@@ -732,6 +903,89 @@ mod tests {
         );
         assert!(target.join("previews/dark.png").is_file());
         assert_eq!(fs::read_dir(&root.0)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_stage_is_cleaned_before_discovery() -> Result<(), Box<dyn std::error::Error>> {
+        let parent = fs::canonicalize(std::env::temp_dir())?;
+        let root = TestRoot(parent.join(format!(
+            "aline-theme-cleanup-{}-{}",
+            std::process::id(),
+            NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::DirBuilder::new().mode(0o700).create(&root.0)?;
+        let renderer = SvgRenderer::new(Arc::new(()));
+
+        // 保留命名空间里的隐藏条目：内含子目录、文件与指向目录外的符号链接。
+        let stage = root
+            .0
+            .join(stage_name().map_err(|error| format!("{error:?}"))?);
+        fs::DirBuilder::new().mode(0o700).create(&stage)?;
+        fs::create_dir(stage.join("previews"))?;
+        fs::write(stage.join("previews/dark.png"), b"png")?;
+        let outside = parent.join(format!(
+            "aline-theme-outside-{}-{}",
+            std::process::id(),
+            NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&outside, b"keep")?;
+        symlink(&outside, stage.join("link"))?;
+
+        let entries = super::super::scan_theme_directory(
+            &root.0,
+            16,
+            &renderer,
+            |_| aline_app_core::theme::ThemeOrigin::Installed,
+            || false,
+        )
+        .map_err(|error| format!("{error:?}"))?;
+
+        assert!(!stage.exists(), "保留条目应在扫描可见主题前清理");
+        assert_eq!(fs::read(&outside)?, b"keep", "符号链接目标不受清理影响");
+        fs::remove_file(&outside)?;
+        assert!(entries.is_empty(), "隐藏条目不算主题，也不产生诊断");
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_failure_is_reported_on_its_own() -> Result<(), Box<dyn std::error::Error>> {
+        let parent = fs::canonicalize(std::env::temp_dir())?;
+        let root = TestRoot(parent.join(format!(
+            "aline-theme-cleanup-fail-{}-{}",
+            std::process::id(),
+            NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::DirBuilder::new().mode(0o700).create(&root.0)?;
+        let renderer = SvgRenderer::new(Arc::new(()));
+
+        let name = stage_name().map_err(|error| format!("{error:?}"))?;
+        let stage = root.0.join(&name);
+        fs::DirBuilder::new().mode(0o700).create(&stage)?;
+        fs::write(stage.join("theme.json"), b"{}")?;
+
+        // 目录不可写时删除失败，清理结果按实际状态断言。
+        let original = fs::metadata(&root.0)?.permissions();
+        fs::set_permissions(&root.0, fs::Permissions::from_mode(0o500))?;
+        let entries = super::super::scan_theme_directory(
+            &root.0,
+            16,
+            &renderer,
+            |_| aline_app_core::theme::ThemeOrigin::Installed,
+            || false,
+        )
+        .map_err(|error| format!("{error:?}"))?;
+        fs::set_permissions(&root.0, original)?;
+
+        if stage.exists() {
+            assert!(matches!(
+                entries.get(&name),
+                Some(super::super::ThemeDirectoryStatus::CleanupFailed)
+            ));
+        } else {
+            // 以特权运行时清理仍然成功，此时不留下诊断。
+            assert!(!entries.contains_key(&name));
+        }
         Ok(())
     }
 }

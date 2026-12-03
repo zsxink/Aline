@@ -45,6 +45,7 @@ from drive_m2_external_conflict import (  # noqa: E402  复用实例检查
     activate_cycle,
     check_single_instance,
 )
+from m4_open_cua import cua_for, open_document  # noqa: E402  面板打开走 cua-driver
 from evidence_paths import write_json, write_text  # noqa: E402
 from validation_output import require_validation_path  # noqa: E402
 
@@ -415,7 +416,7 @@ def run(driver, document, log):
     # 打开面板的「前往文件夹」走 System Events 键盘事件，必须先让本实例前台。
     activate_cycle(driver)
     time.sleep(0.8)
-    driver.open_document(document)
+    open_document(cua_for(driver), driver.pid, document)
     snapshot = driver.snapshot()
     scale, _ = window_scale(driver, capture(driver, "打开夹具后截图"))
     tree_before = driver.tree_text(snapshot)

@@ -10,11 +10,14 @@ use aline_app_core::theme::{ThemeOrigin, ThemePackage};
 use aline_plugin::theme_archive::ThemePaths;
 use gpui::SvgRenderer;
 use rustix::fd::OwnedFd;
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, openat, statat};
+use rustix::fs::{
+    AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat, flock, fstat, fsync, openat, statat,
+};
 
 use super::install::{
-    DIRECTORY, ThemeInstallError, ThemeRecoveryOutcome, has_pending_marker, io_error,
-    open_candidate, open_root, quarantine_pending_theme, same_child, same_identity, same_root,
+    CleanupBudget, DIRECTORY, ThemeInstallError, ThemeRecoveryOutcome, has_pending_marker,
+    io_error, is_retained_stage, open_candidate, open_root, quarantine_pending_theme,
+    remove_retained_stage, same_child, same_identity, same_root,
 };
 use super::{MIB, TIME_LIMIT, ThemeImportError, theme_path_key, validate_files};
 
@@ -89,14 +92,19 @@ pub enum ThemeDirectoryStatus {
     Available(Box<ThemePackage>),
     /// 主题通过资源校验，尚需准备随包字体。
     FontPreparationRequired(Box<ThemePackage>),
-    /// 未结算的安装已隔离。
+    /// 未结算的安装已隔离，或发现已保留的隔离条目。
     Quarantined,
+    /// 保留的隐藏条目无法清理。其他主题仍可独立通过。
+    CleanupFailed,
     /// 此条目无法使用。其他主题仍可独立通过。
     Rejected(ThemeDiscoveryError),
 }
 
 /// 枚举磁盘主题并整体返回候选表。根不可读、扫描取消或超过根扫描容量时返回错误，
-/// 调用方应保留上一代注册表。关闭文件后仅保留配置，应用主题时须重新读取资源。
+/// 调用方应保留上一代注册表。私有准备和隔离条目受扫描时间及取消约束，
+/// 不占用可用主题扫描容量。扫描可见主题前先清理上次遗留的隐藏条目；
+/// 清理失败只登记独立诊断，不影响其他主题。关闭文件后仅保留配置，
+/// 应用主题时须重新读取资源。
 pub fn scan_theme_directory(
     root: &Path,
     max_entries: usize,
@@ -105,6 +113,7 @@ pub fn scan_theme_directory(
     cancelled: impl Fn() -> bool,
 ) -> Result<BTreeMap<String, ThemeDirectoryStatus>, ThemeDiscoveryError> {
     let parent = open_root(root).map_err(ThemeDiscoveryError::Disk)?;
+    let parent_info = fstat(&parent).map_err(disk_error)?;
     let started = Instant::now();
     let check = || {
         if cancelled() {
@@ -117,11 +126,18 @@ pub fn scan_theme_directory(
     };
     let mut names = Vec::new();
     let mut visited = 0;
+    let mut retained_stages: Vec<String> = Vec::new();
     for entry in Dir::read_from(&parent).map_err(disk_error)? {
         check()?;
         let entry = entry.map_err(disk_error)?;
         let name = entry.file_name();
         if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        if let Ok(name) = name.to_str()
+            && is_retained_stage(&parent, &parent_info, name)
+        {
+            retained_stages.push(name.to_owned());
             continue;
         }
         if visited >= max_entries {
@@ -135,6 +151,34 @@ pub fn scan_theme_directory(
         }
     }
     let mut statuses = BTreeMap::new();
+    if !retained_stages.is_empty() {
+        // 排他锁证明没有安装事务在途，此时才允许清理上次遗留的隐藏条目。
+        if flock(&parent, FlockOperation::NonBlockingLockExclusive).is_ok() {
+            let mut budget = CleanupBudget::new();
+            for name in &retained_stages {
+                // 枚举与删除之间须重新确认条目仍是可清理的私有条目。
+                if !is_retained_stage(&parent, &parent_info, name) {
+                    continue;
+                }
+                if remove_retained_stage(&parent, name, &mut budget).is_err() {
+                    statuses.insert(name.clone(), ThemeDirectoryStatus::CleanupFailed);
+                }
+            }
+            let _ = fsync(&parent);
+            let _ = flock(&parent, FlockOperation::Unlock);
+        } else if flock(&parent, FlockOperation::NonBlockingLockShared).is_ok() {
+            // 仍有安装事务在途，本轮不清理，只报告保留条目。
+            let names = retained_stages
+                .iter()
+                .filter(|name| is_retained_stage(&parent, &parent_info, name))
+                .cloned()
+                .collect::<Vec<_>>();
+            let _ = flock(&parent, FlockOperation::Unlock);
+            for name in names {
+                statuses.insert(name, ThemeDirectoryStatus::Quarantined);
+            }
+        }
+    }
     for name in names {
         check()?;
         let result =
@@ -189,7 +233,7 @@ where
             let name = entry
                 .file_name()
                 .to_str()
-                .map_err(|_| invalid_resources())?;
+                .map_err(|_| invalid_resources(""))?;
             if matches!(name, "." | "..") {
                 continue;
             }
@@ -214,7 +258,7 @@ where
                 self.record(&path, false)?;
                 self.read_file(directory, name, path, &observed)?;
             } else {
-                return Err(invalid_resources());
+                return Err(invalid_resources(&path));
             }
             if !unchanged(
                 &observed,
@@ -297,8 +341,11 @@ fn disk_error(error: rustix::io::Errno) -> ThemeDiscoveryError {
     ThemeDiscoveryError::Disk(io_error(error))
 }
 
-fn invalid_resources() -> ThemeDiscoveryError {
-    ThemeDiscoveryError::Invalid(ThemeImportError::Resources)
+/// 资源集合不合约定；`path` 是包内相对路径，空路径表示位置不可用。
+fn invalid_resources(path: &str) -> ThemeDiscoveryError {
+    ThemeDiscoveryError::Invalid(ThemeImportError::Resources {
+        path: path.to_owned(),
+    })
 }
 
 fn budget() -> ThemeDiscoveryError {

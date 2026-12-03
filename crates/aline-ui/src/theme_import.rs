@@ -4,6 +4,7 @@
 mod builtin_copy;
 #[cfg(target_os = "macos")]
 pub(crate) use builtin_copy::ensure_builtin_copy;
+pub mod diagnostic;
 #[cfg(target_os = "macos")]
 mod discovery;
 mod font;
@@ -62,15 +63,39 @@ pub enum ThemeImportError {
     /// 主题配置字段或包身份不合法。
     Configuration(ThemeError),
     /// 包根、文件集合或资源引用不相符。
-    Resources,
+    Resources {
+        /// 包内相对路径。
+        path: String,
+    },
     /// 预览不是可完整解码的静态 PNG。
-    Preview,
+    Preview {
+        /// 包内相对路径。
+        path: String,
+    },
     /// 字体格式或授权文件无效。
-    Font,
+    Font {
+        /// 包内相对路径。
+        path: String,
+    },
     /// 主题候选超过容量或耗时上限。
     Budget,
     /// 调用方取消校验。
     Cancelled,
+}
+
+impl ThemeImportError {
+    /// 为尚无位置的失败补上包内相对路径。
+    ///
+    /// 路径只来自包内结构，不含宿主绝对路径。
+    pub fn with_path(self, path: impl Into<String>) -> Self {
+        let path = path.into();
+        match self {
+            Self::Resources { .. } => Self::Resources { path },
+            Self::Preview { .. } => Self::Preview { path },
+            Self::Font { .. } => Self::Font { path },
+            other => other,
+        }
+    }
 }
 
 /// 已核对的主题归档，尚未激活字体或发布到磁盘。
@@ -134,7 +159,9 @@ fn validate_files(
         files
             .get(path)
             .map(Vec::as_slice)
-            .ok_or(ThemeImportError::Resources)
+            .ok_or_else(|| ThemeImportError::Resources {
+                path: path.to_owned(),
+            })
     };
     let package = ThemePackage::parse(
         ThemeDocuments {
@@ -147,8 +174,12 @@ fn validate_files(
     )
     .map_err(ThemeImportError::Configuration)?;
     let manifest = package.manifest();
-    if root_name.is_some_and(|root| root != manifest.id()) {
-        return Err(ThemeImportError::Resources);
+    if let Some(root) = root_name
+        && root != manifest.id()
+    {
+        return Err(ThemeImportError::Resources {
+            path: root.to_owned(),
+        });
     }
     let mut declared = BTreeSet::from([
         "theme.json",
@@ -163,41 +194,66 @@ fn validate_files(
         declared.insert(font.path());
         declared.insert(font.license_file());
     }
-    if !files.keys().map(String::as_str).eq(declared) {
-        return Err(ThemeImportError::Resources);
+    if !files
+        .keys()
+        .map(String::as_str)
+        .eq(declared.iter().copied())
+    {
+        return Err(ThemeImportError::Resources {
+            path: unmatched_path(files, &declared),
+        });
     }
     font::validate_fonts(manifest.fonts(), resource, check)?;
     let mut preview_total = 0;
     for mode in ThemeMode::ALL {
         check()?;
-        let preview = resource(manifest.preview(mode))?;
+        let path = manifest.preview(mode);
+        let preview = resource(path)?;
         preview_total += preview.len();
         if preview_total > 24 * MIB {
             return Err(ThemeImportError::Budget);
         }
-        decode_theme_preview(preview, renderer)?;
+        decode_theme_preview(preview, path, renderer).map_err(|error| error.with_path(path))?;
     }
     check()?;
     Ok(package)
 }
 
+/// 找出文件集合与清单声明的第一处差异，供诊断定位到包内相对路径。
+fn unmatched_path(files: &BTreeMap<String, Vec<u8>>, declared: &BTreeSet<&str>) -> String {
+    for path in declared {
+        if !files.contains_key(*path) {
+            return (*path).to_owned();
+        }
+    }
+    files
+        .keys()
+        .find(|path| !declared.contains(path.as_str()))
+        .cloned()
+        .unwrap_or_default()
+}
+
 pub(crate) fn decode_theme_preview(
     bytes: &[u8],
+    path: &str,
     renderer: &SvgRenderer,
 ) -> Result<Arc<RenderImage>, ThemeImportError> {
-    let info = probe_image(bytes, PREVIEW_LIMIT).map_err(|_| ThemeImportError::Preview)?;
+    let preview = || ThemeImportError::Preview {
+        path: path.to_owned(),
+    };
+    let info = probe_image(bytes, PREVIEW_LIMIT).map_err(|_| preview())?;
     if info.format != MediaFormat::Png || !static_png(bytes) {
-        return Err(ThemeImportError::Preview);
+        return Err(preview());
     }
     let start = Instant::now();
     let image = Image::from_bytes(ImageFormat::Png, bytes.to_vec())
         .to_image_data(renderer.clone())
-        .map_err(|_| ThemeImportError::Preview)?;
+        .map_err(|_| preview())?;
     if start.elapsed() >= DECODE_LIMIT {
         return Err(ThemeImportError::Budget);
     }
     if image.frame_count() != 1 {
-        return Err(ThemeImportError::Preview);
+        return Err(preview());
     }
     Ok(image)
 }
@@ -297,7 +353,7 @@ mod tests {
         }
         assert!(matches!(
             super::ThemeImportCandidate::validate(&missing, &renderer, || false),
-            Err(ThemeImportError::Resources)
+            Err(ThemeImportError::Resources { .. })
         ));
         Ok(())
     }
@@ -306,7 +362,8 @@ mod tests {
     fn preview_requires_a_complete_static_png() -> Result<(), &'static str> {
         let png = include_bytes!("../../../scripts/fixtures/m4-export/sample.png");
         let renderer = SvgRenderer::new(Arc::new(()));
-        decode_theme_preview(png, &renderer).map_err(|_| "静态样本解码失败")?;
+        decode_theme_preview(png, "previews/light.png", &renderer)
+            .map_err(|_| "静态样本解码失败")?;
 
         let (signature, chunks) = png.split_at(8);
         let animated = [
@@ -318,8 +375,8 @@ mod tests {
         let trailing = [&png[..], b"trailing"].concat();
         for malformed in [&png[..png.len() - 1], &animated, &trailing, b"GIF89a"] {
             assert!(matches!(
-                decode_theme_preview(malformed, &renderer),
-                Err(ThemeImportError::Preview)
+                decode_theme_preview(malformed, "previews/light.png", &renderer),
+                Err(ThemeImportError::Preview { .. })
             ));
         }
         Ok(())

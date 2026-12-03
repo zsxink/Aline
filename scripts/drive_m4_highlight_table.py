@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from drive_m2_editable_window import DriverError, ROOT, WindowDriver  # noqa: E402
 from drive_m2_external_conflict import check_single_instance  # noqa: E402
 from drive_m4_body_media import capture, latest_shot, near, window_scale  # noqa: E402
+from m4_open_cua import cua_for, open_document  # noqa: E402
 from evidence_paths import write_json, write_text  # noqa: E402
 from validation_output import require_validation_path  # noqa: E402
 
@@ -163,21 +164,80 @@ class ForegroundWindowDriver(WindowDriver):
     def activate(self):
         self.foreground_key("press-key", "escape", "激活测试窗口")
 
+    def focus_process(self, note="置前本实例"):
+        """按 pid 把本实例置为前台应用。
+
+        同机的其它前台应用会在输出更新时重新抢回前台，一次激活不足以支撑
+        后续按键：投递按键前先按 pid 置前，再由前台核对确认落点。
+        """
+        script = ('tell application "System Events" to set frontmost of '
+                  f'(first process whose unix id is {self.pid}) to true')
+        result = subprocess.run(["osascript", "-e", script], text=True,
+                                capture_output=True, timeout=20.0)
+        write_json(self.evidence / "focus-attempts.json", {
+            "pid": self.pid,
+            "last_exit_code": result.returncode,
+            "last_note": note,
+            "note": "System Events 按 pid 置前；退出码非 0 表示置前未生效",
+        })
+        return result.returncode == 0
+
     def foreground_key(self, action, key, note):
-        window_id = (self.snapshot().get("window") or {}).get("id")
-        target = ["--window-id", str(window_id)] if window_id is not None else []
-        return self.call([action, "--key", key, "--restore-window", *target], note)
+        """把按键交给当前聚焦的应用窗口。
+
+        Orca 的 `--restore-window` 与 `--window-id` 同时给出时，会按目标窗口
+        自身的聚焦状态自检；正文窗口之外的打开面板拿不到这个状态，Orca 于是
+        判定窗口未聚焦而拒绝投递（本机实测：只给 `--restore-window` 或只给
+        `--window-id` 都能投递，两者同时给出必然失败）。因此只让 Orca 置前
+        应用，由应用自身把按键交给当前聚焦的窗口。
+        """
+        self.focus_process(note)
+        return self.call([action, "--key", key, "--restore-window"], note)
 
     def osascript(self, script, note):
+        """面板按键：先把面板提为 key window，再由 System Events 投递。
+
+        打开面板是系统面板服务的前面板窗口，不是应用的 key window，System
+        Events 的按键只发给 key window：不提前面板时「前往文件夹」等按键
+        落到主窗口，面板弹层不会出现。提前用 AXRaise 动作，面板关闭后
+        该动作会失败，属预期。
+        """
         keys = {
-            'keystroke "g" using {command down, shift down}': ("hotkey", "cmd+shift+g"),
-            "key code 36": ("press-key", "enter"),
-            "key code 53": ("press-key", "escape"),
+            'keystroke "g" using {command down, shift down}':
+                'keystroke "g" using {command down, shift down}',
+            "key code 36": "key code 36",
+            "key code 53": "key code 53",
         }
         if script not in keys:
             raise DriverError("测试未登记此面板按键")
-        action, key = keys[script]
-        return self.foreground_key(action, key, note)
+        self.raise_panel(note)
+        self.serial += 1
+        started = time.time_ns()
+        result = subprocess.run(
+            ["osascript", "-e", 'tell application "System Events" to ' + keys[script]],
+            text=True, capture_output=True, timeout=60.0)
+        write_json(self.evidence / f"step-{self.serial:03d}.command.json", {
+            "argv": ["osascript", "-e", "<System Events: " + note + ">"],
+            "note": note, "exit_code": result.returncode,
+            "started_epoch_ns": started, "finished_epoch_ns": time.time_ns()})
+        if result.returncode != 0:
+            raise DriverError(note + "失败：" + result.stderr[-600:])
+        return result
+
+    def raise_panel(self, note="把文件面板提为 key window"):
+        """用 AXRaise 把名为 Open 的面板窗口提为 key window。"""
+        self.serial += 1
+        started = time.time_ns()
+        script = ('tell application "System Events" to tell process "aline" '
+                  'to perform action "AXRaise" of window "Open"')
+        result = subprocess.run(["osascript", "-e", script], text=True,
+                                capture_output=True, timeout=30.0)
+        write_json(self.evidence / f"step-{self.serial:03d}.command.json", {
+            "argv": ["osascript", "-e", "<System Events: AXRaise Open>"],
+            "note": note, "exit_code": result.returncode,
+            "started_epoch_ns": started, "finished_epoch_ns": time.time_ns()})
+        time.sleep(0.3)
+        return result.returncode == 0
 
 
 class App:
@@ -450,7 +510,15 @@ def table_rect(image, scale):
 
 
 def open_fixture(driver, document, note):
-    driver.open_document(document)
+    """经系统打开面板打开夹具文档。
+
+    面板是系统面板服务的前面板窗口，不是应用的 key window：Orca 的前台
+    投递只覆盖应用主窗口，System Events 的按键只发给 key window，两者都
+    无法稳定地操作面板（实测：前往文件夹弹层要么不出现，要么回车不生效）。
+    cua-driver 能按面板自身的窗口号投递按键，同一流程已在任务 5.1 的主题
+    预览取证中稳定通过，因此夹具打开统一走它，其余取证仍由 Orca 完成。
+    """
+    open_document(cua_for(driver), driver.pid, document)
     snapshot = driver.snapshot()
     write_json(driver.evidence / "opened.json",
                {"note": note, "window": snapshot.get("window") or {}})

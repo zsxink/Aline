@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use aline_app_core::{
-    AppearanceMode, Section, ThemeFamily,
+    AppearanceMode, Section, ThemeFamily, Translator,
     theme::{ThemeMode, ThemeOrigin},
 };
 use gpui::{
@@ -11,8 +11,11 @@ use gpui::{
     ObjectFit, SharedString, Window, div, img, prelude::*, px, rgb,
 };
 
-use super::{NativeDocumentWindow, label, settings_button};
-use crate::native_window::{geometry::STATUSBAR_HEIGHT, theme_assets, tokens};
+use super::{DeferredChoice, NativeDocumentWindow, label, settings_button};
+use crate::native_window::{
+    geometry::STATUSBAR_HEIGHT, theme_assets, theme_host::ThemeDiagnosticEntry, tokens,
+};
+use crate::theme_import::diagnostic::ThemeDiagnostic;
 
 /// 外观模式选择的文案键。状态栏标签与设置页选中项共用同一映射，
 /// 两处不可能显示不同的选择。
@@ -146,16 +149,31 @@ impl NativeDocumentWindow {
                     label(translator, key),
                     Some(effective.mode == mode),
                     cx.listener(move |this, _, window, cx| {
-                        if this.preferences.writing() {
-                            return;
-                        }
-                        this.dismiss_quick_appearance(window, cx);
-                        let mut candidate = this.preferences.settings().clone();
-                        candidate.select_appearance_mode(mode);
-                        this.save_preferences(candidate, window, cx);
+                        this.select_appearance_mode(mode, window, cx);
                     }),
                 )
             }))
+    }
+
+    /// 应用用户选择的外观模式。
+    ///
+    /// 写入在途时先记下这次选择，结算后重放，不静默丢弃用户的选择。
+    pub(super) fn select_appearance_mode(
+        &mut self,
+        mode: AppearanceMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preferences.writing() {
+            self.preferences.defer(DeferredChoice::AppearanceMode(mode));
+            self.state.feedback = Some("settings.saving");
+            cx.notify();
+            return;
+        }
+        self.dismiss_quick_appearance(window, cx);
+        let mut candidate = self.preferences.settings().clone();
+        candidate.select_appearance_mode(mode);
+        self.save_preferences(candidate, window, cx);
     }
 
     pub(super) fn prepare_theme_preview_focus(&mut self, cx: &mut Context<Self>) {
@@ -351,19 +369,322 @@ impl NativeDocumentWindow {
                             )))
                     })),
             )
+            .children(self.render_installed_status())
             .child(self.render_theme_tools(cx))
             .children(self.theme_notice())
+            .children(self.render_theme_diagnostics())
+            .child(self.render_typography_overrides(cx))
             .child(self.reset_button(Section::Appearance, cx))
             .into_any_element()
     }
 
-    fn select_bundled_theme(
+    /// 已导入主题列表的状态行。
+    ///
+    /// 列表为空与列表里有无法载入的主题是两回事：前者提示还没有导入，
+    /// 后者说明有多少条目被隔离，并给出可展开的诊断。
+    fn render_installed_status(&self) -> Option<AnyElement> {
+        let translator = &self.copy.translator;
+        if self.themes.installed_packages().count() > 0 {
+            return None;
+        }
+        let failed = self.themes.package_diagnostics().len();
+        let message = if failed > 0 {
+            let count = failed.to_string();
+            translator
+                .t_with("theme.installed_failed", &[("count", count.as_str())])
+                .unwrap_or_default()
+        } else {
+            label(translator, "theme.installed_empty").to_string()
+        };
+        Some(div().mt_2().text_sm().child(message).into_any_element())
+    }
+
+    /// 主题诊断区：逐条列出导入或刷新发现的失败。
+    ///
+    /// 诊断常驻设置页，不随一次性的反馈提示消失，用户可随时再次查看。
+    fn render_theme_diagnostics(&self) -> Option<AnyElement> {
+        let translator = &self.copy.translator;
+        let import = self.themes.import_diagnostic();
+        let packages = self.themes.package_diagnostics();
+        if import.is_none() && packages.is_empty() {
+            return None;
+        }
+        let mut entries: Vec<&ThemeDiagnosticEntry> = Vec::new();
+        if let Some(import) = import {
+            entries.push(import);
+        }
+        entries.extend(packages.iter());
+        Some(
+            div()
+                .mt_4()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_lg()
+                        .child(label(translator, "theme.diagnostic.title")),
+                )
+                .children(
+                    entries
+                        .into_iter()
+                        .map(|entry| self.render_diagnostic_entry(entry, translator)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// 一条诊断：主题、状态、类别、位置、预期与实际、修复动作。
+    fn render_diagnostic_entry(
+        &self,
+        entry: &ThemeDiagnosticEntry,
+        translator: &Translator,
+    ) -> AnyElement {
+        let diagnostic = &entry.diagnostic;
+        let subject = if entry.subject.is_empty() {
+            label(translator, "theme.diagnostic.subject_import")
+        } else {
+            SharedString::from(entry.subject.clone())
+        };
+        let status = label(translator, diagnostic.category.status_key());
+        let heading = translator
+            .t_with(
+                "theme.diagnostic.entry",
+                &[("subject", subject.as_ref()), ("status", status.as_ref())],
+            )
+            .unwrap_or_default();
+        let mut lines = vec![
+            div().text_sm().child(heading),
+            div()
+                .text_sm()
+                .child(label(translator, diagnostic.category.key())),
+        ];
+        if let Some(location) = diagnostic_location(translator, diagnostic) {
+            lines.push(div().text_sm().child(location));
+        }
+        lines.push(
+            div()
+                .text_sm()
+                .child(label(translator, diagnostic.fact_key)),
+        );
+        if let Some((line, column)) = diagnostic.syntax {
+            let position = translator
+                .t_with(
+                    "theme.diagnostic.syntax",
+                    &[("line", &line.to_string()), ("column", &column.to_string())],
+                )
+                .unwrap_or_default();
+            lines.push(div().text_sm().child(position));
+        }
+        let action = label(translator, diagnostic.fix_key);
+        let fix = translator
+            .t_with("theme.diagnostic.fix", &[("action", action.as_ref())])
+            .unwrap_or_default();
+        lines.push(div().text_sm().child(fix));
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(lines)
+            .into_any_element()
+    }
+
+    /// 字号与行高的显式覆盖；覆盖优先于主题，清除后回到主题值。
+    fn render_typography_overrides(&self, cx: &mut Context<Self>) -> AnyElement {
+        let translator = &self.copy.translator;
+        let Some(page) = self.preferences.page.as_ref() else {
+            return div().into_any_element();
+        };
+        let body_size_invalid = page.body_size_invalid;
+        let line_height_invalid = page.line_height_invalid;
+        let body_size = page.body_size.clone();
+        let line_height = page.line_height.clone();
+        div()
+            .mt_6()
+            .child(
+                div()
+                    .text_lg()
+                    .child(label(translator, "settings.typography")),
+            )
+            .child(
+                div()
+                    .mt_2()
+                    .text_sm()
+                    .child(label(translator, "settings.typography_hint")),
+            )
+            .child(
+                div()
+                    .mt_3()
+                    .text_sm()
+                    .child(label(translator, "settings.body_size")),
+            )
+            .child(
+                div()
+                    .mt_2()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(body_size)
+                    .child(settings_button(
+                        &self.appearance,
+                        "settings-apply-body-size",
+                        label(translator, "settings.apply"),
+                        None,
+                        cx.listener(|this, _, window, cx| this.submit_body_size(window, cx)),
+                    ))
+                    .child(settings_button(
+                        &self.appearance,
+                        "settings-clear-body-size",
+                        label(translator, "settings.use_theme_value"),
+                        None,
+                        cx.listener(|this, _, window, cx| this.clear_body_size(window, cx)),
+                    )),
+            )
+            .when(body_size_invalid, |row| {
+                row.child(
+                    div()
+                        .mt_2()
+                        .text_sm()
+                        .text_color(rgb(self.appearance.field_colors().danger))
+                        .child(label(translator, "settings.invalid_body_size")),
+                )
+            })
+            .child(
+                div()
+                    .mt_3()
+                    .text_sm()
+                    .child(label(translator, "settings.line_height")),
+            )
+            .child(
+                div()
+                    .mt_2()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(line_height)
+                    .child(settings_button(
+                        &self.appearance,
+                        "settings-apply-line-height",
+                        label(translator, "settings.apply"),
+                        None,
+                        cx.listener(|this, _, window, cx| this.submit_line_height(window, cx)),
+                    ))
+                    .child(settings_button(
+                        &self.appearance,
+                        "settings-clear-line-height",
+                        label(translator, "settings.use_theme_value"),
+                        None,
+                        cx.listener(|this, _, window, cx| this.clear_line_height(window, cx)),
+                    )),
+            )
+            .when(line_height_invalid, |row| {
+                row.child(
+                    div()
+                        .mt_2()
+                        .text_sm()
+                        .text_color(rgb(self.appearance.field_colors().danger))
+                        .child(label(translator, "settings.invalid_line_height")),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// 提交用户显式正文字号；越界值不保存并就地报错。
+    pub(super) fn submit_body_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = &mut self.preferences.page else {
+            return;
+        };
+        let field = page.body_size.read(cx);
+        if field.is_composing() {
+            return;
+        }
+        let Ok(size) = field.committed().trim().parse::<f64>() else {
+            page.body_size_invalid = true;
+            cx.notify();
+            return;
+        };
+        if !aline_app_core::theme::is_font_size(size) {
+            page.body_size_invalid = true;
+            cx.notify();
+            return;
+        }
+        page.body_size_invalid = false;
+        let mut candidate = self.preferences.settings().clone();
+        candidate.appearance.body_size = Some(size);
+        self.save_preferences(candidate, window, cx);
+    }
+
+    /// 提交用户显式正文行高；越界值不保存并就地报错。
+    pub(super) fn submit_line_height(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = &mut self.preferences.page else {
+            return;
+        };
+        let field = page.line_height.read(cx);
+        if field.is_composing() {
+            return;
+        };
+        let Ok(line_height) = field.committed().trim().parse::<f64>() else {
+            page.line_height_invalid = true;
+            cx.notify();
+            return;
+        };
+        if !aline_app_core::theme::is_line_height(line_height) {
+            page.line_height_invalid = true;
+            cx.notify();
+            return;
+        }
+        page.line_height_invalid = false;
+        let mut candidate = self.preferences.settings().clone();
+        candidate.appearance.line_height = Some(line_height);
+        self.save_preferences(candidate, window, cx);
+    }
+
+    /// 清除正文字号覆盖；只移除该项显式值，其余设置不动。
+    pub(super) fn clear_body_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut candidate = self.preferences.settings().clone();
+        candidate.appearance.body_size = None;
+        self.save_preferences(candidate, window, cx);
+    }
+
+    /// 清除正文行高覆盖；只移除该项显式值，其余设置不动。
+    pub(super) fn clear_line_height(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut candidate = self.preferences.settings().clone();
+        candidate.appearance.line_height = None;
+        self.save_preferences(candidate, window, cx);
+    }
+
+    /// 把当前生效的字号与行高写回输入框。
+    pub(super) fn refresh_typography_fields(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &mut self.preferences.page else {
+            return;
+        };
+        let (body_size, line_height) = self.appearance.body_typography();
+        page.body_size_invalid = false;
+        page.line_height_invalid = false;
+        page.body_size.update(cx, |field, cx| {
+            field.set_value(format_body_size(body_size).into(), cx)
+        });
+        page.line_height.update(cx, |field, cx| {
+            field.set_value(format_line_height(line_height).into(), cx)
+        });
+        cx.notify();
+    }
+
+    /// 应用用户选择的内置主题家族。
+    ///
+    /// 写入在途时先记下这次选择，结算后重放，不静默丢弃用户的选择。
+    pub(super) fn select_bundled_theme(
         &mut self,
         family: ThemeFamily,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.preferences.writing() {
+            self.preferences.defer(DeferredChoice::ThemeFamily(family));
+            self.state.feedback = Some("settings.saving");
+            cx.notify();
             return;
         }
         let mut candidate = self.preferences.settings().clone();
@@ -517,9 +838,6 @@ impl NativeDocumentWindow {
                     name,
                     Some(selected),
                     cx.listener(move |this, _, window, cx| {
-                        if this.preferences.writing() {
-                            return;
-                        }
                         this.dismiss_quick_appearance(window, cx);
                         this.select_installed_theme(&id, window, cx);
                     }),
@@ -738,6 +1056,33 @@ fn installed_theme_status(origin: ThemeOrigin) -> &'static str {
     }
 }
 
+/// 把字号格式化为可回填输入框的文本。
+///
+/// 最多两位小数并去掉末尾多余的零：`16` 而不是 `16.00`，用户改写后仍能原样解析。
+pub(super) fn format_body_size(size: f32) -> String {
+    format_typography_number(f64::from(size))
+}
+
+/// 把行高倍数格式化为可回填输入框的文本。
+pub(super) fn format_line_height(line_height: f32) -> String {
+    format_typography_number(f64::from(line_height))
+}
+
+/// 排版数值的统一文本格式：有限值保留两位小数，无小数点时补齐可解析的小数形式。
+fn format_typography_number(number: f64) -> String {
+    if !number.is_finite() {
+        return String::new();
+    }
+    let text = format!("{number:.2}");
+    let text = text.trim_end_matches('0');
+    let text = text.strip_suffix('.').unwrap_or(text);
+    if text.is_empty() || text == "-" {
+        "0".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
 /// 状态栏外观标签的文案键：与设置页标记为选中的是同一选择。
 ///
 /// 跟随系统时显示“随系统”，不显示已解析的白天/夜间/护眼，避免两处状态不一致。
@@ -750,6 +1095,34 @@ fn theme_preview_label(translator: &aline_app_core::Translator, title: &str) -> 
         .t_with("theme.preview_named", &[("theme", title)])
         .map(Into::into)
         .unwrap_or_default()
+}
+
+/// 诊断的定位行：字段错误给文件名与 JSON Pointer，资源错误给包内相对路径。
+///
+/// 只使用包内相对位置，不显示宿主绝对路径或资源内容。
+fn diagnostic_location(translator: &Translator, diagnostic: &ThemeDiagnostic) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(file) = diagnostic.file {
+        parts.push(
+            translator
+                .t_with("theme.diagnostic.field", &[("file", file)])
+                .unwrap_or_default(),
+        );
+        if let Some(pointer) = diagnostic.location.as_deref() {
+            parts.push(
+                translator
+                    .t_with("theme.diagnostic.pointer", &[("value", pointer)])
+                    .unwrap_or_default(),
+            );
+        }
+    } else if let Some(path) = diagnostic.location.as_deref() {
+        parts.push(
+            translator
+                .t_with("theme.diagnostic.resource", &[("value", path)])
+                .unwrap_or_default(),
+        );
+    }
+    (!parts.is_empty()).then(|| parts.join("；"))
 }
 
 fn theme_description(description: SharedString) -> gpui::Stateful<gpui::Div> {
@@ -796,5 +1169,17 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), keys.len());
+    }
+
+    #[test]
+    fn typography_text_round_trips_through_the_number_parser() {
+        for (size, text) in [(16.0_f32, "16"), (19.5, "19.5"), (8.0, "8")] {
+            assert_eq!(format_body_size(size), text);
+            assert_eq!(text.parse::<f64>().ok(), Some(f64::from(size)));
+        }
+        for (line_height, text) in [(1.75_f32, "1.75"), (1.0, "1"), (3.0, "3")] {
+            assert_eq!(format_line_height(line_height), text);
+            assert_eq!(text.parse::<f64>().ok(), Some(f64::from(line_height)));
+        }
     }
 }
