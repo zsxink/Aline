@@ -27,10 +27,10 @@ pub(crate) fn ensure_builtin_copy(
     files: [(&str, &[u8]); 7],
     renderer: &SvgRenderer,
     cancelled: &impl Fn() -> bool,
-) -> Result<(), ThemeInstallError> {
+) -> Result<bool, ThemeInstallError> {
     let parent = open_root(root)?;
     match statat(&parent, family.token(), AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(_) => return Ok(()), // 已有内容由扫描独立校验，启动不覆盖磁盘副本。
+        Ok(_) => return Ok(false), // 已有内容由扫描独立校验，启动不覆盖磁盘副本。
         Err(Errno::NOENT) => {}
         Err(error) => return Err(io_error(error)),
     }
@@ -55,7 +55,8 @@ pub(crate) fn ensure_builtin_copy(
     match publish_files(root, &package, files, cancelled, |_, parent, directory| {
         record_identity(parent, directory, family).ok()
     }) {
-        Ok(ThemeInstallOutcome::Published(())) | Err(ThemeInstallError::Conflict) => Ok(()),
+        Ok(ThemeInstallOutcome::Published(())) => Ok(true),
+        Err(ThemeInstallError::Conflict) => Ok(false),
         Ok(ThemeInstallOutcome::PublishedUncertain | ThemeInstallOutcome::RegistryRejected) => {
             Err(ThemeInstallError::Io(io::ErrorKind::Other))
         }

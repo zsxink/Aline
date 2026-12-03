@@ -32,7 +32,7 @@ macro_rules! documents {
     };
 }
 
-const FAMILIES: [ThemeFamily; 4] = [
+pub(super) const FAMILIES: [ThemeFamily; 4] = [
     ThemeFamily::GitHub,
     ThemeFamily::Notion,
     ThemeFamily::Vue,
@@ -46,6 +46,20 @@ fn documents(family: ThemeFamily) -> ThemeDocuments<'static> {
         ThemeFamily::Vue => documents!("vue"),
         ThemeFamily::Feishu => documents!("feishu"),
     }
+}
+
+/// 磁盘副本与受保护根使用同一份应用资源，发布后由目录事务独立管理。
+pub(super) fn copy_files(family: ThemeFamily) -> Option<[(&'static str, &'static [u8]); 7]> {
+    let documents = documents(family);
+    Some([
+        ("theme.json", documents.manifest),
+        ("markdown.json", documents.markdown),
+        ("application.json", documents.application),
+        ("highlight.json", documents.highlight),
+        ("previews/light.png", preview(family, ThemeMode::Light)?),
+        ("previews/dark.png", preview(family, ThemeMode::Dark)?),
+        ("previews/sepia.png", preview(family, ThemeMode::Sepia)?),
+    ])
 }
 
 pub(super) struct ThemeLibrary {

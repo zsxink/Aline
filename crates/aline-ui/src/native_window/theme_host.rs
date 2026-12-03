@@ -1,7 +1,7 @@
 //! 原生窗口的主题扫描任务和唯一注册表。
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
@@ -22,11 +22,11 @@ use gpui::{
 
 use crate::theme_import::{
     ThemeDirectoryStatus, ThemeDiscoveryError, ThemeImportCandidate, ThemeInstallError,
-    ThemeInstallOutcome, ThemeRegistry, decode_theme_preview, prepare_install_root,
-    read_theme_directory, scan_theme_directory,
+    ThemeInstallOutcome, ThemeRegistry, decode_theme_preview, ensure_builtin_copy,
+    prepare_install_root, read_theme_directory, scan_theme_directory,
 };
 
-use super::NativeDocumentWindow;
+use super::{NativeDocumentWindow, theme_assets};
 
 gpui::actions!(
     m4_theme,
@@ -56,7 +56,21 @@ pub(super) struct ThemeHost {
 struct CompletedScan {
     request: u64,
     explicit: bool,
-    result: Result<BTreeMap<String, ThemeDirectoryStatus>, ThemeDiscoveryError>,
+    result: Result<ThemeScan, ThemeDiscoveryError>,
+}
+
+#[derive(Default)]
+struct ThemeScan {
+    entries: BTreeMap<String, ThemeDirectoryStatus>,
+    seeded: BTreeSet<String>,
+    seed_failed: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ScanIntent {
+    Startup,
+    Manual,
+    InstallSettlement,
 }
 
 enum ScanOutcome {
@@ -104,7 +118,7 @@ impl ThemeHost {
             return None;
         }
         let scan = self.pending_scan.take()?;
-        let Ok(entries) = scan.result else {
+        let Ok(result) = scan.result else {
             return Some(ScanOutcome::Failed);
         };
         let previous = [
@@ -112,9 +126,15 @@ impl ThemeHost {
             settings.highlight.installed_theme.clone(),
         ];
         let mut selections = previous.clone();
+        for selection in selections.iter_mut().flatten() {
+            // 启动补副本前目录已经缺失。新副本可选，但旧选择仍要显式重选。
+            if result.seeded.contains(selection.id()) {
+                selection.require_reselection();
+            }
+        }
         if !self
             .registry
-            .apply_refresh(scan.request, entries, &mut selections)
+            .apply_refresh(scan.request, result.entries, &mut selections)
         {
             return Some(ScanOutcome::Stale);
         }
@@ -135,7 +155,7 @@ impl ThemeHost {
             .any(InstalledThemeSelection::needs_reselection)
         {
             Some("theme.selection_unavailable")
-        } else if self.registry.diagnostics().is_empty() {
+        } else if self.registry.diagnostics().is_empty() && !result.seed_failed {
             scan.explicit.then_some("theme.refreshed")
         } else {
             Some("theme.refresh_partial")
@@ -452,7 +472,7 @@ impl NativeDocumentWindow {
                     };
                     this.state.feedback = Some(notice);
                     if refresh {
-                        this.start_theme_scan(false, window, cx);
+                        this.start_theme_scan(ScanIntent::InstallSettlement, window, cx);
                     }
                 }
                 this.update_menu(cx);
@@ -484,12 +504,16 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.start_theme_scan(true, window, cx);
+        self.start_theme_scan(ScanIntent::Manual, window, cx);
     }
 
-    pub(super) fn start_theme_scan(
+    pub(super) fn initialize_themes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_theme_scan(ScanIntent::Startup, window, cx);
+    }
+
+    fn start_theme_scan(
         &mut self,
-        explicit: bool,
+        intent: ScanIntent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -505,21 +529,9 @@ impl NativeDocumentWindow {
         let cancellation = Cancellation::new();
         self.themes.cancellation = Some(cancellation.clone());
         let renderer = cx.svg_renderer();
-        let worker = cx.background_executor().spawn(async move {
-            let result = scan_theme_directory(
-                &root,
-                MAX_SCAN_ENTRIES,
-                &renderer,
-                |_| ThemeOrigin::Installed,
-                || cancellation.is_cancelled(),
-            );
-            match result {
-                Err(ThemeDiscoveryError::Disk(ThemeInstallError::Io(ErrorKind::NotFound))) => {
-                    Ok(Default::default())
-                }
-                other => other,
-            }
-        });
+        let worker = cx
+            .background_executor()
+            .spawn(async move { scan_themes(&root, intent, &renderer, &cancellation) });
         self.themes.task = Some(cx.spawn_in(window, async move |weak, cx| {
             let result = worker.await;
             let _ = weak.update_in(cx, |this, window, cx| {
@@ -528,7 +540,7 @@ impl NativeDocumentWindow {
                 // 等配置写入结算，再按实际提交的选择采纳磁盘扫描。
                 this.themes.pending_scan = Some(CompletedScan {
                     request,
-                    explicit,
+                    explicit: matches!(intent, ScanIntent::Manual),
                     result,
                 });
                 this.persist_theme_reselections(window, cx);
@@ -538,6 +550,47 @@ impl NativeDocumentWindow {
         }));
         self.update_menu(cx);
     }
+}
+
+fn scan_themes(
+    root: &Path,
+    intent: ScanIntent,
+    renderer: &SvgRenderer,
+    cancellation: &Cancellation,
+) -> Result<ThemeScan, ThemeDiscoveryError> {
+    let cancelled = || cancellation.is_cancelled();
+    let mut result = ThemeScan::default();
+    if matches!(intent, ScanIntent::Startup) {
+        if cancelled() {
+            return Err(ThemeDiscoveryError::Disk(ThemeInstallError::Cancelled));
+        }
+        prepare_install_root(root).map_err(ThemeDiscoveryError::Disk)?;
+        for family in theme_assets::FAMILIES {
+            let Some(files) = theme_assets::copy_files(family) else {
+                result.seed_failed = true;
+                continue;
+            };
+            match ensure_builtin_copy(root, family, files, renderer, &cancelled) {
+                Ok(true) => {
+                    result.seeded.insert(family.token().to_owned());
+                }
+                Ok(false) => {}
+                Err(_) => result.seed_failed = true,
+            }
+        }
+    }
+    match scan_theme_directory(
+        root,
+        MAX_SCAN_ENTRIES,
+        renderer,
+        |_| ThemeOrigin::Installed,
+        cancelled,
+    ) {
+        Ok(entries) => result.entries = entries,
+        Err(ThemeDiscoveryError::Disk(ThemeInstallError::Io(ErrorKind::NotFound))) => {}
+        Err(error) => return Err(error),
+    }
+    Ok(result)
 }
 
 fn active_package<'a>(
@@ -612,6 +665,28 @@ mod tests {
 
     use super::*;
 
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn create() -> Result<Self, Box<dyn std::error::Error>> {
+            let path = fs::canonicalize(std::env::temp_dir())?.join(format!(
+                "aline-theme-host-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)?
+                    .as_nanos(),
+            ));
+            fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn removal_scan_waits_for_theme_selections_to_commit() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -632,7 +707,7 @@ mod tests {
         host.pending_scan = Some(CompletedScan {
             request,
             explicit: true,
-            result: Ok(BTreeMap::new()),
+            result: Ok(ThemeScan::default()),
         });
 
         assert!(host.settle_scan(true, &settings).is_none());
@@ -654,10 +729,13 @@ mod tests {
         host.pending_scan = Some(CompletedScan {
             request: restored,
             explicit: true,
-            result: Ok(BTreeMap::from([(
-                id.to_owned(),
-                ThemeDirectoryStatus::Available(Box::new(fixture.package().clone())),
-            )])),
+            result: Ok(ThemeScan {
+                entries: BTreeMap::from([(
+                    id.to_owned(),
+                    ThemeDirectoryStatus::Available(Box::new(fixture.package().clone())),
+                )]),
+                ..ThemeScan::default()
+            }),
         });
         let _ = host.settle_scan(false, &settings);
         assert!(host.registry.select(id).is_some());
@@ -683,19 +761,7 @@ mod tests {
     #[test]
     fn theme_import_validates_before_creating_and_never_replaces_an_install()
     -> Result<(), Box<dyn std::error::Error>> {
-        struct TestDirectory(PathBuf);
-        impl Drop for TestDirectory {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let system_dir = TestDirectory(fs::canonicalize(std::env::temp_dir())?.join(format!(
-            "aline-theme-host-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_nanos(),
-        )));
-        fs::create_dir(&system_dir.0)?;
+        let system_dir = TestDirectory::create()?;
         let root = system_dir.0.join("Aline/themes");
         let input = system_dir.0.join("theme.zip");
         let renderer = SvgRenderer::new(Arc::new(()));
@@ -721,6 +787,67 @@ mod tests {
         assert!(matches!(install(), Err("theme.import_conflict")));
         assert_eq!(fs::read(manifest)?, original);
         assert_eq!(fs::read_dir(root)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_seeds_only_missing_builtin_copies_and_requires_reselection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let system_dir = TestDirectory::create()?;
+        let root = system_dir.0.join("Aline/themes");
+        prepare_install_root(&root).map_err(|error| format!("{error:?}"))?;
+        let damaged = root.join("vue");
+        fs::create_dir(&damaged)?;
+        fs::write(damaged.join("theme.json"), b"broken")?;
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let cancellation = Cancellation::new();
+        let scan = |intent| {
+            scan_themes(&root, intent, &renderer, &cancellation)
+                .map_err(|error| format!("{error:?}"))
+        };
+
+        let first = scan(ScanIntent::Startup)?;
+        assert_eq!(
+            first.seeded,
+            ["github", "notion", "feishu"].map(str::to_owned).into()
+        );
+        assert!(matches!(
+            first.entries.get("vue"),
+            Some(ThemeDirectoryStatus::Rejected(_))
+        ));
+        for family in theme_assets::FAMILIES {
+            if first.seeded.contains(family.token()) {
+                assert!(matches!(
+                    first.entries.get(family.token()),
+                    Some(ThemeDirectoryStatus::Available(package))
+                        if package.manifest().origin() == ThemeOrigin::BuiltinCopy(family)
+                ));
+            }
+        }
+        assert_eq!(fs::read(damaged.join("theme.json"))?, b"broken");
+        let mut settings = Settings::default();
+        settings.appearance.installed_theme =
+            InstalledThemeSelection::restore("github".to_owned(), false);
+
+        fs::remove_dir_all(root.join("github"))?;
+        let refreshed = scan(ScanIntent::Manual)?;
+        assert!(!refreshed.entries.contains_key("github"));
+        assert!(!root.join("github").exists());
+
+        let restarted = scan(ScanIntent::Startup)?;
+        assert_eq!(restarted.seeded, BTreeSet::from(["github".to_owned()]));
+        let mut host = ThemeHost::new(Some(root));
+        host.pending_scan = Some(CompletedScan {
+            request: host.registry.begin_refresh().ok_or("未签发启动扫描代次")?,
+            explicit: false,
+            result: Ok(restarted),
+        });
+        assert!(matches!(
+            host.settle_scan(false, &settings),
+            Some(ScanOutcome::Adopted(Some("theme.selection_unavailable")))
+        ));
+        assert_eq!(host.lost_content.as_deref(), Some("github"));
+        assert!(host.registry.select("github").is_some());
         Ok(())
     }
 }

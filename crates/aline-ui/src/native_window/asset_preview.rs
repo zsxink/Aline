@@ -17,7 +17,8 @@ use gpui::{
 use super::{NativeDocumentWindow, diagram_output::DiagramAsset};
 use crate::media::{ImageDimensions, MediaBudget, probe_image};
 use crate::render_worker::{
-    AssetRenderer, BuiltinDiagramTheme, Cancellation, RenderLimits, execute, execute_custom_diagram,
+    AssetRenderer, BuiltinDiagramTheme, Cancellation, RenderLimits, execute,
+    execute_custom_diagram, execute_formula_color,
 };
 use crate::{EditorMode, ParseConfigGeneration, PluginTaskKey, ReadonlyDocument, WorkingVersion};
 
@@ -43,6 +44,7 @@ pub(super) struct PreviewContext {
     diagram_theme: BuiltinDiagramTheme,
     custom_diagram: Option<Arc<[u8]>>,
     formula_background: Option<u32>,
+    formula_color: Option<[u8; 3]>,
 }
 
 impl PreviewContext {
@@ -72,6 +74,7 @@ impl PreviewContext {
             },
             custom_diagram: None,
             formula_background: None,
+            formula_color: None,
         })
     }
 
@@ -84,13 +87,21 @@ impl PreviewContext {
         self
     }
 
-    pub(super) fn with_formula_background(mut self, background: Option<u32>) -> Self {
+    pub(super) fn with_formula(mut self, background: Option<u32>, color: Option<[u8; 3]>) -> Self {
         self.formula_background = background;
+        self.formula_color = color;
         self
     }
 
     pub(super) fn mermaid(&self) -> AssetRenderer {
         AssetRenderer::Mermaid(self.diagram_theme)
+    }
+
+    pub(super) fn matches_diagram_theme(
+        &self,
+        (theme, custom): &(BuiltinDiagramTheme, Option<Arc<[u8]>>),
+    ) -> bool {
+        self.diagram_theme == *theme && self.custom_diagram.as_ref() == custom.as_ref()
     }
 }
 
@@ -464,20 +475,30 @@ impl NativeDocumentWindow {
         } else {
             None
         };
+        let canvas = self
+            .appearance
+            .content(&["colors", "background"], super::tokens::SURFACE);
         let work = cx.background_executor().spawn(async move {
             timer.await;
             let running = ActiveWorker::begin(lifetime, &cancel)?;
             let source = source.render_body(renderer)?;
-            let renderer = if renderer == AssetRenderer::Formula
-                && super::formula_settings::prefers_light_ink(
-                    background.unwrap_or(super::tokens::SURFACE),
-                ) {
-                AssetRenderer::FormulaLightInk
-            } else {
-                renderer
+            let formula_color = match renderer {
+                AssetRenderer::Formula => expected.formula_color,
+                _ => None,
             };
-            let result = match (renderer, custom) {
-                (AssetRenderer::Mermaid(_), Some(theme)) => {
+            let renderer = match (renderer, formula_color) {
+                (AssetRenderer::Formula, None)
+                    if super::formula_settings::prefers_light_ink(background.unwrap_or(canvas)) =>
+                {
+                    AssetRenderer::FormulaLightInk
+                }
+                _ => renderer,
+            };
+            let result = match (renderer, custom, formula_color) {
+                (AssetRenderer::Formula, _, Some(color)) => {
+                    execute_formula_color(&executable, color, &source, limits, &cancel)
+                }
+                (AssetRenderer::Mermaid(_), Some(theme), _) => {
                     execute_custom_diagram(&executable, &theme, &source, limits, &cancel)
                 }
                 _ => execute(&executable, renderer, &source, limits, &cancel),
@@ -529,7 +550,10 @@ impl NativeDocumentWindow {
                     self.diagram_settings
                         .effective(self.content_plugins.app_mode),
                 )
-                .with_formula_background(self.formula_settings.background())
+                .with_formula(
+                    self.formula_settings.background(self.formula_surface()),
+                    self.formula_color(),
+                )
         })
     }
 
@@ -572,6 +596,35 @@ fn trial_limits() -> Option<RenderLimits> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagram_theme_matches_even_when_only_formula_settings_change() -> Result<(), String> {
+        let snapshot = TextSnapshot::new(String::new(), TextBudget::new(1))
+            .map_err(|error| format!("{error:?}"))?;
+        let parsed = parse(&snapshot, ParseConfig::m0(), ParseBudget::m0())
+            .map_err(|error| format!("{error:?}"))?;
+        let original = PreviewContext {
+            projection: parsed.projection().id().clone(),
+            version: WorkingVersion::new(
+                aline_buffer::DocumentRevision::initial(),
+                crate::DraftGeneration::initial(),
+            ),
+            parse_config: ParseConfigGeneration::initial(),
+            open_block: false,
+            plugins: 0,
+            theme: 0,
+            diagram_theme: BuiltinDiagramTheme::Light,
+            custom_diagram: None,
+            formula_background: None,
+            formula_color: None,
+        };
+        let mut changed = original.clone().with_formula(Some(0x121212), None);
+        changed.plugins += 1;
+        assert_ne!(original, changed);
+        assert!(changed.matches_diagram_theme(&(BuiltinDiagramTheme::Light, None)));
+        assert!(!changed.matches_diagram_theme(&(BuiltinDiagramTheme::Dark, None)));
+        Ok(())
+    }
 
     #[test]
     fn draft_extracts_current_body_and_rejects_changed_block_kind() {

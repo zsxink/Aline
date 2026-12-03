@@ -138,6 +138,17 @@ def _spec(spec, allow_local=False):
         raise Violation("原生路径精确身份规则无效")
 
 
+# 除 core 外，仅 gpui-pre-apple 允许使用已登记的本地来源（M4 字体替换补丁了其 text_system.rs）。
+# 其余旁支与路径节点仍必须是 crates.io 精确身份；字节身份与 core 一样逐文件+全树核对。
+LOCAL_SIDECARS = {"gpui-pre-apple"}
+
+
+def _sidecar_spec(spec):
+    package = spec.get("package") if isinstance(spec, dict) else None
+    name = package.split("@")[0] if isinstance(package, str) else ""
+    _spec(spec, allow_local=name in LOCAL_SIDECARS)
+
+
 def _identity(packages, lock, spec, repo_root=None):
     name = spec["package"].split("@")[0]
     matches = [ident for ident, package in packages.items() if package["name"] == name]
@@ -224,7 +235,7 @@ def _rule(rule, target, root_key):
     if (shape is None or not isinstance(rule[shape], list) or len(rule[shape]) < 2
             or not isinstance(rule["basis"], str) or not rule["basis"]):
         raise Violation("原生目标分支规则格式无效")
-    for spec in rule[shape]: _spec(spec)
+    for spec in rule[shape]: _sidecar_spec(spec)
     keys = [spec["package"] for spec in rule[shape]]
     if (len(set(keys)) != len(keys) or root_key not in keys or target not in keys
             or target.split("@")[0] not in {"wasi", "wasip2"}):
@@ -257,9 +268,9 @@ def check_native_paths(packages, nodes, roots, selected, lock, policy, scenario,
     if (not isinstance(backend, dict) or set(backend) != {"root", "core", "packages", "incoming"}
             or not isinstance(backend["packages"], list)):
         raise Violation("原生后端规则格式无效")
-    # 只有 core 允许换成已登记的本地来源；root 与旁支仍必须是 crates.io 精确身份。
+    # core 与 LOCAL_SIDECARS 允许换成已登记的本地来源；root 与其余旁支仍必须是 crates.io 精确身份。
     _spec(backend["root"]); _spec(backend["core"], allow_local=True); _edges(backend["incoming"])
-    for spec in backend["packages"]: _spec(spec)
+    for spec in backend["packages"]: _sidecar_spec(spec)
     if ({spec["package"].split("@")[0] for spec in backend["packages"]} != {"gpui-pre-macos", "gpui-pre-apple"}
             or len(backend["packages"]) != 2 or backend["root"] not in backend["packages"]):
         raise Violation("原生后端旁支身份规则无效")

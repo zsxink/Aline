@@ -171,7 +171,11 @@ def _branch_partition(packages, nodes, root):
     return assignment, direct
 
 
-def _identity_spec(spec, label):
+def _identity_spec(spec, label, allow_local=False):
+    # 仅例外路径节点允许已登记的本地来源身份（gpui-pre-apple 的 M4 补丁）；其余位置仍只接受 crates.io 精确身份。
+    if allow_local and isinstance(spec, dict) and spec.get("source") == "local-patch":
+        local_patch_spec(spec)
+        return
     if (not isinstance(spec, dict) or set(spec) != {"package", "source", "checksum"}
             or not isinstance(spec["package"], str) or not re.fullmatch(r"[A-Za-z0-9_-]+@[A-Za-z0-9.+-]+", spec["package"])
             or spec["source"] != "registry+https://github.com/rust-lang/crates.io-index"
@@ -179,8 +183,13 @@ def _identity_spec(spec, label):
         raise Violation("精确准入身份格式无效: " + label)
 
 
-def _check_identity(package, lock, spec, label):
+def _check_identity(package, lock, spec, label, repo_root=None):
     entry = lock.get(spec["package"], {})
+    if spec.get("source") == "local-patch":
+        if package_key(package) != spec["package"]:
+            raise Violation("精确准入身份/来源/校验和漂移: " + label)
+        verify_local_identity(package, entry, spec, repo_root)
+        return
     if (package_key(package) != spec["package"] or package.get("source") != spec["source"]
             or package.get("id") != spec["source"] + "#" + spec["package"]
             or entry.get("source") != spec["source"] or entry.get("checksum") != spec["checksum"]):
@@ -292,7 +301,7 @@ def _apply_groups(packages, nodes, roots, policy, lock, incoming):
     return assigned, branches, by_id, group_roots
 
 
-def _exact_license_exceptions(policy, packages, nodes, roots, lock, assigned, groups, group_roots, incoming):
+def _exact_license_exceptions(policy, packages, nodes, roots, lock, assigned, groups, group_roots, incoming, repo_root=None):
     rules = policy.get("exact_exceptions", [])
     if not isinstance(rules, list):
         raise Violation("精确许可证例外必须为列表")
@@ -338,7 +347,7 @@ def _exact_license_exceptions(policy, packages, nodes, roots, lock, assigned, gr
                     or not isinstance(path["edges"], list) or len(path["edges"]) != len(path["packages"]) - 1):
                 raise Violation("精确许可证例外路径格式无效: " + rule["package"])
             for spec in path["packages"]:
-                _identity_spec(spec, rule["package"] + " 路径")
+                _identity_spec(spec, rule["package"] + " 路径", allow_local=True)
             path_keys = [spec["package"] for spec in path["packages"]]
             if (len(set(path_keys)) != len(path_keys) or path_keys[0] != rule["root"]
                     or path_keys[-1] != rule["package"]):
@@ -352,7 +361,7 @@ def _exact_license_exceptions(policy, packages, nodes, roots, lock, assigned, gr
                                 if package_key(package) == spec["package"]), None)
                 if path_id is None:
                     raise Violation("精确许可证例外路径包缺失: " + spec["package"])
-                _check_identity(packages[path_id], lock, spec, rule["package"] + " 路径")
+                _check_identity(packages[path_id], lock, spec, rule["package"] + " 路径", repo_root)
             for index, package_key_value in enumerate(path_keys[1:]):
                 path_id = next(candidate for candidate, package in packages.items()
                                if package_key(package) == package_key_value)
@@ -412,7 +421,7 @@ def check_admission(packages, nodes, roots, selected, lock, policy, scenario, wi
             incoming[edge["pkg"]].append(normalized_edge(packages, parent, edge))
     assigned, branches, groups, group_roots = _apply_groups(packages, nodes, roots, policy, lock, incoming)
     local_rules = _local_path_rules(license_policy, groups)
-    exceptions = _exact_license_exceptions(license_policy, packages, nodes, roots, lock, assigned, groups, group_roots, incoming)
+    exceptions = _exact_license_exceptions(license_policy, packages, nodes, roots, lock, assigned, groups, group_roots, incoming, repo_root)
     rows = []
     group_counts = defaultdict(int)
     verdicts = defaultdict(int)

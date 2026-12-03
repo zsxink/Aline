@@ -8,8 +8,13 @@ use std::process::ExitCode;
 mod supervisor;
 
 pub use aline_plugin::render_asset::{AssetRenderer, BuiltinDiagramTheme};
-use aline_plugin::{diagram_theme::DiagramTheme, render_asset::render_svg};
+use aline_plugin::{
+    diagram_theme::DiagramTheme,
+    render_asset::{render_formula_svg, render_svg},
+};
 pub use aline_source::Cancellation;
+#[cfg(target_os = "macos")]
+pub(crate) use supervisor::execute_formula_color;
 pub use supervisor::{ExecutionError, RenderLimits, execute, execute_custom_diagram};
 
 use crate::media::{MediaBudget, sanitize_generated_svg};
@@ -60,6 +65,7 @@ pub fn run(
     };
     let result = match (request.renderer, custom) {
         (WorkerRenderer::Builtin(renderer), _) => render_svg(renderer, source),
+        (WorkerRenderer::FormulaColor(color), _) => render_formula_svg(source, color),
         (WorkerRenderer::Custom { .. }, Some(theme)) => theme.render_svg(source),
         _ => return ExitCode::from(5),
     };
@@ -93,6 +99,7 @@ pub fn run(
 #[derive(Clone, Copy)]
 enum WorkerRenderer {
     Builtin(AssetRenderer),
+    FormulaColor([u8; 3]),
     Custom { theme_bytes: usize },
 }
 
@@ -111,6 +118,14 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<WorkerRequest> 
     let renderer = match kind.to_str()? {
         "formula" => WorkerRenderer::Builtin(AssetRenderer::Formula),
         "formula-light-ink" => WorkerRenderer::Builtin(AssetRenderer::FormulaLightInk),
+        kind if kind.starts_with("formula-color:") => {
+            let digits = kind.strip_prefix("formula-color:")?;
+            if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            let [_, red, green, blue] = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
+            WorkerRenderer::FormulaColor([red, green, blue])
+        }
         "mermaid-light" => {
             WorkerRenderer::Builtin(AssetRenderer::Mermaid(BuiltinDiagramTheme::Light))
         }

@@ -35,14 +35,8 @@ pub enum RenderError {
 /// 计算一份 SVG。耗时限制与 SVG 净化归宿主，返回值尚不可直接显示。
 pub fn render_svg(renderer: AssetRenderer, source: &str) -> Result<String, RenderError> {
     match renderer {
-        AssetRenderer::Formula | AssetRenderer::FormulaLightInk => {
-            let font = MathFont::stix_two_math().map_err(|_| RenderError::Font)?;
-            let mut options = SvgOptions::new();
-            if renderer == AssetRenderer::FormulaLightInk {
-                options.color = Color::rgb(255, 255, 255);
-            }
-            latex_to_svg(source, &font, &options).map_err(|_| RenderError::Input)
-        }
+        AssetRenderer::Formula => render_formula_svg(source, [0, 0, 0]),
+        AssetRenderer::FormulaLightInk => render_formula_svg(source, [255, 255, 255]),
         AssetRenderer::Mermaid(theme) => {
             let theme = match theme {
                 BuiltinDiagramTheme::Light => Theme::mermaid_default(),
@@ -51,6 +45,18 @@ pub fn render_svg(renderer: AssetRenderer, source: &str) -> Result<String, Rende
             render_mermaid(source, theme)
         }
     }
+}
+
+/// 用已解析的 RGB 默认墨色计算公式 SVG，保留公式内显式颜色。
+/// 耗时限制与 SVG 净化归宿主。
+pub fn render_formula_svg(
+    source: &str,
+    [red, green, blue]: [u8; 3],
+) -> Result<String, RenderError> {
+    let font = MathFont::stix_two_math().map_err(|_| RenderError::Font)?;
+    let mut options = SvgOptions::new();
+    options.color = Color::rgb(red, green, blue);
+    latex_to_svg(source, &font, &options).map_err(|_| RenderError::Input)
 }
 
 pub(crate) fn render_mermaid(source: &str, theme: Theme) -> Result<String, RenderError> {

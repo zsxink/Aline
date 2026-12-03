@@ -336,30 +336,17 @@ fn weight(style: Option<&ThemeStyle>, path: &[&str], fallback: FontWeight) -> Fo
         .unwrap_or(fallback)
 }
 
-// 样式数值已限定在 0..=1024，f64→f32 转换只丢精度而不改量级。
+// 几何数值已在主题 schema 校验；极低的透明度按平台精度舍入到零。
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "样式数值已限定 0..=1024，f64→f32 只丢精度不改量级"
+    reason = "主题数值的范围已在 schema 校验，转换为 GPUI 所用的 f32"
 )]
 fn visual_number(style: Option<&ThemeStyle>, path: &[&str], fallback: f32) -> f32 {
-    // GPUI 布局使用 f32；拒绝将下溢/非有限值以及足以溢出整张列表高度的数值传入。
     style
         .and_then(|style| style.number(path))
-        .filter(|number| (0.0..=1024.0).contains(number))
         .map(|number| number as f32)
-        .filter(|number| {
-            number.is_finite() && (*number == 0.0 && fallback == 0.0 || number.is_normal())
-        })
-        .unwrap_or_else(|| {
-            // 透明度为零是有效的完全透明窗口背景。
-            if path.ends_with(&["backgroundOpacity"])
-                && style.and_then(|style| style.number(path)) == Some(0.0)
-            {
-                0.0
-            } else {
-                fallback
-            }
-        })
+        .filter(|number| number.is_finite())
+        .unwrap_or(fallback)
 }
 
 const fn default_monospace() -> &'static str {
@@ -484,8 +471,9 @@ mod tests {
                 "previews":{{"light":"previews/light.png","dark":"previews/dark.png",
                              "sepia":"previews/sepia.png"}}}}"#
         );
-        let markdown =
-            format!(r##"{{"common":{{"codeBlock":{{"background":"#{background}"}}}}}}"##);
+        let markdown = format!(
+            r##"{{"common":{{"codeBlock":{{"background":"#{background}","radius":0}}}}}}"##
+        );
         let application = format!(r##"{{"common":{{"colors":{{"window":"#{background}"}}}}}}"##);
         let highlight = format!(
             r##"{{"modes":{{"dark":{{"codeBlock":{{"background":"#{dark_code}"}}}},
@@ -528,6 +516,10 @@ mod tests {
         assert_eq!(
             styles.markdown().color(&["codeBlock", "background"]),
             Some(0x123456)
+        );
+        assert_eq!(
+            visual_number(Some(styles.markdown()), &["codeBlock", "radius"], 6.0),
+            0.0
         );
         assert_eq!(
             styles.code_color(

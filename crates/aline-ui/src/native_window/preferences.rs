@@ -6,9 +6,10 @@ use aline_app_core::{
 };
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Role, ScrollHandle, SharedString,
-    Stateful, Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
+    Stateful, Subscription, Task, Window, auto, div, prelude::*, px, rgb, rgba,
 };
 
+use super::geometry::TOOLBAR_HEIGHT;
 use super::settings_store::{
     SettingsRead, SettingsStore, SettingsStoreError, SettingsWrite, StartupSettings,
 };
@@ -188,15 +189,18 @@ impl NativeDocumentWindow {
             .effective()
             .editor
             .large_document_source_threshold_bytes;
+        let colors = self.appearance.field_colors();
         let placeholder = label(&self.copy.translator, "settings.source_threshold");
         let threshold = cx.new(|cx| {
-            TextField::new(
+            let mut field = TextField::new(
                 "source-threshold-input",
                 placeholder,
                 px(192.),
                 initial.to_string().into(),
                 cx,
-            )
+            );
+            field.set_colors(colors, cx);
+            field
         });
         let threshold_events =
             cx.subscribe_in(
@@ -215,13 +219,15 @@ impl NativeDocumentWindow {
             );
         let directory = self.preferences.settings.effective().images.directory;
         let image_directory = cx.new(|cx| {
-            TextField::new(
+            let mut field = TextField::new(
                 "image-directory-input",
                 label(&self.copy.translator, "settings.image_directory"),
                 px(250.),
                 directory.into(),
                 cx,
-            )
+            );
+            field.set_colors(colors, cx);
+            field
         });
         let image_directory_events = cx.subscribe_in(
             &image_directory,
@@ -324,6 +330,11 @@ impl NativeDocumentWindow {
             .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
             .child(
                 shell::toolbar_row(&self.appearance)
+                    .h(auto())
+                    .min_h(px(TOOLBAR_HEIGHT))
+                    .flex_shrink_0()
+                    .flex_wrap()
+                    .py_1()
                     .child(
                         settings_button(
                             &self.appearance,
@@ -332,7 +343,8 @@ impl NativeDocumentWindow {
                             None,
                             cx.listener(|this, _, window, cx| this.close_preferences(window, cx)),
                         )
-                        .track_focus(&page.focus),
+                        .track_focus(&page.focus)
+                        .flex_shrink_0(),
                     )
                     .child(div().text_sm().child(text(current_section)))
                     .child(div().flex_1())
@@ -352,13 +364,13 @@ impl NativeDocumentWindow {
                         None,
                         cx.listener(|this, _, window, cx| this.show_about(&ShowAbout, window, cx)),
                     ))
-                    .when(busy, |row| row.child(text("settings.saving")))
-                    .when_some(self.state.feedback, |row, key| {
-                        row.when(
-                            key == "settings.save_failed" || key.starts_with("diagram."),
-                            |row| row.child(div().text_sm().child(text(key))),
-                        )
-                    }),
+                    .when(busy, |row| row.child(text("settings.saving"))),
+            )
+            .when_some(
+                self.state
+                    .feedback
+                    .filter(|key| *key == "settings.save_failed" || key.starts_with("diagram.")),
+                |page, key| page.child(div().px_3().py_1().text_sm().child(text(key))),
             )
             .child(
                 div()
@@ -421,8 +433,15 @@ impl NativeDocumentWindow {
                                             let sections = PreferenceSection::visible(
                                                 &this.preferences.settings,
                                             );
-                                            let section = sections
-                                                [page.sections.top_item().min(sections.len() - 1)];
+                                            let max_y = page.sections.max_offset().y;
+                                            let at_end = max_y > px(0.)
+                                                && -page.sections.offset().y >= max_y;
+                                            let index = if at_end {
+                                                sections.len() - 1
+                                            } else {
+                                                page.sections.top_item().min(sections.len() - 1)
+                                            };
+                                            let section = sections[index];
                                             if section != page.active_section {
                                                 page.active_section = section;
                                                 cx.notify();
@@ -758,7 +777,7 @@ impl NativeDocumentWindow {
                     div()
                         .mt_2()
                         .text_sm()
-                        .text_color(rgb(tokens::ALERT_CAUTION))
+                        .text_color(rgb(self.appearance.field_colors().danger))
                         .child(text("settings.invalid_threshold")),
                 )
             })
@@ -984,7 +1003,7 @@ impl NativeDocumentWindow {
             row.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(tokens::ALERT_CAUTION))
+                    .text_color(rgb(self.appearance.field_colors().danger))
                     .child(text("settings.invalid_image_directory")),
             )
         })
@@ -1027,7 +1046,9 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.preferences.task.is_some() || self.preferences.settings == candidate {
+        let repair =
+            !self.preferences.startup_issues.is_empty() && self.preferences.baseline.is_some();
+        if self.preferences.task.is_some() || (!repair && self.preferences.settings == candidate) {
             return;
         }
         let locale = crate::native::startup_locale(
@@ -1075,6 +1096,7 @@ impl NativeDocumentWindow {
                 match result {
                     Some(Ok(SettingsWrite::Saved(saved))) => {
                         this.preferences.baseline = Some(*saved);
+                        this.preferences.startup_issues.clear();
                         this.publish_preferences(candidate, copy, window, cx);
                         if this.state.feedback == Some("settings.save_failed") {
                             this.state.feedback = None;

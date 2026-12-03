@@ -153,6 +153,25 @@ fn common_and_mode_merge_recursively_without_merging_arrays_or_duties()
         cleared.markdown().number(&["typography", "lineHeight"]),
         Some(1.5)
     );
+    for (size, line_height, accepted) in [
+        (Some(8.0), None, true),
+        (Some(96.0), None, true),
+        (Some(7.99), None, false),
+        (Some(96.01), None, false),
+        (Some(1024.0), None, false),
+        (Some(f64::NAN), None, false),
+        (None, Some(1.0), true),
+        (None, Some(3.0), true),
+        (None, Some(0.99), false),
+        (None, Some(3.01), false),
+        (None, Some(1e-100), false),
+    ] {
+        let styles = package.resolve(&root, ThemeMode::Dark);
+        assert_eq!(
+            styles.with_body_typography(size, line_height).is_ok(),
+            accepted
+        );
+    }
     Ok(())
 }
 
@@ -238,6 +257,36 @@ fn rejects_null_and_closed_fields_before_a_mode_can_overwrite_them()
             ThemeErrorKind::UnsupportedValue,
         ),
         (
+            r#"{"common":{"typography":{"bodySize":1025}}}"#,
+            "/common/typography/bodySize",
+            ThemeErrorKind::UnsupportedValue,
+        ),
+        (
+            r#"{"common":{"spacing":{"paragraphAfter":512.01}}}"#,
+            "/common/spacing/paragraphAfter",
+            ThemeErrorKind::UnsupportedValue,
+        ),
+        (
+            r#"{"common":{"spacing":{"blockBefore":-0.01}}}"#,
+            "/common/spacing/blockBefore",
+            ThemeErrorKind::UnsupportedValue,
+        ),
+        (
+            r#"{"common":{"typography":{"bodySize":7.99}}}"#,
+            "/common/typography/bodySize",
+            ThemeErrorKind::UnsupportedValue,
+        ),
+        (
+            r#"{"common":{"typography":{"lineHeight":3.01}}}"#,
+            "/common/typography/lineHeight",
+            ThemeErrorKind::UnsupportedValue,
+        ),
+        (
+            r#"{"common":{"codeBlock":{"paddingX":512.01}}}"#,
+            "/common/codeBlock/paddingX",
+            ThemeErrorKind::UnsupportedValue,
+        ),
+        (
             r#"{"modes":{"dark":{},"\u0064ark":{}}}"#,
             "/modes/dark",
             ThemeErrorKind::DuplicateKey,
@@ -255,6 +304,59 @@ fn rejects_null_and_closed_fields_before_a_mode_can_overwrite_them()
         assert_eq!(error.file(), ThemeFile::Markdown);
         assert_eq!(error.pointer(), pointer);
         assert_eq!(error.kind(), kind);
+    }
+    Ok(())
+}
+
+/// 冻结范围端点（字号 8~96、行高 1.0~3.0、间距 0~512）必须被接受。
+/// 冻结值，未经金样：此处只证明校验行为，不证明端点视觉可用（V-04/V-09）。
+#[test]
+fn frozen_visual_range_endpoints_are_accepted() -> Result<(), Box<dyn std::error::Error>> {
+    let manifest = manifest("test-paper", "");
+    for markdown in [
+        r#"{"common":{"typography":{"bodySize":8,"sourceSize":96,"lineHeight":1.0,"sourceLineHeight":3.0}}}"#,
+        r#"{"common":{"spacing":{"paragraphAfter":0,"listItemGap":512,"blockBefore":0,"blockAfter":512,"quotePadding":512}}}"#,
+        r#"{"common":{"codeBlock":{"fontSize":8,"lineHeight":3.0,"paddingX":0,"paddingY":512}}}"#,
+        r#"{"common":{"table":{"cellPaddingX":0,"cellPaddingY":512,"rowLineHeight":1.0}}}"#,
+    ] {
+        ThemePackage::parse(
+            ThemeDocuments {
+                markdown: markdown.as_bytes(),
+                ..minimal(manifest.as_bytes())
+            },
+            ThemeOrigin::Installed,
+        )?;
+    }
+    ThemePackage::parse(
+        ThemeDocuments {
+            application: br#"{"common":{"typography":{"uiSize":96}}}"#,
+            ..minimal(manifest.as_bytes())
+        },
+        ThemeOrigin::Installed,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn window_opacity_retains_the_entire_unit_interval() -> Result<(), Box<dyn std::error::Error>> {
+    let root = root()?;
+    let manifest = manifest("test-paper", "");
+    for opacity in [0.0, 1e-40, 1.0] {
+        let application = format!(r#"{{"common":{{"window":{{"backgroundOpacity":{opacity}}}}}}}"#);
+        let package = ThemePackage::parse(
+            ThemeDocuments {
+                application: application.as_bytes(),
+                ..minimal(manifest.as_bytes())
+            },
+            ThemeOrigin::Installed,
+        )?;
+        let styles = package.resolve(&root, ThemeMode::Light);
+        assert_eq!(
+            styles
+                .application()
+                .number(&["window", "backgroundOpacity"]),
+            Some(opacity)
+        );
     }
     Ok(())
 }

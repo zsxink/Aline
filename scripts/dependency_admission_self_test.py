@@ -149,7 +149,22 @@ class ExactLicenseTests(unittest.TestCase):
         policy = json.loads((ROOT / "scripts/dependency_admission_policy.json").read_text())
         expected = fixture()["policy"]
         self.assertNotIn("MPL-2.0", policy["license"]["allowed"])
-        self.assertEqual(policy["license"]["exact_exceptions"], expected["license"]["exact_exceptions"])
+        # M4 起 gpui-pre-apple 是已登记的本地来源（vendor 补丁）：夹具仍是 crates.io 身份，
+        # 因此只允许该路径节点换成本地来源精确身份，其余规则必须逐字节一致。
+        actual_rules = policy["license"]["exact_exceptions"]
+        expected_rules = json.loads(json.dumps(expected["license"]["exact_exceptions"]))
+        apple_key = "gpui-pre-apple@0.3.9"
+        for expected_rule, actual_rule in zip(expected_rules, actual_rules):
+            for spec_list_owner in (expected_rule.get("path"),):
+                if not spec_list_owner:
+                    continue
+                actual_specs = {spec["package"]: spec for spec in actual_rule["path"]["packages"]}
+                local = actual_specs[apple_key]
+                self.assertEqual(local["source"], "local-patch")
+                self.assertEqual(local["path"], "vendor/gpui-pre-apple-0.3.9")
+                spec_list_owner["packages"] = [local if spec["package"] == apple_key else spec
+                                               for spec in spec_list_owner["packages"]]
+        self.assertEqual(actual_rules, expected_rules)
         for group_id in ("gpui-macos-backend", "system-locale"):
             actual = next(group for group in policy["groups"] if group["id"] == group_id)
             required = next(group for group in expected["groups"] if group["id"] == group_id)

@@ -1,12 +1,9 @@
 //! 已解压主题包的封闭资源验证。验证结果仍需经过字体准备及磁盘发布。
 
 #[cfg(target_os = "macos")]
-// 内置副本发布尚未接入启动流程（任务 5.4），先保留实现避免丢失已核验的磁盘事务。
-#[expect(
-    dead_code,
-    reason = "内置主题磁盘副本发布待任务 5.4 接入启动流程后启用"
-)]
 mod builtin_copy;
+#[cfg(target_os = "macos")]
+pub(crate) use builtin_copy::ensure_builtin_copy;
 #[cfg(target_os = "macos")]
 mod discovery;
 mod font;

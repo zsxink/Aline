@@ -31,9 +31,13 @@ pub(super) struct FormulaSettings {
 }
 
 impl FormulaSettings {
-    pub(super) fn background(&self) -> Option<u32> {
+    pub(super) fn follows_content(&self) -> bool {
+        self.background == Background::Content
+    }
+
+    pub(super) fn background(&self, content_background: u32) -> Option<u32> {
         match self.background {
-            Background::Content => Some(tokens::SURFACE),
+            Background::Content => Some(content_background),
             Background::Transparent => None,
             Background::Custom([red, green, blue]) => {
                 Some(u32::from_be_bytes([0, red, green, blue]))
@@ -89,6 +93,25 @@ fn parse_color(text: &str) -> Option<u32> {
 }
 
 impl NativeDocumentWindow {
+    pub(super) fn formula_surface(&self) -> u32 {
+        self.appearance
+            .content(&["formula", "background"], tokens::SURFACE)
+    }
+
+    pub(super) fn formula_color(&self) -> Option<[u8; 3]> {
+        if !self.formula_settings.follows_content() {
+            return None;
+        }
+        let fallback = if prefers_light_ink(self.formula_surface()) {
+            0xFFFFFF
+        } else {
+            0
+        };
+        let color = self.appearance.content(&["formula", "color"], fallback);
+        let [_, red, green, blue] = color.to_be_bytes();
+        Some([red, green, blue])
+    }
+
     pub(super) fn follow_formula_surface(
         &mut self,
         _: &FollowFormulaSurface,
@@ -132,8 +155,8 @@ impl NativeDocumentWindow {
         let initial: SharedString = format!(
             "#{:06X}",
             self.formula_settings
-                .background()
-                .unwrap_or(tokens::SURFACE)
+                .background(self.formula_surface())
+                .unwrap_or_else(|| self.formula_surface())
         )
         .into();
         let field =
@@ -291,5 +314,16 @@ mod tests {
         for bad in ["#fff", "ffffff", "#gg0000", "#ffffff80", "#x00000"] {
             assert_eq!(parse_color(bad), None);
         }
+    }
+
+    #[test]
+    fn content_background_follows_theme_and_user_choices_take_precedence() {
+        let mut settings = FormulaSettings::default();
+        let dark_background = 0x121212;
+        assert_eq!(settings.background(dark_background), Some(dark_background));
+        settings.background = Background::Transparent;
+        assert_eq!(settings.background(dark_background), None);
+        settings.background = Background::Custom([0xFE, 0xD0, 0x80]);
+        assert_eq!(settings.background(dark_background), Some(0xFED080));
     }
 }

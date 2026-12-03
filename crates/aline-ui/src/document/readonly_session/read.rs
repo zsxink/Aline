@@ -126,7 +126,7 @@ fn open_without_fifo_wait(path: &Path) -> io::Result<File> {
 }
 
 impl ReadonlyOpenJob {
-    /// 对本地文件完整执行受限读取、解码及无头解析；必须后台调用，随后交回会话采纳。
+    /// 受限读取文件或构造空白文档，并完成无头解析；必须后台调用。
     /// 取消只在 OS 调用前后及解析检查点生效；宿主须限制并发，不假定可中断阻塞 read。
     pub fn run(self) -> ReadonlyOpenCompletion {
         self.read_with(&LocalReadonlyFiles)
@@ -152,19 +152,10 @@ impl ReadonlyOpenJob {
     ) -> Result<(ReadonlyDocument, OpenTimings), OpenError> {
         let read_started = StageTimer::start();
         self.check_cancel()?;
-        let mut input = files
-            .open(&self.path)
-            .map_err(|error| OpenError::Io(error.kind()))?;
-        if !input.regular {
-            return Err(OpenError::NotRegularFile);
-        }
-        let limit = self.limits.storage.max_bytes();
-        if usize::try_from(input.reported_len).map_err(|_| OpenError::BudgetExceeded)? > limit {
-            return Err(OpenError::BudgetExceeded);
-        }
-        let bytes = self.read_bounded(&mut input.reader, limit)?;
-        // 文件句柄不随候选跨回 UI；返回路径仅供用户标题等显式展示。
-        drop(input);
+        let bytes = match &self.path {
+            Some(path) => self.read_file(files, path)?,
+            None => Vec::new(),
+        };
         self.check_cancel()?;
         let storage = StorageSnapshot::new(bytes, DiskVersion::initial(), self.limits.storage)
             .map_err(OpenError::Storage)?;
@@ -221,11 +212,15 @@ impl ReadonlyOpenJob {
         // 只有可编辑且目标为绝对路径时才建立可写关联；文件对话框返回绝对路径，
         // 非绝对路径只可能来自注入读取器/测试，此时没有可写目标可关联。
         // 只读文档不持有保存协调器；此失败分支正常不可达，映射为无效路径输入。
-        let persistence = if self.limits.editable && self.path.is_absolute() {
+        let persistence = if let Some(path) = self
+            .path
+            .as_ref()
+            .filter(|path| self.limits.editable && path.is_absolute())
+        {
             Some(
                 PersistenceCoordinator::new(
                     core.document_id().clone(),
-                    self.path.clone(),
+                    path.clone(),
                     baseline.clone(),
                 )
                 .map_err(|_| OpenError::Io(std::io::ErrorKind::InvalidInput))?,
@@ -235,7 +230,7 @@ impl ReadonlyOpenJob {
         };
         Ok((
             ReadonlyDocument {
-                path: self.path.clone(),
+                path: self.path.clone().unwrap_or_default(),
                 baseline,
                 core,
                 parsed,
@@ -264,6 +259,24 @@ impl ReadonlyOpenJob {
             },
             timings,
         ))
+    }
+
+    fn read_file(
+        &self,
+        files: &impl ReadonlyFileAccess,
+        path: &Path,
+    ) -> Result<Vec<u8>, OpenError> {
+        let mut input = files
+            .open(path)
+            .map_err(|error| OpenError::Io(error.kind()))?;
+        if !input.regular {
+            return Err(OpenError::NotRegularFile);
+        }
+        let limit = self.limits.storage.max_bytes();
+        if usize::try_from(input.reported_len).map_err(|_| OpenError::BudgetExceeded)? > limit {
+            return Err(OpenError::BudgetExceeded);
+        }
+        self.read_bounded(&mut input.reader, limit)
     }
 
     fn read_bounded(&self, reader: &mut impl Read, limit: usize) -> Result<Vec<u8>, OpenError> {

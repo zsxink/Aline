@@ -1,8 +1,12 @@
 //! 快捷键一览与关于使用独立的原生提示面板。
 
-use gpui::{Context, Menu, MenuItem, PromptButton, PromptLevel, Window};
+use gpui::{Action, Context, KeyContext, Menu, MenuItem, PromptButton, PromptLevel, Window};
 
-use super::{NativeDocumentWindow, label};
+use super::{NativeDocumentWindow, OpenPreferences, label};
+use crate::native_window::{
+    CancelNavigation, CancelSaveWait, CloseDocument, Copy, Cut, OpenDocument, OpenFind, Paste,
+    PastePlain, Redo, SaveAs, SaveDocument, SelectAll, Undo, markdown_commands,
+};
 
 gpui::actions!(m4_settings, [ShowShortcuts, ShowAbout]);
 
@@ -28,31 +32,49 @@ impl NativeDocumentWindow {
         cx: &mut Context<Self>,
     ) {
         let translator = &self.copy.translator;
-        let key_suffix = if cfg!(target_os = "macos") {
-            "mac"
-        } else {
-            "other"
-        };
-        let details = [
-            "open", "save", "save_as", "close", "find", "undo", "redo", "cancel",
-        ]
-        .into_iter()
-        .map(|action| {
-            let keys = if action == "cancel" {
-                label(translator, "settings.shortcut_keys_escape")
-            } else {
-                label(
-                    translator,
-                    &format!("settings.shortcut_keys_{key_suffix}_{action}"),
-                )
-            };
-            format!(
-                "{}    {keys}",
-                label(translator, &format!("settings.shortcut_{action}"))
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+        let window_actions: &[(&str, &dyn Action)] = &[
+            ("action.open", &OpenDocument),
+            ("action.save", &SaveDocument),
+            ("action.save_as", &SaveAs),
+            ("action.close_document", &CloseDocument),
+            ("settings.menu", &OpenPreferences),
+            ("action.find", &OpenFind),
+            ("action.cancel_save_wait", &CancelSaveWait),
+            ("settings.shortcut_cancel", &CancelNavigation),
+        ];
+        let editor_actions: &[(&str, &dyn Action)] = &[
+            ("action.undo", &Undo),
+            ("action.redo", &Redo),
+            ("action.cut", &Cut),
+            ("action.copy", &Copy),
+            ("action.paste", &Paste),
+            ("action.paste_plain", &PastePlain),
+            ("action.select_all", &SelectAll),
+            ("action.bold", &markdown_commands::Bold),
+            ("action.italic", &markdown_commands::Italic),
+            ("action.link", &markdown_commands::Link),
+        ];
+        let window_ref = &*window;
+        let details = [("M1Window", window_actions), ("M2Editor", editor_actions)]
+            .into_iter()
+            .filter_map(|(context, actions)| Some((KeyContext::parse(context).ok()?, actions)))
+            .flat_map(|(context, actions)| {
+                actions.iter().filter_map(move |(key, action)| {
+                    let binding = window_ref.highest_precedence_binding_for_action_in_context(
+                        *action,
+                        context.clone(),
+                    )?;
+                    let keys = binding
+                        .keystrokes()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    Some(format!("{}    {keys}", label(translator, key)))
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         self.show_information("settings.shortcuts", &details, window, cx);
     }
 
@@ -62,8 +84,20 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let description = label(&self.copy.translator, "settings.about_description");
-        self.show_information("settings.about", &description, window, cx);
+        let translator = &self.copy.translator;
+        let description = label(translator, "settings.about_description");
+        let version = translator
+            .t_with(
+                "settings.about_version",
+                &[("version", env!("CARGO_PKG_VERSION"))],
+            )
+            .unwrap_or_default();
+        self.show_information(
+            "settings.about",
+            &format!("{description}\n{version}"),
+            window,
+            cx,
+        );
     }
 
     fn show_information(
@@ -86,7 +120,7 @@ impl NativeDocumentWindow {
             PromptLevel::Info,
             &title,
             Some(details),
-            &[PromptButton::new(close)],
+            &[PromptButton::cancel(close)],
             cx,
         );
         cx.spawn_in(window, async move |weak, cx| {

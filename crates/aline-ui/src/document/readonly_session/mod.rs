@@ -352,7 +352,7 @@ pub struct ReadonlyDocument {
     recovery_pending_arm: bool,
 }
 impl ReadonlyDocument {
-    /// 返回用户选择的文件路径，供标题等显式 UI 使用。
+    /// 返回展示路径；新建未命名文档在首次保存前没有路径。
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -2497,10 +2497,11 @@ fn settlement_result(outcome: &WriteOutcome) -> SaveResult {
     }
 }
 
-/// 背景读取工作的最小不可变输入；不持有窗口或当前 Ready 文档。
+/// 后台文档候选工作的不可变输入；不持有窗口或当前 Ready 文档。
 pub struct ReadonlyOpenJob {
     request: OpenRequestId,
-    path: PathBuf,
+    /// 文件读取有绝对路径或测试路径；新建未命名文档时为空。
+    path: Option<PathBuf>,
     cancel: CancelToken,
     limits: ReadonlyOpenLimits,
 }
@@ -2704,14 +2705,35 @@ impl ReadonlySession {
             self.cancel_pending();
             return Err(OpenError::UnsupportedExtension);
         }
+        self.load_candidate(Some(path)).map(Some)
+    }
+
+    /// 为新建意图构造无磁盘路径的候选，沿用打开请求的取消和替换校验。
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn accept_untitled(
+        &mut self,
+        request: &OpenRequestId,
+    ) -> Result<ReadonlyOpenJob, OpenError> {
+        if !self.alive {
+            return Err(OpenError::ClosedWindow);
+        }
+        if !self.pending.as_ref().is_some_and(|pending| {
+            pending.id == *request && pending.phase == ReadonlyOpenPhase::Selecting
+        }) {
+            return Err(OpenError::StaleRequest);
+        }
+        self.load_candidate(None)
+    }
+
+    fn load_candidate(&mut self, path: Option<PathBuf>) -> Result<ReadonlyOpenJob, OpenError> {
         let pending = self.pending.as_mut().ok_or(OpenError::StaleRequest)?;
         pending.phase = ReadonlyOpenPhase::Loading;
-        Ok(Some(ReadonlyOpenJob {
+        Ok(ReadonlyOpenJob {
             request: pending.id.clone(),
             path,
             cancel: pending.cancel.clone(),
             limits: self.limits,
-        }))
+        })
     }
 
     /// 取消仍属当前的意图；旧取消不能影响更新的请求。
@@ -2959,6 +2981,28 @@ mod tests {
             OpenDisposition::Applied
         ));
         Ok(session)
+    }
+
+    #[test]
+    fn untitled_candidate_has_no_file_and_obeys_open_identity() -> Result<(), Box<dyn Error>> {
+        let mut session = editable_session(b"existing")?;
+        let stale = session.request_open()?;
+        let current = session.request_open()?;
+        assert!(matches!(
+            session.accept_untitled(&stale),
+            Err(OpenError::StaleRequest)
+        ));
+        let candidate = session.accept_untitled(&current)?;
+        assert!(matches!(
+            session.accept_open(candidate.read_with(&Files(b"spuriously read"))),
+            OpenDisposition::Applied
+        ));
+        let document = session.document_mut().ok_or("应采纳空白候选")?;
+        assert!(document.path().as_os_str().is_empty());
+        assert_eq!(document.core().buffer_text()?, "");
+        assert!(document.save_target_required());
+        assert_eq!(document.close_status(), CloseStatus::Ready);
+        Ok(())
     }
 
     /// 受检历史操作前后用于零副作用断言的完整可观测状态。
@@ -3265,6 +3309,67 @@ mod tests {
             OpenDisposition::Applied
         ));
         Ok(session)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn new_untitled_image_is_kept_until_first_save_migrates_the_reference()
+    -> Result<(), Box<dyn Error>> {
+        let home = TempHome::create("untitled-image")?;
+        let mut session = editable_resource_session(home.path())?;
+        let request = session.request_open()?;
+        let candidate = session.accept_untitled(&request)?;
+        assert!(matches!(
+            session.accept_open(candidate.run()),
+            OpenDisposition::Applied
+        ));
+
+        let png = include_bytes!("../../../../../scripts/fixtures/m4-export/sample.png");
+        let document = session.document_mut().ok_or("应采纳空白候选")?;
+        document
+            .insert_image("pic.png", png, 4096, 1)
+            .map_err(|error| format!("{error:?}"))?;
+        let before = document.core().buffer_text()?;
+        let locator = document
+            .resources
+            .as_ref()
+            .and_then(|catalog| catalog.entries().first())
+            .ok_or("未登记插图")?
+            .locator
+            .clone();
+        assert_eq!(before, format!("![pic]({locator})"));
+        let temporary = document
+            .temporary_image_path(&locator)
+            .ok_or("临时资源不可读")?;
+        assert_eq!(std::fs::read(&temporary)?, png);
+
+        let request = session.request_open()?;
+        let candidate = session.accept_untitled(&request)?;
+        assert!(matches!(
+            session.accept_open(candidate.run()),
+            OpenDisposition::RejectedUnresolvedDocument
+        ));
+        let document = session.document_mut().ok_or("脏文档不能被替换")?;
+        assert_eq!(document.core().buffer_text()?, before);
+        assert_eq!(std::fs::read(&temporary)?, png);
+
+        let target = home.path().join("saved.md");
+        let AssociationCommand::Run(job) =
+            document.begin_association_save(WriteKind::Create, target.clone(), 2)
+        else {
+            return Err("首次保存应准备迁移".into());
+        };
+        let AssociationStep::Write(save) = document.association_prepared(job.run(), 3) else {
+            return Err("完成迁移后应写盘".into());
+        };
+        let outcome = document
+            .settle_save(save.run())
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(outcome.adopted);
+        assert_eq!(document.path(), target);
+        assert_eq!(std::fs::read(&target)?, b"![pic](./assets/pic.png)");
+        assert_eq!(std::fs::read(home.path().join("assets/pic.png"))?, png);
+        Ok(())
     }
 
     /// 替换准备失败时旧文档仍持有资源目录，不得产生可删除其临时图片的清理任务；

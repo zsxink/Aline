@@ -141,12 +141,15 @@ impl NativeDocumentWindow {
     }
 
     fn diagram_output_is_current(&self, output: &OutputSnapshot) -> bool {
-        self.current_asset_context().as_ref() == Some(&output.context)
-            && self.state.session.document().is_some_and(|document| {
-                self.plugins
-                    .validate_task(&output.ticket, document.core())
-                    .is_ok()
-            })
+        output.context.matches_diagram_theme(
+            &self
+                .diagram_settings
+                .effective(self.content_plugins.app_mode),
+        ) && self.state.session.document().is_some_and(|document| {
+            self.plugins
+                .validate_task(&output.ticket, document.core())
+                .is_ok()
+        })
     }
 
     pub(super) fn invalidate_diagram_output(&self) {

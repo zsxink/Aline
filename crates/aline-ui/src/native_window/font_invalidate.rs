@@ -84,6 +84,7 @@ impl FontInvalidation {
             crate::fonts::FontStatus::Active => "active",
             crate::fonts::FontStatus::RegisterFailed => "register_failed",
             crate::fonts::FontStatus::FamilyMissing => "family_missing",
+            crate::fonts::FontStatus::Rejected => "rejected",
         };
         let outcome = match &result {
             Ok(()) => "activated",
@@ -159,13 +160,17 @@ mod tests {
     }
 
     impl FontBackend for Backend {
-        fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> Result<(), ()> {
+        fn replace_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> Result<(), ()> {
             self.added.set(self.added.get() + 1);
             if self.accept { Ok(()) } else { Err(()) }
         }
 
         fn has_family(&self, family: &str) -> bool {
             self.families.contains(&family)
+        }
+
+        fn m_advance(&self, _family: &str) -> Option<f32> {
+            Some(9.0)
         }
     }
 
@@ -203,12 +208,13 @@ mod tests {
     }
 
     #[test]
-    fn register_failure_reports_not_activated_and_keeps_generation() {
-        let backend = Backend::new(false, &[]);
+    fn invalidation_selects_existing_family_without_installing_fonts() {
+        // 失效触发不携带字体数据：不触碰内存字体集，因此注册失败路径不可达。
+        let backend = Backend::new(false, &["Menlo"]);
         let mut fonts = FontEnvironment::new();
-        assert!(request("Menlo").apply(&mut fonts, &backend).is_none());
-        assert_eq!(fonts.generation(), 0);
-        assert_eq!(fonts.status(), FontStatus::RegisterFailed);
+        assert!(request("Menlo").apply(&mut fonts, &backend).is_some());
+        assert_eq!(fonts.generation(), 1);
+        assert_eq!(backend.added.get(), 0);
     }
 
     #[test]

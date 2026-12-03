@@ -67,6 +67,9 @@ pub struct ThemeStyles {
     pub(super) highlight: ThemeStyle,
 }
 
+/// 正文排版字段：JSON 键名、调用方传入的覆盖值、取值范围校验函数。
+type TypographyCheck<'a> = (&'a str, Option<f64>, fn(f64) -> bool);
+
 impl ThemeStyles {
     /// 编辑器、正文和普通代码。
     pub const fn markdown(&self) -> &ThemeStyle {
@@ -111,9 +114,13 @@ impl ThemeStyles {
             .ok_or_else(|| {
                 ThemeError::new(ThemeFile::Markdown, "/typography", Kind::MissingField)
             })?;
-        for (name, number) in [("bodySize", size), ("lineHeight", line_height)] {
+        let checks: [TypographyCheck<'_>; 2] = [
+            ("bodySize", size, schema::is_font_size),
+            ("lineHeight", line_height, schema::is_line_height),
+        ];
+        for (name, number, valid) in checks {
             if let Some(number) = number {
-                if !number.is_finite() || number <= 0.0 {
+                if !valid(number) {
                     return Err(ThemeError::new(
                         ThemeFile::Markdown,
                         child_pointer("/typography", name),

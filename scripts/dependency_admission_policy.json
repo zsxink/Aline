@@ -29,15 +29,30 @@
     "forbid_unreviewed_local_paths": true,
     "local_paths": [
       {
+        "package": "gpui-pre-apple@0.3.9",
+        "source": "local-patch",
+        "path": "vendor/gpui-pre-apple-0.3.9",
+        "tree_sha256": "79d2da1c4d483a5e05119f461484706981f81528520156be25de41a632c93af3",
+        "files": {
+          "Cargo.toml": "5aee222ccbf8ee64c9e36e55e5c1c9e487ec2806b0761ef4394a419340c148f0",
+          "LICENSE-APACHE": "752daf2fb234ca4a1fa372c073fe127f44b7b90fd2529ae44273a64f9d53da7a",
+          "src/text_system.rs": "809fe5f7c1150735a7a5a96a19a6e36158d75a2ea0ef05eaa476ccea28e97f46"
+        },
+        "license": "Apache-2.0",
+        "group": "gpui-macos-backend",
+        "basis": "2026-12-03 用户批准 M4 字体替换登记：crates.io 发布包 gpui-pre-apple@0.3.9（registry checksum b52f58893fe1a0836464428dfad2b5eaf42c9c303a9638f4c2aced5a69072a15）整包转为 vendor 本地来源，仅 src/text_system.rs 相对发布包改动（新增 replace_memory_fonts，先建新 MemSource、成功后才换入，字体表只追加），不新增依赖、不含 unsafe。"
+      },
+      {
         "package": "gpui-pre@0.3.9",
         "source": "local-patch",
         "path": "vendor/gpui-pre-0.3.9",
-        "tree_sha256": "583595b2529317b7c578b74396ff500f04899502ab41b4652f9b58424fa1846f",
+        "tree_sha256": "cdea32f0e580ea26703485be574db7a7054c940966f23bab5e40b80929d3550c",
         "files": {
           "Cargo.toml": "43ac0a636d1283313dbb48810ff32c0f6b55737824a886bd9fad37735ec0c56c",
           "LICENSE-APACHE": "752daf2fb234ca4a1fa372c073fe127f44b7b90fd2529ae44273a64f9d53da7a",
           "src/elements/text.rs": "0d694cc11c81c09adaefaf60333da74f086c108729dbd7e6fe414f36934e0a58",
-          "src/text_system.rs": "30ca45d4393b626d05cff89db2354e48f67f6ad9250ca7aa6604040c38d56210",
+          "src/platform.rs": "02ccb4bc4a31f964e8ca0972d7c11921ab1015162270a0ffe6fdb84620799cd1",
+          "src/text_system.rs": "c43598ea34af18dc6e9580099ca55773004826145d11a8dcc0ae1b5e0dfa2c5c",
           "src/text_system/cjk_soft_break.rs": "739526f83e2172f648eca12c5d45c7ce8ef98f3fe664e6c8915003bef7b15b10",
           "src/text_system/line.rs": "f2cb84c676508b5d4f9bbb09017690d924f37a5800f15812ec19055c6152e504",
           "src/text_system/line_layout.rs": "80d41a01bc480c0be647a5a0e587e4a5cf1fb8fe9fb38edf2086c2997ade11a1",
@@ -45,7 +60,7 @@
         },
         "license": "Apache-2.0",
         "group": "gpui",
-        "basis": "2026-11-12 用户裁决：按完整生产准入链落地。发布包 .crate 的 sha256 与 registry checksum 34f61c1cfd36fc9c436af09308c963822ae27a45a84feb21a77ba5c9e051f1c0 一致；改动为已复审的 8 文件身份（相对发布包：改 5、增 1、未变 2），不新增依赖、不含 unsafe、不含平台诊断钩子。"
+        "basis": "2026-11-12 用户裁决：按完整生产准入链落地。发布包 .crate 的 sha256 与 registry checksum 34f61c1cfd36fc9c436af09308c963822ae27a45a84feb21a77ba5c9e051f1c0 一致；改动为已复审的 8 文件身份（相对发布包：改 5、增 1、未变 2），不新增依赖、不含 unsafe、不含平台诊断钩子。 2026-12-03 用户批准 M4 字体替换登记：新增 src/platform.rs 改动并更新 src/text_system.rs，现为 9 文件身份（相对发布包：改 6、增 1、未变 2），仍不新增依赖、不含 unsafe。"
       }
     ],
     "conclusion": "只准入宽松许可证；SPDX 表达式在允许集合下可满足即视为满足准入策略（OR 选允许分支，AND 全部需允许）。LGPL/GPL/AGPL/MPL 不作为允许原子；r-efi 等以 OR 列出 LGPL 时按 MIT/Apache-2.0 分支选择，不选 LGPL。2026-11-02 用户精确批准 cbindgen@0.28.0、option-ext@0.2.0 与 dwrote@0.11.5 的 MPL-2.0 metadata 闭包例外，以及 libloading@0.8.9 的 ISC 互斥条件 metadata-only 路径例外；不扩展全局 MPL 或 ISC 允许集合。",
@@ -140,7 +155,7 @@
         "path": {
           "packages": [
             {"package": "gpui-pre-macos@0.3.9", "source": "registry+https://github.com/rust-lang/crates.io-index", "checksum": "c7c988b7e49775cc8542dbe48d5a10e073d8e898a023ef3ff3d24f33363e9863"},
-            {"package": "gpui-pre-apple@0.3.9", "source": "registry+https://github.com/rust-lang/crates.io-index", "checksum": "b52f58893fe1a0836464428dfad2b5eaf42c9c303a9638f4c2aced5a69072a15"},
+            {"package": "gpui-pre-apple@0.3.9", "source": "local-patch", "path": "vendor/gpui-pre-apple-0.3.9", "tree_sha256": "79d2da1c4d483a5e05119f461484706981f81528520156be25de41a632c93af3", "files": {"Cargo.toml": "5aee222ccbf8ee64c9e36e55e5c1c9e487ec2806b0761ef4394a419340c148f0", "LICENSE-APACHE": "752daf2fb234ca4a1fa372c073fe127f44b7b90fd2529ae44273a64f9d53da7a", "src/text_system.rs": "809fe5f7c1150735a7a5a96a19a6e36158d75a2ea0ef05eaa476ccea28e97f46"}},
             {"package": "zed-font-kit@0.14.1-zed", "source": "registry+https://github.com/rust-lang/crates.io-index", "checksum": "a3898e450f36f852edda72e3f985c34426042c4951790b23b107f93394f9bff5"},
             {"package": "yeslogic-fontconfig-sys@6.0.1", "source": "registry+https://github.com/rust-lang/crates.io-index", "checksum": "1d8b8abf912b9a29ff112e1671c97c33636903d13a69712037190e6805af4f76"},
             {"package": "dlib@0.5.3", "source": "registry+https://github.com/rust-lang/crates.io-index", "checksum": "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"},

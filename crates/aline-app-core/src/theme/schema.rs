@@ -11,6 +11,12 @@ enum Rule {
     Families,
     Positive,
     NonNegative,
+    /// 字号（px），冻结值 8~96；未经金样。
+    FontSize,
+    /// 行高倍数，冻结值 1.0~3.0；未经金样。
+    LineHeight,
+    /// 间距、外距、内距（px），冻结值 0~512；未经金样。
+    Spacing,
     Opacity,
     Weight,
     Align,
@@ -18,10 +24,41 @@ enum Rule {
     Boolean,
 }
 
+// 对应当前渲染器的数值保护边界；未被下列冻结范围覆盖的字段（圆角、描边宽度）沿用。
+const MAX_LAYOUT_NUMBER: f64 = 1024.0;
+
+// 视觉范围冻结值（M4）。**冻结值，未经金样**：端点与越界样本只证明校验行为，
+// 不证明端点处的视觉可用，仍由 V-04/V-09 验证。
+const FONT_SIZE_RANGE: (f64, f64) = (8.0, 96.0);
+const LINE_HEIGHT_RANGE: (f64, f64) = (1.0, 3.0);
+const SPACING_RANGE: (f64, f64) = (0.0, 512.0);
+
+pub(super) fn is_positive_layout_number(number: f64) -> bool {
+    (f64::from(f32::MIN_POSITIVE)..=MAX_LAYOUT_NUMBER).contains(&number)
+}
+
+/// 字号（px）是否在冻结范围内；NaN 与无穷一律拒绝。
+pub(super) fn is_font_size(number: f64) -> bool {
+    (FONT_SIZE_RANGE.0..=FONT_SIZE_RANGE.1).contains(&number)
+}
+
+/// 行高倍数是否在冻结范围内。
+pub(super) fn is_line_height(number: f64) -> bool {
+    (LINE_HEIGHT_RANGE.0..=LINE_HEIGHT_RANGE.1).contains(&number)
+}
+
+/// 间距、外距、内距（px）是否在冻结范围内。
+pub(super) fn is_spacing(number: f64) -> bool {
+    (SPACING_RANGE.0..=SPACING_RANGE.1).contains(&number)
+}
+
 #[derive(Clone, Copy)]
 struct Fields(&'static [&'static str], Rule);
 
-use Rule::{Align, Boolean, Color, Families, Icon, NonNegative, Object, Opacity, Positive, Weight};
+use Rule::{
+    Align, Boolean, Color, Families, FontSize, Icon, LineHeight, NonNegative, Object, Opacity,
+    Positive, Spacing, Weight,
+};
 
 const COLOR: &[Fields] = &[Fields(&["color"], Color)];
 const BLOCK: &[Fields] = &[Fields(&["color", "background", "border"], Color)];
@@ -37,11 +74,12 @@ const CODE_COLORS: Fields = Fields(
 );
 const HEADING: &[Fields] = &[
     Fields(&["families"], Families),
-    Fields(&["size", "lineHeight"], Positive),
+    Fields(&["size"], FontSize),
+    Fields(&["lineHeight"], LineHeight),
     Fields(&["weight"], Weight),
     Fields(&["color"], Color),
     Fields(&["align"], Align),
-    Fields(&["marginBefore", "marginAfter"], NonNegative),
+    Fields(&["marginBefore", "marginAfter"], Spacing),
 ];
 const MARKDOWN: &[Fields] = &[
     Fields(
@@ -64,10 +102,8 @@ const MARKDOWN: &[Fields] = &[
         &["typography"],
         Object(&[
             Fields(&["bodyFamilies", "codeFamilies"], Families),
-            Fields(
-                &["bodySize", "sourceSize", "lineHeight", "sourceLineHeight"],
-                Positive,
-            ),
+            Fields(&["bodySize", "sourceSize"], FontSize),
+            Fields(&["lineHeight", "sourceLineHeight"], LineHeight),
             Fields(&["bodyWeight"], Weight),
             Fields(&["bodyAlign"], Align),
         ]),
@@ -89,7 +125,7 @@ const MARKDOWN: &[Fields] = &[
                 "blockAfter",
                 "quotePadding",
             ],
-            NonNegative,
+            Spacing,
         )]),
     ),
     Fields(
@@ -139,8 +175,10 @@ const MARKDOWN: &[Fields] = &[
         &["codeBlock"],
         Object(&[
             CODE_COLORS,
-            Fields(&["radius", "paddingX", "paddingY"], NonNegative),
-            Fields(&["fontSize", "lineHeight"], Positive),
+            Fields(&["radius"], NonNegative),
+            Fields(&["paddingX", "paddingY"], Spacing),
+            Fields(&["fontSize"], FontSize),
+            Fields(&["lineHeight"], LineHeight),
         ]),
     ),
     Fields(
@@ -158,8 +196,8 @@ const MARKDOWN: &[Fields] = &[
             ),
             Fields(&["headerWeight"], Weight),
             Fields(&["zebra"], Boolean),
-            Fields(&["cellPaddingX", "cellPaddingY"], NonNegative),
-            Fields(&["rowLineHeight"], Positive),
+            Fields(&["cellPaddingX", "cellPaddingY"], Spacing),
+            Fields(&["rowLineHeight"], LineHeight),
         ]),
     ),
 ];
@@ -193,7 +231,7 @@ const APPLICATION: &[Fields] = &[
         &["typography"],
         Object(&[
             Fields(&["uiFamilies"], Families),
-            Fields(&["uiSize"], Positive),
+            Fields(&["uiSize"], FontSize),
             Fields(&["uiWeight"], Weight),
         ]),
     ),
@@ -316,14 +354,16 @@ fn validate_value(value: &Value, rule: Rule) -> Result<(), Kind> {
                     .iter()
                     .all(|family| family.as_str().is_some_and(valid_family))
         }
-        Positive | NonNegative | Opacity => {
+        Positive | NonNegative | FontSize | LineHeight | Spacing | Opacity => {
             let number = value.as_f64().ok_or(Kind::InvalidType)?;
-            number.is_finite()
-                && match rule {
-                    Positive => number > 0.0,
-                    NonNegative => number >= 0.0,
-                    _ => (0.0..=1.0).contains(&number),
-                }
+            match rule {
+                Positive => is_positive_layout_number(number),
+                NonNegative => number == 0.0 || is_positive_layout_number(number),
+                FontSize => is_font_size(number),
+                LineHeight => is_line_height(number),
+                Spacing => is_spacing(number),
+                _ => (0.0..=1.0).contains(&number),
+            }
         }
         Weight => matches!(
             value.as_u64(),

@@ -64,6 +64,18 @@ pub fn execute(
     )
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn execute_formula_color(
+    executable: &Path,
+    [red, green, blue]: [u8; 3],
+    source: &str,
+    limits: RenderLimits,
+    cancel: &Cancellation,
+) -> Result<Vec<u8>, ExecutionError> {
+    let renderer = format!("formula-color:{red:02x}{green:02x}{blue:02x}");
+    execute_with(executable, &renderer, None, source, limits, cancel)
+}
+
 /// 在限额内以静态 JSON 主题渲染 Mermaid。子进程会完整复验主题。
 pub fn execute_custom_diagram(
     executable: &Path,

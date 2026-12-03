@@ -100,6 +100,7 @@ use crate::{
 gpui::actions!(
     m1_window,
     [
+        NewDocument,
         OpenDocument,
         SaveDocument,
         SaveAs,
@@ -1266,6 +1267,19 @@ impl NativeOpenCoordinator {
         }
     }
 
+    fn accept_untitled(&mut self, request: &OpenRequestId) -> Option<ReadonlyOpenJob> {
+        match self.session.accept_untitled(request) {
+            Ok(job) => {
+                self.queued = Some(job);
+                self.take_next_read()
+            }
+            Err(error) => {
+                self.feedback = Some(open_error_key(&error));
+                None
+            }
+        }
+    }
+
     fn read_finished<T>(
         &mut self,
         completion: ReadonlyOpenCompletion,
@@ -1588,6 +1602,7 @@ pub(super) struct NativeWindowCopy {
     translator: Rc<Translator>,
     title: SharedString,
     empty: SharedString,
+    new_document: SharedString,
     open: SharedString,
     save: SharedString,
     save_as: SharedString,
@@ -1769,6 +1784,7 @@ impl NativeWindowCopy {
         Ok(Self {
             title: text("app.name")?,
             empty: text("window.empty")?,
+            new_document: text("action.new_document")?,
             open: text("action.open")?,
             save: text("action.save")?,
             save_as: text("action.save_as")?,
@@ -1912,6 +1928,7 @@ impl NativeWindowCopy {
         let menus = [
             Menu::new(self.title.clone()).items(application),
             Menu::new(self.file_menu.clone()).items([
+                MenuItem::action(self.new_document.clone(), NewDocument),
                 MenuItem::action(self.open.clone(), OpenDocument),
                 MenuItem::action(self.save.clone(), SaveDocument).disabled(!can_edit),
                 MenuItem::action(self.save_as.clone(), SaveAs).disabled(!can_save_as),
@@ -1967,6 +1984,7 @@ pub(crate) fn open_initial_window(
     theme_root: Option<PathBuf>,
 ) -> Result<(), String> {
     cx.bind_keys([
+        KeyBinding::new("cmd-n", NewDocument, Some("M1Window")),
         KeyBinding::new("cmd-o", OpenDocument, Some("M1Window")),
         KeyBinding::new("cmd-,", preferences::OpenPreferences, Some("M1Window")),
         KeyBinding::new(
@@ -2202,7 +2220,7 @@ impl NativeDocumentWindow {
             let _ = state.session.configure_image_settings(image_settings);
         }
         state.feedback = match fonts.status() {
-            FontStatus::RegisterFailed => Some("font.register_failed"),
+            FontStatus::RegisterFailed | FontStatus::Rejected => Some("font.register_failed"),
             FontStatus::FamilyMissing => Some("font.family_missing"),
             FontStatus::System | FontStatus::Active => None,
         };
@@ -2358,7 +2376,7 @@ impl NativeDocumentWindow {
             }));
         state.asset_preview.install_quit_hook(cx);
         state.update_menu(cx);
-        state.start_theme_scan(false, window, cx);
+        state.initialize_themes(window, cx);
         // 生产恢复只接 HOME：配置失败也不影响内存文档与保存。启动只扫描一次。
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let runtime = production_recovery(home.as_deref());
@@ -2379,26 +2397,48 @@ impl NativeDocumentWindow {
         state
     }
 
-    fn open_document(&mut self, _: &OpenDocument, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_document_selection(&mut self, cx: &mut Context<Self>) -> Option<OpenRequestId> {
         if self.dialog_task.is_some()
             || self.diagram_settings.importing()
             || self.themes.importing()
         {
-            return;
+            return None;
         }
         // 组合未结束时不开原生面板：面板会夺取焦点并打断组合，候选可能丢失。
         // 必须在 `request_open` 之前判定，否则旧请求已被取消、反馈也会被清空。
         if self.state.open_blocked_by_composition() {
             cx.notify();
-            return;
+            return None;
         }
-        let request = match self.state.request_open() {
-            Ok(request) => request,
+        match self.state.request_open() {
+            Ok(request) => Some(request),
             Err(error) => {
                 self.state.feedback = Some(open_error_key(&error));
                 cx.notify();
-                return;
+                None
             }
+        }
+    }
+
+    fn new_document(&mut self, _: &NewDocument, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.save_busy() {
+            self.state.feedback = Some("document.save_busy");
+            cx.notify();
+            return;
+        }
+        let Some(request) = self.begin_document_selection(cx) else {
+            return;
+        };
+        if let Some(job) = self.state.accept_untitled(&request) {
+            self.start_read(job, window, cx);
+        }
+        self.update_menu(cx);
+        cx.notify();
+    }
+
+    fn open_document(&mut self, _: &OpenDocument, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(request) = self.begin_document_selection(cx) else {
+            return;
         };
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -2494,14 +2534,21 @@ impl NativeDocumentWindow {
                     reader.schedule_height_hint(window, cx);
                     this.reader = Some(reader);
                     this.next_reader_generation = generation;
-                    this.loaded_name = this
-                        .state
-                        .session()
-                        .document()
-                        .and_then(|document| document.path().file_name())
-                        .map(|name| SharedString::from(name.to_string_lossy().into_owned()));
-                    if let Some(name) = &this.loaded_name {
+                    if let Some(document) = this.state.session().document() {
+                        let name = document
+                            .path()
+                            .file_name()
+                            .map(|name| SharedString::from(name.to_string_lossy().into_owned()))
+                            .unwrap_or_else(|| this.copy.recovery_unnamed.clone());
+                        let untitled = document.path().as_os_str().is_empty();
                         window.set_window_title(name.as_ref());
+                        this.loaded_name = Some(name);
+                        if untitled {
+                            if this.preview.phase() != PreviewPhase::Closed {
+                                this.close_preview(window, cx);
+                            }
+                            this.focus.focus(window, cx);
+                        }
                     }
                     this.refresh_find(cx);
                 }
@@ -5308,6 +5355,7 @@ impl Render for NativeDocumentWindow {
             })
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::document_key))
+            .on_action(cx.listener(Self::new_document))
             .on_action(cx.listener(Self::open_document))
             .on_action(cx.listener(Self::select_diagram_theme))
             .on_action(cx.listener(Self::import_diagram_theme))

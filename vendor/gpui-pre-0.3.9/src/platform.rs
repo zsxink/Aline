@@ -1493,6 +1493,16 @@ pub trait PlatformDispatcher: Send + Sync {
 #[expect(missing_docs)]
 pub trait PlatformTextSystem: Send + Sync {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()>;
+    /// Atomically replaces the whole in-memory font set.
+    ///
+    /// On failure the previous set must stay intact. Faces already handed out as
+    /// `FontId` stay valid for layouts that are still in flight. Platforms that do
+    /// not support replacement keep this default and report an error.
+    fn replace_memory_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+        Err(anyhow::anyhow!(
+            "replace_memory_fonts is not supported by this platform text system"
+        ))
+    }
     /// Installs a nonblocking sink for unresolved grapheme clusters.
     fn set_missing_glyph_sink(&self, _sink: Option<Arc<dyn MissingGlyphSink>>) {}
     /// Get all available font names.

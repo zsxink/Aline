@@ -213,12 +213,13 @@
       "package": "gpui-pre@0.3.9",
       "source": "local-patch",
       "path": "vendor/gpui-pre-0.3.9",
-      "tree_sha256": "583595b2529317b7c578b74396ff500f04899502ab41b4652f9b58424fa1846f",
+      "tree_sha256": "cdea32f0e580ea26703485be574db7a7054c940966f23bab5e40b80929d3550c",
       "files": {
         "Cargo.toml": "43ac0a636d1283313dbb48810ff32c0f6b55737824a886bd9fad37735ec0c56c",
         "LICENSE-APACHE": "752daf2fb234ca4a1fa372c073fe127f44b7b90fd2529ae44273a64f9d53da7a",
         "src/elements/text.rs": "0d694cc11c81c09adaefaf60333da74f086c108729dbd7e6fe414f36934e0a58",
-        "src/text_system.rs": "30ca45d4393b626d05cff89db2354e48f67f6ad9250ca7aa6604040c38d56210",
+        "src/platform.rs": "02ccb4bc4a31f964e8ca0972d7c11921ab1015162270a0ffe6fdb84620799cd1",
+        "src/text_system.rs": "c43598ea34af18dc6e9580099ca55773004826145d11a8dcc0ae1b5e0dfa2c5c",
         "src/text_system/cjk_soft_break.rs": "739526f83e2172f648eca12c5d45c7ce8ef98f3fe664e6c8915003bef7b15b10",
         "src/text_system/line.rs": "f2cb84c676508b5d4f9bbb09017690d924f37a5800f15812ec19055c6152e504",
         "src/text_system/line_layout.rs": "80d41a01bc480c0be647a5a0e587e4a5cf1fb8fe9fb38edf2086c2997ade11a1",
@@ -233,8 +234,14 @@
       },
       {
         "package": "gpui-pre-apple@0.3.9",
-        "source": "registry+https://github.com/rust-lang/crates.io-index",
-        "checksum": "b52f58893fe1a0836464428dfad2b5eaf42c9c303a9638f4c2aced5a69072a15"
+        "source": "local-patch",
+        "path": "vendor/gpui-pre-apple-0.3.9",
+        "tree_sha256": "79d2da1c4d483a5e05119f461484706981f81528520156be25de41a632c93af3",
+        "files": {
+          "Cargo.toml": "5aee222ccbf8ee64c9e36e55e5c1c9e487ec2806b0761ef4394a419340c148f0",
+          "LICENSE-APACHE": "752daf2fb234ca4a1fa372c073fe127f44b7b90fd2529ae44273a64f9d53da7a",
+          "src/text_system.rs": "809fe5f7c1150735a7a5a96a19a6e36158d75a2ea0ef05eaa476ccea28e97f46"
+        }
       }
     ],
     "incoming": [
@@ -261,8 +268,14 @@
         },
         {
           "package": "gpui-pre-apple@0.3.9",
-          "source": "registry+https://github.com/rust-lang/crates.io-index",
-          "checksum": "b52f58893fe1a0836464428dfad2b5eaf42c9c303a9638f4c2aced5a69072a15"
+          "source": "local-patch",
+          "path": "vendor/gpui-pre-apple-0.3.9",
+          "tree_sha256": "79d2da1c4d483a5e05119f461484706981f81528520156be25de41a632c93af3",
+          "files": {
+            "Cargo.toml": "5aee222ccbf8ee64c9e36e55e5c1c9e487ec2806b0761ef4394a419340c148f0",
+            "LICENSE-APACHE": "752daf2fb234ca4a1fa372c073fe127f44b7b90fd2529ae44273a64f9d53da7a",
+            "src/text_system.rs": "809fe5f7c1150735a7a5a96a19a6e36158d75a2ea0ef05eaa476ccea28e97f46"
+          }
         },
         {
           "package": "zed-font-kit@0.14.1-zed",
@@ -412,8 +425,14 @@
         },
         {
           "package": "gpui-pre-apple@0.3.9",
-          "source": "registry+https://github.com/rust-lang/crates.io-index",
-          "checksum": "b52f58893fe1a0836464428dfad2b5eaf42c9c303a9638f4c2aced5a69072a15"
+          "source": "local-patch",
+          "path": "vendor/gpui-pre-apple-0.3.9",
+          "tree_sha256": "79d2da1c4d483a5e05119f461484706981f81528520156be25de41a632c93af3",
+          "files": {
+            "Cargo.toml": "5aee222ccbf8ee64c9e36e55e5c1c9e487ec2806b0761ef4394a419340c148f0",
+            "LICENSE-APACHE": "752daf2fb234ca4a1fa372c073fe127f44b7b90fd2529ae44273a64f9d53da7a",
+            "src/text_system.rs": "809fe5f7c1150735a7a5a96a19a6e36158d75a2ea0ef05eaa476ccea28e97f46"
+          }
         },
         {
           "package": "gpui-pre-macos@0.3.9",

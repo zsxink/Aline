@@ -2,7 +2,10 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use aline_app_core::{AppearanceMode, Section, ThemeFamily, theme::ThemeMode};
+use aline_app_core::{
+    AppearanceMode, Section, ThemeFamily,
+    theme::{ThemeMode, ThemeOrigin},
+};
 use gpui::{
     AnyElement, Context, FocusHandle, Image, ImageFormat, ImageSource, KeyDownEvent, MouseButton,
     ObjectFit, SharedString, Window, div, img, prelude::*, px, rgb,
@@ -316,7 +319,10 @@ impl NativeDocumentWindow {
                                     },
                                 ),
                             )
-                            .child(div().text_sm().child(label(translator, "theme.installed")))
+                            .child(div().text_sm().child(label(
+                                translator,
+                                installed_theme_status(manifest.origin()),
+                            )))
                             .child(theme_description(SharedString::from(
                                 manifest.description().to_owned(),
                             )))
@@ -479,10 +485,18 @@ impl NativeDocumentWindow {
                 let manifest = package.manifest();
                 let id = manifest.id().to_owned();
                 let selected = installed == Some(id.as_str());
+                let name = match manifest.origin() {
+                    ThemeOrigin::BuiltinCopy(_) => SharedString::from(format!(
+                        "{} · {}",
+                        manifest.name(),
+                        label(translator, "theme.builtin_copy"),
+                    )),
+                    _ => SharedString::from(manifest.name().to_owned()),
+                };
                 settings_button(
                     &self.appearance,
                     "quick-installed-theme",
-                    SharedString::from(manifest.name().to_owned()),
+                    name,
                     Some(selected),
                     cx.listener(move |this, _, window, cx| {
                         if this.preferences.writing() {
@@ -695,6 +709,14 @@ impl NativeDocumentWindow {
                 })
                 .into_any_element(),
         )
+    }
+}
+
+fn installed_theme_status(origin: ThemeOrigin) -> &'static str {
+    match origin {
+        ThemeOrigin::Bundled(_) => "theme.bundled",
+        ThemeOrigin::BuiltinCopy(_) => "theme.builtin_copy",
+        ThemeOrigin::Installed => "theme.installed",
     }
 }
 

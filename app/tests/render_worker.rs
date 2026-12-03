@@ -208,3 +208,18 @@ fn formula_light_ink_keeps_explicit_glyph_colors() -> Result<(), Box<dyn Error>>
     assert!(svg.contains("#ff0000"));
     Ok(())
 }
+
+#[test]
+fn formula_theme_color_preserves_explicit_formula_colors() -> Result<(), Box<dyn Error>> {
+    let source = br"x+\color{red}{y}";
+    let result = render("formula-color:abc123", source, 1024, "1048576", "8000000")?;
+    assert!(result.status.success());
+    let svg = std::str::from_utf8(&result.stdout)?;
+    assert!(svg.contains("#abc123"));
+    assert!(svg.contains("#ff0000"));
+
+    let invalid = render("formula-color:abc12g", source, 1024, "1048576", "8000000")?;
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+    Ok(())
+}

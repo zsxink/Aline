@@ -301,6 +301,20 @@ impl TextSystem {
         Ok(())
     }
 
+    /// Atomically replace the in-memory font set.
+    ///
+    /// Unlike [`Self::add_fonts`], the previous in-memory fonts are dropped from
+    /// lookup. On failure nothing changes. Caches are invalidated exactly like
+    /// `add_fonts`; layouts already in progress may complete against the old set.
+    pub fn replace_memory_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+        self.platform_text_system.replace_memory_fonts(fonts)?;
+        self.font_ids_by_font.write().clear();
+        self.wrapper_pool.lock().clear();
+        self.missing_glyph_reporter.reset();
+        self.font_generation.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
     /// Takes the receiver for missing-glyph reports.
     ///
     /// Only one receiver is available for each text system. Returns `None` when
