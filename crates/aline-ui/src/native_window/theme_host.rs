@@ -1,13 +1,14 @@
 //! 原生窗口的主题扫描任务和唯一注册表。
 
 use std::{
+    collections::BTreeMap,
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use aline_app_core::{
-    InstalledThemeSelection, Settings, Translator,
+    EffectiveHighlight, HighlightThemeChoice, InstalledThemeSelection, Settings, Translator,
     theme::{ThemeMode, ThemeOrigin, ThemePackage},
 };
 use aline_plugin::theme_archive::MAX_THEME_ZIP_BYTES;
@@ -20,9 +21,9 @@ use gpui::{
 };
 
 use crate::theme_import::{
-    ThemeDiscoveryError, ThemeImportCandidate, ThemeInstallError, ThemeInstallOutcome,
-    ThemeRegistry, decode_theme_preview, prepare_install_root, read_theme_directory,
-    scan_theme_directory,
+    ThemeDirectoryStatus, ThemeDiscoveryError, ThemeImportCandidate, ThemeInstallError,
+    ThemeInstallOutcome, ThemeRegistry, decode_theme_preview, prepare_install_root,
+    read_theme_directory, scan_theme_directory,
 };
 
 use super::NativeDocumentWindow;
@@ -39,6 +40,7 @@ pub(super) struct ThemeHost {
     root: Option<PathBuf>,
     registry: ThemeRegistry,
     task: Option<Task<()>>,
+    pending_scan: Option<CompletedScan>,
     cancellation: Option<Cancellation>,
     importing: bool,
     // 持久化失败时仍保留本次会话已经观察到的失效。
@@ -49,6 +51,18 @@ pub(super) struct ThemeHost {
     preview_cancel: Option<Cancellation>,
     preview_request: Option<PreviewRequest>,
     preview: Option<Arc<RenderImage>>,
+}
+
+struct CompletedScan {
+    request: u64,
+    explicit: bool,
+    result: Result<BTreeMap<String, ThemeDirectoryStatus>, ThemeDiscoveryError>,
+}
+
+enum ScanOutcome {
+    Adopted(Option<&'static str>),
+    Failed,
+    Stale,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -64,6 +78,7 @@ impl ThemeHost {
             root,
             registry: ThemeRegistry::default(),
             task: None,
+            pending_scan: None,
             cancellation: None,
             importing: false,
             lost_content: None,
@@ -78,6 +93,54 @@ impl ThemeHost {
 
     pub(super) fn importing(&self) -> bool {
         self.importing
+    }
+
+    fn busy(&self) -> bool {
+        self.task.is_some() || self.pending_scan.is_some()
+    }
+
+    fn settle_scan(&mut self, settings_writing: bool, settings: &Settings) -> Option<ScanOutcome> {
+        if settings_writing {
+            return None;
+        }
+        let scan = self.pending_scan.take()?;
+        let Ok(entries) = scan.result else {
+            return Some(ScanOutcome::Failed);
+        };
+        let previous = [
+            settings.appearance.installed_theme.clone(),
+            settings.highlight.installed_theme.clone(),
+        ];
+        let mut selections = previous.clone();
+        if !self
+            .registry
+            .apply_refresh(scan.request, entries, &mut selections)
+        {
+            return Some(ScanOutcome::Stale);
+        }
+        self.invalidate_preview();
+        let [previous_content, previous_code] = &previous;
+        let [content, code] = &selections;
+        if let Some(content) = lost_selection(previous_content.as_ref(), content.as_ref()) {
+            self.lost_content = Some(content);
+            self.persist_reselections = true;
+        }
+        if let Some(code) = lost_selection(previous_code.as_ref(), code.as_ref()) {
+            self.lost_code = Some(code);
+            self.persist_reselections = true;
+        }
+        let notice = if selections
+            .iter()
+            .flatten()
+            .any(InstalledThemeSelection::needs_reselection)
+        {
+            Some("theme.selection_unavailable")
+        } else if self.registry.diagnostics().is_empty() {
+            scan.explicit.then_some("theme.refreshed")
+        } else {
+            Some("theme.refresh_partial")
+        };
+        Some(ScanOutcome::Adopted(notice))
     }
 
     pub(super) const fn generation(&self) -> u64 {
@@ -115,10 +178,10 @@ impl ThemeHost {
         };
         Some(Menu::new(text("theme.menu")).items(vec![
                 MenuItem::action(text("theme.import_package"), ImportThemePackage)
-                    .disabled(self.task.is_some()),
+                    .disabled(self.busy()),
                 MenuItem::action(text("theme.open_directory"), OpenThemeDirectory),
                 MenuItem::action(text("theme.refresh"), RefreshThemes)
-                    .disabled(self.task.is_some()),
+                    .disabled(self.busy()),
             ]))
     }
 }
@@ -133,8 +196,6 @@ impl Drop for ThemeHost {
 }
 
 impl NativeDocumentWindow {
-    // 活跃主题包查询待阅读面按内容/代码主题分别取色接入（任务 4.5）。
-    #[expect(dead_code, reason = "活跃主题包查询待任务 4.5 的阅读面取色接入")]
     pub(super) fn active_content_package(&self) -> Option<&ThemePackage> {
         active_package(
             &self.themes.registry,
@@ -147,8 +208,10 @@ impl NativeDocumentWindow {
         )
     }
 
-    #[expect(dead_code, reason = "活跃主题包查询待任务 4.5 的阅读面取色接入")]
-    pub(super) fn active_code_package(&self) -> Option<&ThemePackage> {
+    pub(super) fn active_code_package(
+        &self,
+        highlight: EffectiveHighlight,
+    ) -> Option<&ThemePackage> {
         let settings = self.preferences.settings();
         if let Some(selection) = settings.highlight.installed_theme.as_ref() {
             return active_package(
@@ -157,10 +220,7 @@ impl NativeDocumentWindow {
                 self.themes.lost_code.as_deref(),
             );
         }
-        if matches!(
-            settings.highlight.code_theme,
-            None | Some(aline_app_core::HighlightThemeChoice::FollowApp)
-        ) {
+        if highlight.code_theme == HighlightThemeChoice::FollowApp {
             self.active_content_package()
         } else {
             None
@@ -217,9 +277,11 @@ impl NativeDocumentWindow {
         let settings = self.preferences.settings();
         if previous.appearance.installed_theme != settings.appearance.installed_theme {
             self.themes.lost_content = None;
+            self.appearance_key = None;
         }
         if previous.highlight.installed_theme != settings.highlight.installed_theme {
             self.themes.lost_code = None;
+            self.appearance_key = None;
         }
     }
 
@@ -228,7 +290,26 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.preferences.writing() || !std::mem::take(&mut self.themes.persist_reselections) {
+        let writing = self.preferences.writing();
+        if let Some(outcome) = self
+            .themes
+            .settle_scan(writing, self.preferences.settings())
+        {
+            let notice = match outcome {
+                ScanOutcome::Adopted(notice) => {
+                    self.synchronize_appearance(window, cx);
+                    self.refresh_open_theme_preview(window, cx);
+                    notice
+                }
+                ScanOutcome::Failed => Some("theme.refresh_failed"),
+                ScanOutcome::Stale => None,
+            };
+            if notice.is_some() {
+                self.state.feedback = notice;
+            }
+            self.update_menu(cx);
+        }
+        if writing || !std::mem::take(&mut self.themes.persist_reselections) {
             return;
         }
         let mut settings = self.preferences.settings().clone();
@@ -301,7 +382,7 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.themes.task.is_some()
+        if self.themes.busy()
             || self.dialog_task.is_some()
             || self.diagram_settings.importing()
             || self.has_unsettled_input()
@@ -356,6 +437,8 @@ impl NativeDocumentWindow {
                         Ok(ThemeInstallOutcome::Published(package)) => {
                             if this.themes.registry.apply_install(request, package) {
                                 this.themes.invalidate_preview();
+                                this.synchronize_appearance(window, cx);
+                                this.refresh_open_theme_preview(window, cx);
                                 ("theme.imported", false)
                             } else {
                                 ("theme.import_uncertain", true)
@@ -410,7 +493,7 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.themes.task.is_some() {
+        if self.themes.busy() {
             return;
         }
         let Some(root) = self.themes.root.clone() else {
@@ -442,53 +525,13 @@ impl NativeDocumentWindow {
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.themes.task = None;
                 this.themes.cancellation = None;
-                let notice = match result {
-                    Ok(entries) => {
-                        let settings = this.preferences.settings();
-                        let mut selections = [
-                            settings.appearance.installed_theme.clone(),
-                            settings.highlight.installed_theme.clone(),
-                        ];
-                        let previous = selections.clone();
-                        if this
-                            .themes
-                            .registry
-                            .apply_refresh(request, entries, &mut selections)
-                        {
-                            this.themes.invalidate_preview();
-                        }
-                        let lost = selections != previous;
-                        if lost {
-                            if let Some(content) =
-                                lost_selection(previous[0].as_ref(), selections[0].as_ref())
-                            {
-                                this.themes.lost_content = Some(content);
-                            }
-                            if let Some(code) =
-                                lost_selection(previous[1].as_ref(), selections[1].as_ref())
-                            {
-                                this.themes.lost_code = Some(code);
-                            }
-                            this.themes.persist_reselections = true;
-                            this.persist_theme_reselections(window, cx);
-                        }
-                        if selections
-                            .iter()
-                            .flatten()
-                            .any(InstalledThemeSelection::needs_reselection)
-                        {
-                            Some("theme.selection_unavailable")
-                        } else if this.themes.registry.diagnostics().is_empty() {
-                            explicit.then_some("theme.refreshed")
-                        } else {
-                            Some("theme.refresh_partial")
-                        }
-                    }
-                    Err(_) => Some("theme.refresh_failed"),
-                };
-                if notice.is_some() {
-                    this.state.feedback = notice;
-                }
+                // 等配置写入结算，再按实际提交的选择采纳磁盘扫描。
+                this.themes.pending_scan = Some(CompletedScan {
+                    request,
+                    explicit,
+                    result,
+                });
+                this.persist_theme_reselections(window, cx);
                 this.update_menu(cx);
                 cx.notify();
             });
@@ -497,7 +540,6 @@ impl NativeDocumentWindow {
     }
 }
 
-#[expect(dead_code, reason = "活跃主题包查询待任务 4.5 的阅读面取色接入")]
 fn active_package<'a>(
     registry: &'a ThemeRegistry,
     selection: Option<&InstalledThemeSelection>,
@@ -569,6 +611,74 @@ mod tests {
     use std::{fs, os::unix::fs::symlink, sync::Arc, time::SystemTime};
 
     use super::*;
+
+    #[test]
+    fn removal_scan_waits_for_theme_selections_to_commit() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let fixture = include_bytes!("../../../../scripts/fixtures/m4-v04-v06/minimal-theme.zip");
+        let fixture = ThemeImportCandidate::validate(fixture, &renderer, || false)
+            .map_err(|error| format!("{error:?}"))?;
+        let mut host = ThemeHost::new(None);
+        let installed = host.registry.begin_refresh().ok_or("未签发安装代次")?;
+        assert!(
+            host.registry
+                .apply_install(installed, fixture.package().clone())
+        );
+        let id = fixture.package().manifest().id();
+        let selection = host.registry.select(id).ok_or("测试主题未安装")?;
+        let mut settings = Settings::default();
+        let request = host.registry.begin_refresh().ok_or("未签发扫描代次")?;
+        host.pending_scan = Some(CompletedScan {
+            request,
+            explicit: true,
+            result: Ok(BTreeMap::new()),
+        });
+
+        assert!(host.settle_scan(true, &settings).is_none());
+        assert_eq!(host.generation(), installed);
+        assert!(host.busy());
+
+        settings.appearance.installed_theme = Some(selection.clone());
+        settings.highlight.installed_theme = Some(selection);
+        assert!(matches!(
+            host.settle_scan(false, &settings),
+            Some(ScanOutcome::Adopted(Some("theme.selection_unavailable")))
+        ));
+        assert_eq!(host.lost_content.as_deref(), Some(id));
+        assert_eq!(host.lost_code.as_deref(), Some(id));
+        assert!(host.persist_reselections);
+        assert!(!host.busy());
+
+        let restored = host.registry.begin_refresh().ok_or("未签发恢复扫描代次")?;
+        host.pending_scan = Some(CompletedScan {
+            request: restored,
+            explicit: true,
+            result: Ok(BTreeMap::from([(
+                id.to_owned(),
+                ThemeDirectoryStatus::Available(Box::new(fixture.package().clone())),
+            )])),
+        });
+        let _ = host.settle_scan(false, &settings);
+        assert!(host.registry.select(id).is_some());
+        assert!(
+            active_package(
+                &host.registry,
+                settings.appearance.installed_theme.as_ref(),
+                host.lost_content.as_deref(),
+            )
+            .is_none()
+        );
+        assert!(
+            active_package(
+                &host.registry,
+                settings.highlight.installed_theme.as_ref(),
+                host.lost_code.as_deref(),
+            )
+            .is_none()
+        );
+        Ok(())
+    }
 
     #[test]
     fn theme_import_validates_before_creating_and_never_replaces_an_install()

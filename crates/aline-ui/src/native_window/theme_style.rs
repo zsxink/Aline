@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use aline_app_core::{
     AppearanceMode, EffectiveEditor, EffectiveHighlight, ThemeFamily,
-    theme::{ThemeMode, ThemeStyle, ThemeStyles},
+    theme::{ThemeMode, ThemePackage, ThemeStyle, ThemeStyles},
 };
 use gpui::{
     Font, FontFallbacks, FontWeight, Rgba, TextAlign, TextSystem, Window,
@@ -17,6 +17,7 @@ use super::{
     NativeDocumentWindow,
     geometry::{BODY_FONT_SIZE, BODY_LINE_HEIGHT},
     text_field::ChromeColors,
+    theme_assets::ThemeLibrary,
     tokens::{self, CodePalette},
 };
 
@@ -391,38 +392,57 @@ pub(super) struct AppearanceKey {
     family: ThemeFamily,
     mode: AppearanceMode,
     highlight: Option<EffectiveHighlight>,
+    installed_content_generation: Option<u64>,
+    installed_code_generation: Option<u64>,
     font_generation: u64,
     wrap: EditorWrap,
 }
 
+impl AppearanceKey {
+    fn resolve_styles(
+        self,
+        themes: &ThemeLibrary,
+        content: Option<&ThemePackage>,
+        code: Option<&ThemePackage>,
+    ) -> (Rc<ThemeStyles>, Option<Rc<ThemeStyles>>) {
+        let mode = ThemeMode::from_appearance(self.mode, false);
+        let content = themes.styles(self.family, mode, content);
+        let code = self.highlight.map(|highlight| {
+            themes.styles(
+                highlight.resolve_theme(self.family),
+                mode.for_highlight(highlight.code_mode),
+                code,
+            )
+        });
+        (content, code)
+    }
+}
+
 impl NativeDocumentWindow {
     pub(super) fn synchronize_appearance(&mut self, window: &Window, cx: &gpui::App) {
+        let Some(themes) = &self.bundled_themes else {
+            return;
+        };
+        let highlight = self
+            .content_plugins
+            .plugins
+            .highlight
+            .then_some(self.content_plugins.highlight);
+        let installed_content = self.active_content_package();
+        let installed_code = highlight.and_then(|highlight| self.active_code_package(highlight));
         let key = AppearanceKey {
             family: self.content_plugins.app_theme,
             mode: self.content_plugins.app_mode,
-            highlight: self
-                .content_plugins
-                .plugins
-                .highlight
-                .then_some(self.content_plugins.highlight),
+            highlight,
+            installed_content_generation: installed_content.map(|_| self.themes.generation()),
+            installed_code_generation: installed_code.map(|_| self.themes.generation()),
             font_generation: self.fonts.generation(),
             wrap: self.preferences.settings().effective().editor.into(),
-        };
-        let Some(themes) = &self.bundled_themes else {
-            return;
         };
         if self.appearance_key == Some(key) {
             return;
         }
-        let mode = ThemeMode::from_appearance(key.mode, false);
-        let styles = themes.styles(key.family, mode, None);
-        let highlight = key.highlight.map(|highlight| {
-            themes.styles(
-                highlight.resolve_theme(key.family),
-                mode.for_highlight(highlight.code_mode),
-                None,
-            )
-        });
+        let (styles, highlight) = key.resolve_styles(themes, installed_content, installed_code);
         let generation = self.appearance.generation.saturating_add(1);
         self.appearance = NativeTheme::resolve(
             styles,
@@ -439,5 +459,112 @@ impl NativeDocumentWindow {
         } else {
             WindowBackgroundAppearance::Opaque
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aline_app_core::{
+        HighlightModeChoice, HighlightThemeChoice,
+        theme::{ThemeDocuments, ThemeError, ThemeOrigin},
+    };
+
+    use super::*;
+
+    fn installed_theme(
+        id: &str,
+        background: &str,
+        dark_code: &str,
+        sepia_code: &str,
+    ) -> Result<ThemePackage, ThemeError> {
+        let manifest = format!(
+            r#"{{"schemaVersion":1,"id":"{id}","name":"主题","version":"1.0.0",
+                "files":{{"markdown":"markdown.json","application":"application.json",
+                          "highlight":"highlight.json"}},
+                "previews":{{"light":"previews/light.png","dark":"previews/dark.png",
+                             "sepia":"previews/sepia.png"}}}}"#
+        );
+        let markdown =
+            format!(r##"{{"common":{{"codeBlock":{{"background":"#{background}"}}}}}}"##);
+        let application = format!(r##"{{"common":{{"colors":{{"window":"#{background}"}}}}}}"##);
+        let highlight = format!(
+            r##"{{"modes":{{"dark":{{"codeBlock":{{"background":"#{dark_code}"}}}},
+                          "sepia":{{"codeBlock":{{"background":"#{sepia_code}"}}}}}}}}"##
+        );
+        ThemePackage::parse(
+            ThemeDocuments {
+                manifest: manifest.as_bytes(),
+                markdown: markdown.as_bytes(),
+                application: application.as_bytes(),
+                highlight: highlight.as_bytes(),
+            },
+            ThemeOrigin::Installed,
+        )
+    }
+
+    #[test]
+    fn installed_styles_keep_content_and_code_package_modes_independent() -> Result<(), ThemeError>
+    {
+        let themes = ThemeLibrary::load()?;
+        let content = installed_theme("sample-content", "123456", "234567", "345678")?;
+        let code = installed_theme("sample-code", "456789", "56789a", "6789ab")?;
+        let mut key = AppearanceKey {
+            family: ThemeFamily::GitHub,
+            mode: AppearanceMode::Sepia,
+            highlight: Some(EffectiveHighlight {
+                code_theme: HighlightThemeChoice::Fixed(ThemeFamily::GitHub),
+                code_mode: HighlightModeChoice::Dark,
+            }),
+            installed_content_generation: Some(1),
+            installed_code_generation: Some(1),
+            font_generation: 0,
+            wrap: EditorWrap::default(),
+        };
+        let (styles, highlight) = key.resolve_styles(&themes, Some(&content), Some(&code));
+        assert_eq!(
+            styles.application().color(&["colors", "window"]),
+            Some(0x123456)
+        );
+        assert_eq!(
+            styles.markdown().color(&["codeBlock", "background"]),
+            Some(0x123456)
+        );
+        assert_eq!(
+            styles.code_color(
+                "background",
+                highlight.as_deref().map(ThemeStyles::highlight)
+            ),
+            Some(0x56789a)
+        );
+
+        // 固定高亮家族失效后回到 GitHub，固定暗色保留。
+        let (styles, highlight) = key.resolve_styles(&themes, Some(&content), None);
+        let root_dark = themes.styles(ThemeFamily::GitHub, ThemeMode::Dark, None);
+        assert_eq!(
+            styles.code_color(
+                "background",
+                highlight.as_deref().map(ThemeStyles::highlight)
+            ),
+            root_dark.highlight().color(&["codeBlock", "background"])
+        );
+
+        key.highlight = Some(EffectiveHighlight {
+            code_theme: HighlightThemeChoice::FollowApp,
+            code_mode: HighlightModeChoice::FollowApp,
+        });
+        let (styles, highlight) = key.resolve_styles(&themes, Some(&content), Some(&content));
+        assert_eq!(
+            styles.code_color(
+                "background",
+                highlight.as_deref().map(ThemeStyles::highlight)
+            ),
+            Some(0x345678)
+        );
+
+        key.highlight = None;
+        let (styles, highlight) = key.resolve_styles(&themes, Some(&content), None);
+        assert!(highlight.is_none());
+        assert_eq!(styles.code_color("background", None), Some(0x123456));
+        Ok(())
     }
 }

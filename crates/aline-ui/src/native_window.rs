@@ -2103,6 +2103,7 @@ struct NativeDocumentWindow {
     recovery_panel_task: Option<Task<()>>,
     external_task: Option<Task<()>>,
     activation_subscription: Option<Subscription>,
+    appearance_subscription: Option<Subscription>,
     parse_task: Option<Task<()>>,
     find_panel: Option<(Entity<FindPanel>, Subscription)>,
     find_return_focus: Option<FocusHandle>,
@@ -2164,6 +2165,17 @@ struct NativeDocumentWindow {
 }
 
 impl NativeDocumentWindow {
+    fn system_appearance_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = self.preferences.settings().effective();
+        let mode = effective_content_mode(settings.appearance.mode, window.appearance());
+        if mode == self.content_plugins.app_mode {
+            return;
+        }
+        self.content_plugins.app_mode = mode;
+        self.synchronize_appearance(window, cx);
+        cx.notify();
+    }
+
     fn new(
         copy: NativeWindowCopy,
         preferences: preferences::Preferences,
@@ -2226,6 +2238,7 @@ impl NativeDocumentWindow {
             recovery_panel_task: None,
             external_task: None,
             activation_subscription: None,
+            appearance_subscription: None,
             parse_task: None,
             find_panel: None,
             find_return_focus: None,
@@ -2336,6 +2349,13 @@ impl NativeDocumentWindow {
             }
         });
         state.activation_subscription = Some(activation);
+        let weak = cx.entity().downgrade();
+        state.appearance_subscription =
+            Some(window.observe_window_appearance(move |window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.system_appearance_changed(window, cx);
+                });
+            }));
         state.asset_preview.install_quit_hook(cx);
         state.update_menu(cx);
         state.start_theme_scan(false, window, cx);
@@ -4473,7 +4493,8 @@ impl NativeDocumentWindow {
     }
 
     fn route_tab(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.move_insert_dialog_focus(backward, window, cx)
+        if self.move_quick_appearance_focus(backward, window, cx)
+            || self.move_insert_dialog_focus(backward, window, cx)
             || self.move_context_menu_focus(backward, window, cx)
             || self.move_table_menu_focus(backward, window, cx)
             || (self.focus.is_focused(window) && self.markdown_key("tab", backward, window, cx))
@@ -5253,6 +5274,7 @@ impl Render for NativeDocumentWindow {
                     })
                 }))
         };
+        let status = status.child(self.render_quick_appearance(cx));
         let content = shell::content_row().child(
             div()
                 .flex_1()
@@ -5363,6 +5385,7 @@ impl Render for NativeDocumentWindow {
                 if this.dismiss_pdf_margins(window, cx)
                     || this.dismiss_formula_color(window, cx)
                     || this.cancel_code_language_menu(window, cx)
+                    || this.dismiss_quick_appearance(window, cx)
                 {
                     return;
                 }
@@ -5449,6 +5472,7 @@ impl Render for NativeDocumentWindow {
             .children(self.offscreen_input(cx))
             .child(content)
             .child(status)
+            .children(self.render_quick_appearance_options(window, cx))
             .children(self.render_table_menu(window, cx))
             .children(self.render_code_language_menu(window, cx))
             .children(self.render_context_menu(window, cx))

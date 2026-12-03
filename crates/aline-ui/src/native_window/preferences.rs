@@ -163,6 +163,7 @@ impl NativeDocumentWindow {
         if self.preferences.is_open() {
             return;
         }
+        self.dismiss_quick_appearance(window, cx);
         if self.has_unsettled_input()
             || self
                 .state
@@ -276,10 +277,11 @@ impl NativeDocumentWindow {
         .into_any_element()
     }
 
-    pub(super) fn render_preferences(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_preferences(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(preview) = self.render_theme_preview(cx) {
             return preview;
         }
+        self.prepare_theme_preview_focus(cx);
         let Some(page) = &self.preferences.page else {
             return div().into_any_element();
         };
@@ -540,6 +542,14 @@ impl NativeDocumentWindow {
     fn render_highlight_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let text = |key| label(&self.copy.translator, key);
         let settings = self.preferences.settings.effective();
+        let fixed_package = self
+            .preferences
+            .settings
+            .highlight
+            .installed_theme
+            .as_ref()
+            .and_then(|_| self.active_code_package(settings.highlight))
+            .map(|package| package.manifest().id());
         use HighlightThemeChoice::{Fixed, FollowApp};
         let themes = [
             ("settings.follow_app", FollowApp),
@@ -581,11 +591,7 @@ impl NativeDocumentWindow {
                                     key,
                                     text(key),
                                     Some(
-                                        self.preferences
-                                            .settings()
-                                            .highlight
-                                            .installed_theme
-                                            .is_none()
+                                        fixed_package.is_none()
                                             && choice == settings.highlight.code_theme,
                                     ),
                                     cx.listener(move |this, _, window, cx| {
@@ -599,13 +605,7 @@ impl NativeDocumentWindow {
                             .children(self.themes.installed_packages().map(|package| {
                                 let manifest = package.manifest();
                                 let id = manifest.id().to_owned();
-                                let selected = self
-                                    .preferences
-                                    .settings()
-                                    .highlight
-                                    .installed_theme
-                                    .as_ref()
-                                    .is_some_and(|selection| selection.id() == id);
+                                let selected = fixed_package == Some(id.as_str());
                                 settings_button(
                                     &self.appearance,
                                     "fixed-installed-code",

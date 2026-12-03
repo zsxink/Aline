@@ -1,15 +1,15 @@
 //! 设置页和状态栏的主题选择共用全局设置，预览只改变局部界面状态。
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use aline_app_core::{AppearanceMode, Section, ThemeFamily, theme::ThemeMode};
 use gpui::{
-    AnyElement, Context, FocusHandle, Image, ImageFormat, ImageSource, KeyDownEvent, ObjectFit,
-    SharedString, Window, div, img, prelude::*, px, rgb,
+    AnyElement, Context, FocusHandle, Image, ImageFormat, ImageSource, KeyDownEvent, MouseButton,
+    ObjectFit, SharedString, Window, div, img, prelude::*, px, rgb,
 };
 
 use super::{NativeDocumentWindow, label, settings_button};
-use crate::native_window::{theme_assets, tokens};
+use crate::native_window::{geometry::STATUSBAR_HEIGHT, theme_assets, tokens};
 
 const MODES: [(AppearanceMode, &str); 4] = [
     (AppearanceMode::FollowSystem, "settings.follow_system"),
@@ -51,10 +51,18 @@ pub(super) struct ThemePreview {
     return_focus: FocusHandle,
 }
 
+struct QuickAppearance {
+    focus: FocusHandle,
+    return_focus: FocusHandle,
+}
+
 #[derive(Default)]
 pub(super) struct AppearanceControls {
-    pub(super) quick_open: bool,
+    quick: Option<QuickAppearance>,
     preview: Option<ThemePreview>,
+    bundled_preview_focus: BTreeMap<&'static str, FocusHandle>,
+    installed_preview_focus: BTreeMap<String, FocusHandle>,
+    preview_focus_generation: Option<u64>,
     images: [[Option<Arc<Image>>; 3]; 4],
 }
 
@@ -112,6 +120,10 @@ impl NativeDocumentWindow {
                     label(translator, key),
                     Some(effective.mode == mode),
                     cx.listener(move |this, _, window, cx| {
+                        if this.preferences.writing() {
+                            return;
+                        }
+                        this.dismiss_quick_appearance(window, cx);
                         let mut candidate = this.preferences.settings().clone();
                         candidate.appearance.mode = Some(mode);
                         this.save_preferences(candidate, window, cx);
@@ -120,16 +132,40 @@ impl NativeDocumentWindow {
             }))
     }
 
+    pub(super) fn prepare_theme_preview_focus(&mut self, cx: &mut Context<Self>) {
+        let controls = &mut self.preferences.appearance_controls;
+        for (family, _, _) in FAMILIES {
+            controls
+                .bundled_preview_focus
+                .entry(family.token())
+                .or_insert_with(|| cx.focus_handle().tab_stop(true));
+        }
+        let generation = self.themes.generation();
+        if controls.preview_focus_generation == Some(generation) {
+            return;
+        }
+        controls.preview_focus_generation = Some(generation);
+        let mut previous = std::mem::take(&mut controls.installed_preview_focus);
+        controls.installed_preview_focus = self
+            .themes
+            .installed_packages()
+            .map(|package| {
+                let id = package.manifest().id();
+                let focus = previous
+                    .remove(id)
+                    .unwrap_or_else(|| cx.focus_handle().tab_stop(true));
+                (id.to_owned(), focus)
+            })
+            .collect();
+    }
+
     pub(super) fn render_appearance_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let translator = &self.copy.translator;
         let mode = self.resolved_theme_mode();
         let theme = self.preferences.settings().effective().appearance.theme;
         let installed = self
-            .preferences
-            .settings()
-            .appearance
-            .installed_theme
-            .is_some();
+            .active_content_package()
+            .map(|package| package.manifest().id());
         div()
             .id("appearance-settings")
             .mt_6()
@@ -168,7 +204,7 @@ impl NativeDocumentWindow {
                                 &self.appearance,
                                 "select-theme",
                                 title,
-                                Some(!installed && theme == family),
+                                Some(installed.is_none() && theme == family),
                                 cx.listener(move |this, _, window, cx| {
                                     this.select_bundled_theme(family, window, cx)
                                 }),
@@ -192,6 +228,13 @@ impl NativeDocumentWindow {
                                         )
                                     }),
                                 )
+                                .when_some(
+                                    self.preferences
+                                        .appearance_controls
+                                        .bundled_preview_focus
+                                        .get(family.token()),
+                                    |button, focus| button.track_focus(focus),
+                                )
                                 .aria_label(preview_label)
                                 .when_some(
                                     preview,
@@ -209,15 +252,10 @@ impl NativeDocumentWindow {
                         let manifest = package.manifest();
                         let id = manifest.id().to_owned();
                         let preview_id = id.clone();
+                        let select_id = id.clone();
                         let title = SharedString::from(manifest.name().to_owned());
                         let preview_title = title.clone();
-                        let selected = self
-                            .preferences
-                            .settings()
-                            .appearance
-                            .installed_theme
-                            .as_ref()
-                            .is_some_and(|selection| selection.id() == id);
+                        let selected = installed == Some(id.as_str());
                         let image = self
                             .themes
                             .installed_preview(&id, mode)
@@ -239,7 +277,7 @@ impl NativeDocumentWindow {
                                 title.clone(),
                                 Some(selected),
                                 cx.listener(move |this, _, window, cx| {
-                                    this.select_installed_theme(&id, window, cx)
+                                    this.select_installed_theme(&select_id, window, cx)
                                 }),
                             ))
                             .child(
@@ -260,6 +298,13 @@ impl NativeDocumentWindow {
                                             cx,
                                         )
                                     }),
+                                )
+                                .when_some(
+                                    self.preferences
+                                        .appearance_controls
+                                        .installed_preview_focus
+                                        .get(&id),
+                                    |button, focus| button.track_focus(focus),
                                 )
                                 .aria_label(theme_preview_label(translator, &title))
                                 .when_some(
@@ -289,101 +334,180 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.preferences.writing() {
+            return;
+        }
         let mut candidate = self.preferences.settings().clone();
         candidate.appearance.theme = Some(family);
         candidate.appearance.installed_theme = None;
-        self.preferences.appearance_controls.quick_open = false;
+        self.dismiss_quick_appearance(window, cx);
         self.save_preferences(candidate, window, cx);
     }
 
-    // 快捷外观切换待工具栏接入（任务 5.5）。
-    #[expect(dead_code, reason = "快捷外观切换待任务 5.5 的工具栏接入调用")]
     pub(in crate::native_window) fn render_quick_appearance(
         &self,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> AnyElement {
         let translator = &self.copy.translator;
         let resolved = match self.resolved_theme_mode() {
             ThemeMode::Light => "settings.light",
             ThemeMode::Dark => "settings.dark",
             ThemeMode::Sepia => "settings.sepia",
         };
-        let open = self.preferences.appearance_controls.quick_open;
-        Some(
-            div()
-                .id("appearance-status-controls")
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().child(label(translator, resolved)))
-                .child(settings_button(
+        let open = self.preferences.appearance_controls.quick.is_some();
+        div()
+            .id("appearance-status-controls")
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().child(label(translator, resolved)))
+            .child(
+                settings_button(
                     &self.appearance,
                     "quick-theme",
                     label(translator, "theme.menu"),
                     Some(open),
-                    cx.listener(|this, _, _, cx| {
-                        this.preferences.appearance_controls.quick_open =
-                            !this.preferences.appearance_controls.quick_open;
-                        cx.notify();
+                    cx.listener(|this, _, window, cx| {
+                        if !this.dismiss_quick_appearance(window, cx) {
+                            let return_focus =
+                                window.focused(cx).unwrap_or_else(|| this.focus.clone());
+                            let focus = cx.focus_handle();
+                            focus.focus(window, cx);
+                            this.preferences.appearance_controls.quick = Some(QuickAppearance {
+                                focus,
+                                return_focus,
+                            });
+                            cx.notify();
+                        }
                     }),
-                ))
-                .into_any_element(),
-        )
+                )
+                .h(px(24.)),
+            )
+            .into_any_element()
     }
 
-    #[expect(dead_code, reason = "快捷外观切换待任务 5.5 的工具栏接入调用")]
+    pub(in crate::native_window) fn dismiss_quick_appearance(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(quick) = self.preferences.appearance_controls.quick.take() else {
+            return false;
+        };
+        quick.return_focus.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    pub(in crate::native_window) fn move_quick_appearance_focus(
+        &mut self,
+        backward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(quick) = &self.preferences.appearance_controls.quick else {
+            return false;
+        };
+        if backward {
+            window.focus_prev(cx);
+        } else {
+            window.focus_next(cx);
+        }
+        if !quick.focus.contains_focused(window, cx) {
+            self.preferences.appearance_controls.quick = None;
+            cx.notify();
+        }
+        true
+    }
+
     pub(in crate::native_window) fn render_quick_appearance_options(
         &self,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        self.preferences.appearance_controls.quick_open.then(|| {
-            let translator = &self.copy.translator;
-            let settings = self.preferences.settings();
-            let theme = settings.effective().appearance.theme;
-            let installed = settings.appearance.installed_theme.is_some();
+        let quick = self.preferences.appearance_controls.quick.as_ref()?;
+        let translator = &self.copy.translator;
+        let theme = self.preferences.settings().effective().appearance.theme;
+        let installed = self
+            .active_content_package()
+            .map(|package| package.manifest().id());
+        let viewport = window.viewport_size();
+        let panel = div()
+            .id("quick-theme-options")
+            .track_focus(&quick.focus)
+            .tab_group()
+            .tab_stop(false)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let backward = match event.keystroke.key.as_str() {
+                    "up" | "left" => true,
+                    "down" | "right" => false,
+                    _ => return,
+                };
+                this.move_quick_appearance_focus(backward, window, cx);
+                cx.stop_propagation();
+            }))
+            .absolute()
+            .right_2()
+            .bottom(px(STATUSBAR_HEIGHT))
+            .w(px(340.).min((viewport.width - px(16.)).max(px(1.))))
+            .max_h(px(260.).min((viewport.height - px(STATUSBAR_HEIGHT)).max(px(1.))))
+            .overflow_y_scroll()
+            .occlude()
+            .rounded_md()
+            .bg(rgb(self.appearance.chrome("surface", tokens::SURFACE)))
+            .text_color(rgb(self.appearance.chrome("text", tokens::TEXT)))
+            .px_3()
+            .py_2()
+            .border_1()
+            .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(self.render_mode_options(cx))
+            .children(FAMILIES.map(|(family, key, _)| {
+                settings_button(
+                    &self.appearance,
+                    key,
+                    label(translator, key),
+                    Some(installed.is_none() && family == theme),
+                    cx.listener(move |this, _, window, cx| {
+                        this.select_bundled_theme(family, window, cx)
+                    }),
+                )
+            }))
+            .children(self.themes.installed_packages().map(|package| {
+                let manifest = package.manifest();
+                let id = manifest.id().to_owned();
+                let selected = installed == Some(id.as_str());
+                settings_button(
+                    &self.appearance,
+                    "quick-installed-theme",
+                    SharedString::from(manifest.name().to_owned()),
+                    Some(selected),
+                    cx.listener(move |this, _, window, cx| {
+                        if this.preferences.writing() {
+                            return;
+                        }
+                        this.dismiss_quick_appearance(window, cx);
+                        this.select_installed_theme(&id, window, cx);
+                    }),
+                )
+                .id(SharedString::from(manifest.id().to_owned()))
+            }));
+        Some(
             div()
-                .id("quick-theme-options")
-                .px_3()
-                .py_2()
-                .border_t_1()
-                .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .child(self.render_mode_options(cx))
-                .children(FAMILIES.map(|(family, key, _)| {
-                    settings_button(
-                        &self.appearance,
-                        key,
-                        label(translator, key),
-                        Some(!installed && family == theme),
-                        cx.listener(move |this, _, window, cx| {
-                            this.select_bundled_theme(family, window, cx)
-                        }),
-                    )
-                }))
-                .children(self.themes.installed_packages().map(|package| {
-                    let manifest = package.manifest();
-                    let id = manifest.id().to_owned();
-                    let selected = settings
-                        .appearance
-                        .installed_theme
-                        .as_ref()
-                        .is_some_and(|selection| selection.id() == id);
-                    settings_button(
-                        &self.appearance,
-                        "quick-installed-theme",
-                        SharedString::from(manifest.name().to_owned()),
-                        Some(selected),
-                        cx.listener(move |this, _, window, cx| {
-                            this.preferences.appearance_controls.quick_open = false;
-                            this.select_installed_theme(&id, window, cx);
-                        }),
-                    )
-                    .id(SharedString::from(manifest.id().to_owned()))
-                }))
-                .into_any_element()
-        })
+                .absolute()
+                .inset_0()
+                .child(div().absolute().inset_0().occlude().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.dismiss_quick_appearance(window, cx);
+                        cx.stop_propagation();
+                    }),
+                ))
+                .child(panel)
+                .into_any_element(),
+        )
     }
 
     fn open_theme_preview(
@@ -396,7 +520,13 @@ impl NativeDocumentWindow {
         let Some(page) = &self.preferences.page else {
             return;
         };
-        let return_focus = window.focused(cx).unwrap_or_else(|| page.focus.clone());
+        let controls = &self.preferences.appearance_controls;
+        let return_focus = match &theme {
+            PreviewTheme::Bundled(family) => controls.bundled_preview_focus.get(family.token()),
+            PreviewTheme::Installed(id) => controls.installed_preview_focus.get(id),
+        }
+        .cloned()
+        .unwrap_or_else(|| page.focus.clone());
         let focus = cx.focus_handle().tab_stop(true);
         focus.focus(window, cx);
         let mode = self.resolved_theme_mode();
@@ -411,6 +541,35 @@ impl NativeDocumentWindow {
             return_focus,
         });
         cx.notify();
+    }
+
+    pub(in crate::native_window) fn refresh_open_theme_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ThemePreview {
+            theme: PreviewTheme::Installed(id),
+            mode,
+            ..
+        }) = &self.preferences.appearance_controls.preview
+        else {
+            return;
+        };
+        if self
+            .themes
+            .installed_packages()
+            .any(|package| package.manifest().id() == id)
+        {
+            let (id, mode) = (id.clone(), *mode);
+            self.load_installed_theme_preview(&id, mode, window, cx);
+        } else {
+            self.preferences.appearance_controls.preview = None;
+            if let Some(page) = &self.preferences.page {
+                page.focus.focus(window, cx);
+            }
+            cx.notify();
+        }
     }
 
     pub(super) fn close_theme_preview(
