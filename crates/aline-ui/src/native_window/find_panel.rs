@@ -472,20 +472,6 @@ impl FindPanel {
         }
     }
 
-    // 查找面板的焦点查询待后续与设置面板焦点迁移一并接入（任务 5.4）。
-    #[expect(
-        dead_code,
-        reason = "查找面板焦点查询待任务 5.4 的统一设置面板焦点迁移接入"
-    )]
-    pub(super) fn focused_field(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
-        [&self.query, &self.replacement]
-            .into_iter()
-            .find_map(|field| {
-                let focus = field.read(cx).focus_handle();
-                focus.is_focused(window).then(|| focus.clone())
-            })
-    }
-
     pub(super) fn is_composing(&self, cx: &App) -> bool {
         self.query.read(cx).is_composing() || self.replacement.read(cx).is_composing()
     }

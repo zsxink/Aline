@@ -2,10 +2,11 @@
 
 use gpui::{Action, Context, KeyContext, Menu, MenuItem, PromptButton, PromptLevel, Window};
 
-use super::{NativeDocumentWindow, OpenPreferences, label};
+use super::{ClosePreferences, NativeDocumentWindow, OpenPreferences, label};
 use crate::native_window::{
-    CancelNavigation, CancelSaveWait, CloseDocument, Copy, Cut, OpenDocument, OpenFind, Paste,
-    PastePlain, Redo, SaveAs, SaveDocument, SelectAll, Undo, markdown_commands,
+    CancelNavigation, CancelSaveWait, CloseDocument, Copy, Cut, FocusNext, FocusPrevious,
+    OpenDocument, OpenFind, Paste, PastePlain, Redo, SaveAs, SaveDocument, SelectAll, Undo,
+    markdown_commands,
 };
 
 gpui::actions!(m4_settings, [ShowShortcuts, ShowAbout]);
@@ -54,27 +55,34 @@ impl NativeDocumentWindow {
             ("action.italic", &markdown_commands::Italic),
             ("action.link", &markdown_commands::Link),
         ];
+        let preferences_actions: &[(&str, &dyn Action)] = &[
+            ("settings.close_preferences", &ClosePreferences),
+            ("settings.focus_next", &FocusNext),
+            ("settings.focus_previous", &FocusPrevious),
+        ];
         let window_ref = &*window;
-        let details = [("M1Window", window_actions), ("M2Editor", editor_actions)]
-            .into_iter()
-            .filter_map(|(context, actions)| Some((KeyContext::parse(context).ok()?, actions)))
-            .flat_map(|(context, actions)| {
-                actions.iter().filter_map(move |(key, action)| {
-                    let binding = window_ref.highest_precedence_binding_for_action_in_context(
-                        *action,
-                        context.clone(),
-                    )?;
-                    let keys = binding
-                        .keystrokes()
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    Some(format!("{}    {keys}", label(translator, key)))
-                })
+        let details = [
+            ("M1Window", window_actions),
+            ("M2Editor", editor_actions),
+            ("M4Preferences", preferences_actions),
+        ]
+        .into_iter()
+        .filter_map(|(context, actions)| Some((KeyContext::parse(context).ok()?, actions)))
+        .flat_map(|(context, actions)| {
+            actions.iter().filter_map(move |(key, action)| {
+                let binding = window_ref
+                    .highest_precedence_binding_for_action_in_context(*action, context.clone())?;
+                let keys = binding
+                    .keystrokes()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Some(format!("{}    {keys}", label(translator, key)))
             })
-            .collect::<Vec<_>>()
-            .join("\n");
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
         self.show_information("settings.shortcuts", &details, window, cx);
     }
 

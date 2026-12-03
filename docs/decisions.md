@@ -1505,3 +1505,18 @@ M5 交接依赖：共用标签栏、文件树与多窗路径回归（`plugin-ui-
 **范围限制：** Windows/Linux/Intel Mac、其他系统版本与不同缩放未测；正式 V1 仍是三平台同发目标，当前开发验收仅限 macOS。M4 的通过不改变正式发布出口，也不改变已确认的安全/依赖限制。
 
 **文档索引同步：** 出口与归档同时把 `AGENTS.md` 的当前状态、`docs/development-process.md` 的阶段序列与 W 轨状态、`docs/v1-architecture.md` §13 的 M4 行补写为 M4 已出口并归档，与 `docs/README.md`、验证计划和本决定保持一致。这些是现状索引的补写，不改写既往阶段的记录。
+
+## 48. 2026-12-03 M4 出口后补齐快捷键上下文与查找面板豁免
+
+用户在 M4 出口并归档后要求把剩余两处代码改动提交。这两处正好是 §47 按用户裁决**明确保留为开放**的两项缺口（当时裁决为「出口前只补隐藏 staging/隔离目录清理与独立诊断这一项」，明确不补 `M4Preferences` 快捷键上下文、不补查找面板 `dead_code` 豁免）。本决定按用户后续指令闭合这两项，§47 的原文与当时的裁决依据原样保留不改写。
+
+**闭合的两项：**
+
+- 快捷键一览收录 `M4Preferences` 上下文。`crates/aline-ui/src/native_window/preferences/information.rs` 原本只枚举 `M1Window` 与 `M2Editor` 两个上下文；现补入 `M4Preferences`，列出关闭设置面板（Escape）、聚焦下一个控件（Tab）与聚焦上一个控件（Shift-Tab）三项，对应 `crates/aline-ui/src/native_window.rs` 中既有的 `M4Preferences` 上下文键位绑定——该绑定在本次改动前已存在，本次只让一览面板读得到它，文案键 `settings.close_preferences`／`settings.focus_next`／`settings.focus_previous` 在中英双语 catalog 中已具备。查找与替换动作（`settings.shortcut_cancel`）仍归 `M1Window` 的 Escape 绑定，未重复列入。
+- 查找面板的 `#[expect(dead_code)]` 豁免移除。`crates/aline-ui/src/native_window/find_panel.rs` 原 `focused_field` 是为「后续与设置面板焦点迁移一并接入」预留的查询方法，带 `#[expect(dead_code)]` 豁免；该预留未接入，现整体删除。全仓库检索确认无任何引用点，删除后不改变查找面板的焦点行为：面板仍以 `focus` 句柄承载，`focus()` 聚焦查询框，`contains_focus()` 供宿主判断面板是否持有焦点，Tab 顺序仍由 `route_tab` → `move_window_focus` → `window.focus_next/focus_prev` 的既有路径决定。
+
+**范围与证据：** 两项均属 M4 出口前登记的同类缺口（5.4 的快捷键上下文与查找面板豁免），不引入新能力、不改变产品范围。改动为无头可判的两处局部修改：快捷键一览按上下文过滤既有绑定，不新增键位；查找面板只删除无引用的预留方法。门禁 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（1465 通过／0 失败／4 忽略，95 个测试二进制）、`scripts/check_ui_catalog.py` 与 `scripts/check_ui_tokens.py` 均通过。**未做实窗取证：** 快捷键一览的实际呈现、设置页 Tab 循环与查找面板焦点未在真实窗口复验，仍属 UI §14 与 V-09 的未测项；本决定不追认为实窗通过。
+
+**仍在登记的缺口：** §47 的其余两项不变——侧栏与位置标题只随滚轮事件同步（拖动滚动条或惯性滚动时不同步）、设置持久化只在 macOS arm64 取证。`==mark==` 背景色按已知限制登记的处置不变，自带字体主题包本版仍不发布。§47 的出口依据、逐 AC 覆盖、V-01～V-09 均未整项通过的结论，以及 M5 入口解锁与交接依赖均不因本次补齐而改变。
+
+**文档同步：** 归档变更 `openspec/changes/archive/2026-12-03-m4-plugins-and-themes/tasks.md` 的 5.4 与 6.3 条目按追加方式补记本决定，未改写 2026-12-03 出口确认时的原始记录。
