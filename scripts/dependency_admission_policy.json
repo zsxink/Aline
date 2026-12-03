@@ -454,6 +454,7 @@
       "id": "theme-path-unicode",
       "rule": {
         "kind": "closure",
+        "optional": true,
         "roots": [
           "icu_normalizer",
           "unicase"

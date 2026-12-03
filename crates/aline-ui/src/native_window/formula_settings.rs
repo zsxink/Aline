@@ -103,9 +103,9 @@ impl NativeDocumentWindow {
             return None;
         }
         let fallback = if prefers_light_ink(self.formula_surface()) {
-            0xFFFFFF
+            tokens::INK_ON_DARK
         } else {
-            0
+            tokens::INK_ON_LIGHT
         };
         let color = self.appearance.content(&["formula", "color"], fallback);
         let [_, red, green, blue] = color.to_be_bytes();

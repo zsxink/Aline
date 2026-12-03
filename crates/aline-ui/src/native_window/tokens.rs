@@ -24,6 +24,8 @@ mod palette {
     pub(super) const RED_500: u32 = 0xCF222E;
     // 阅读器既有滚动条滑块候选色；V-09 未冻结该值。
     pub(super) const GRAY_500: u32 = 0x8C959F;
+    // 自绘内容按底色亮度选择的对比墨色：浅底用深墨，深底用浅墨。
+    pub(super) const BLACK: u32 = 0x000000;
     // 窗口既有 RGBA 全透明边框，保留控件边框几何。
     pub(super) const TRANSPARENT: u32 = 0x00000000;
 }
@@ -46,6 +48,10 @@ pub(super) const ALERT_CAUTION: u32 = palette::RED_500;
 pub(super) const LINK: u32 = palette::BLUE_500;
 pub(super) const SCROLLBAR_RAIL: u32 = palette::GRAY_050;
 pub(super) const SCROLLBAR_THUMB: u32 = palette::GRAY_500;
+/// 浅底上的对比墨色。
+pub(super) const INK_ON_LIGHT: u32 = palette::BLACK;
+/// 深底上的对比墨色。
+pub(super) const INK_ON_DARK: u32 = palette::WHITE;
 pub(super) const TRANSPARENT_BORDER: u32 = palette::TRANSPARENT;
 
 #[cfg(test)]
@@ -83,6 +89,12 @@ mod tests {
                 0xF6F8FA, 0x8C959F, 0x00000000,
             ]
         );
+    }
+
+    #[test]
+    fn contrast_ink_pair_is_dark_on_light_and_light_on_dark() {
+        // 公式等自绘内容按底色亮度选墨色；数值沿用改写前的白/黑字面量。
+        assert_eq!([INK_ON_LIGHT, INK_ON_DARK], [0x000000, 0xFFFFFF]);
     }
 }
 

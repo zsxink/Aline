@@ -98,7 +98,7 @@ def run(output=None):
                                expectation="实际 Cargo 解析本地隔离 fixture 应成功；后续守卫判断违规")
         tree, tr = command(label + "-tree", ["cargo", "tree"] + common + ["--workspace", "--target", "all", "-e", "normal,build,dev", "--prefix", "none", "--format", "{p}"] + feature_args,
                            expectation="实际 Cargo tree 保留真实包名/alias/kind/target；未执行构建")
-        invoke(label, project, metadata, tree, mr, tr, scenario, expected, diagnostic)
+        invoke(label, project, metadata, tree, mr, tr, scenario, expected, diagnostic, admission=ADMISSION_POLICY)
 
     # 全部漂移样例基于正式实际图，但明确是合成变异，不当作 Cargo 原输出。
     baseline = ROOT / "scripts/fixtures/engineering/live-graphs"
@@ -136,6 +136,13 @@ def run(output=None):
         baseline_policy["scenarios"][scenario]["gpui_subtree_sha256"] = digest
     frozen_policy_path = fixtures / "frozen-m0-engineering-policy.json"
     write_json(frozen_policy_path, baseline_policy)
+    # 2026-12-03：M4 准入策略新增 theme-path-unicode 闭包分组后，其登记入边包含 M4 新增的
+    # aline-ui 直连边；冻结 M0 图里没有这两条边，冻结图若继续读现行准入策略，历史反例会被
+    # 新值漂移（与 2026-11-12 工程策略同一处置）。因此冻结图连同冻结准入策略副本一起判定，
+    # 现行准入策略仍由正式图门禁与最小夹具覆盖。
+    frozen_admission_source = baseline / "admission-policy-baseline.json"
+    frozen_admission_path = fixtures / "frozen-m0-admission-policy.json"
+    write_json(frozen_admission_path, load_json(frozen_admission_source))
     def mutation(label, mutate, diagnostic, expected=1):
         project = fixtures / label
         project.mkdir(exist_ok=True)
@@ -150,8 +157,8 @@ def run(output=None):
             record=project/(kind+".synthetic-command.json")
             write_json(record, {"evidence_kind":"明确合成变异，不是实际Cargo命令输出", "argv":argv,"exit_code":0,"stdout_sha256":sha256(path)})
             records.append(record)
-        write_json(project / "fixture.json", {"kind":"明确的图/lock变异", "base":str(baseline),"transformation":label,"independent_expectation":"现行架构§3.2精确身份/边/target/features；任务2.2"})
-        invoke(label,project,metadata,tree_path,*records,expected=expected,diagnostic=diagnostic,policy=frozen_policy_path)
+        write_json(project / "fixture.json", {"kind":"明确的图/lock变异", "base":str(baseline),"transformation":label,"admission_policy":"冻结 M0 准入策略副本","independent_expectation":"现行架构§3.2精确身份/边/target/features；任务2.2"})
+        invoke(label,project,metadata,tree_path,*records,expected=expected,diagnostic=diagnostic,policy=frozen_policy_path,admission=frozen_admission_path)
     def node(data,name):
         identity=next(p["id"] for p in data["packages"] if p["name"]==name)
         return next(n for n in data["resolve"]["nodes"] if n["id"]==identity)
@@ -235,35 +242,37 @@ def run(output=None):
     def extra_lock(data, tree, lock):
         return data, tree, lock + '\n[[package]]\nname = "orphan-lock-entry"\nversion = "0.0.0"\n'
     mutation("negative-extra-lock-package", extra_lock, "Cargo.lock 存在 metadata 未出现的包")
-    empty_allowed = load_json(ADMISSION_POLICY)
+    # 冻结图上的准入策略反例以冻结准入策略副本为基线改动，与图保持同一时代，
+    # 避免现行策略的新分组/新入边把反例挤到别的失败原因上。
+    empty_allowed = load_json(frozen_admission_path)
     empty_allowed["license"]["allowed"] = []
     empty_allowed_path = fixtures / "negative-admission-empty-allowed-policy.json"
     empty_allowed_path.write_text(json.dumps(empty_allowed, ensure_ascii=False))
     invoke("negative-admission-empty-allowed", baseline_project, baseline / "all-metadata.json", baseline / "all-tree.txt",
            baseline_metadata_record, baseline_tree_record,
            admission=empty_allowed_path, diagnostic="允许许可证集合为空", policy=frozen_policy_path)
-    null_purpose = load_json(ADMISSION_POLICY)
+    null_purpose = load_json(frozen_admission_path)
     next(group for group in null_purpose["groups"] if group["id"] == "workspace")["purpose"] = None
     null_purpose_path = fixtures / "negative-admission-null-purpose-policy.json"
     null_purpose_path.write_text(json.dumps(null_purpose, ensure_ascii=False))
     invoke("negative-admission-null-purpose", baseline_project, baseline / "all-metadata.json", baseline / "all-tree.txt",
            baseline_metadata_record, baseline_tree_record,
            admission=null_purpose_path, diagnostic="准入分组说明不完整", policy=frozen_policy_path)
-    selected_disallowed = load_json(ADMISSION_POLICY)
+    selected_disallowed = load_json(frozen_admission_path)
     next(group for group in selected_disallowed["groups"] if group["id"] == "engine-app-core")["selected_allowed"] = False
     selected_disallowed_path = fixtures / "negative-admission-selected-disallowed-policy.json"
     selected_disallowed_path.write_text(json.dumps(selected_disallowed, ensure_ascii=False))
     invoke("negative-admission-selected-disallowed", baseline_project, baseline / "all-metadata.json", baseline / "all-tree.txt",
            baseline_metadata_record, baseline_tree_record,
            admission=selected_disallowed_path, diagnostic="已选包未进入运行时准入分组", policy=frozen_policy_path)
-    unassigned_policy = load_json(ADMISSION_POLICY)
+    unassigned_policy = load_json(frozen_admission_path)
     unassigned_policy["groups"] = [group for group in unassigned_policy["groups"] if group["id"] != "engine-app-core"]
     unassigned_path = fixtures / "negative-admission-unassigned-policy.json"
     unassigned_path.write_text(json.dumps(unassigned_policy, ensure_ascii=False))
     invoke("negative-admission-unassigned-group", baseline_project, baseline / "all-metadata.json", baseline / "all-tree.txt",
            baseline_metadata_record, baseline_tree_record,
            admission=unassigned_path, diagnostic="已选包未进入运行时准入分组", policy=frozen_policy_path)
-    branch_policy = load_json(ADMISSION_POLICY)
+    branch_policy = load_json(frozen_admission_path)
     del next(group for group in branch_policy["groups"] if group["id"] == "gpui")["branch_purposes"]["lyon"]
     branch_policy_path = fixtures / "negative-admission-branch-policy.json"
     branch_policy_path.write_text(json.dumps(branch_policy, ensure_ascii=False))

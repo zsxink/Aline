@@ -14,11 +14,34 @@ use gpui::{
 use super::{NativeDocumentWindow, label, settings_button};
 use crate::native_window::{geometry::STATUSBAR_HEIGHT, theme_assets, tokens};
 
+/// 外观模式选择的文案键。状态栏标签与设置页选中项共用同一映射，
+/// 两处不可能显示不同的选择。
+const fn appearance_mode_key(mode: AppearanceMode) -> &'static str {
+    match mode {
+        AppearanceMode::FollowSystem => "settings.follow_system",
+        AppearanceMode::Light => "settings.light",
+        AppearanceMode::Dark => "settings.dark",
+        AppearanceMode::Sepia => "settings.sepia",
+    }
+}
+
 const MODES: [(AppearanceMode, &str); 4] = [
-    (AppearanceMode::FollowSystem, "settings.follow_system"),
-    (AppearanceMode::Light, "settings.light"),
-    (AppearanceMode::Dark, "settings.dark"),
-    (AppearanceMode::Sepia, "settings.sepia"),
+    (
+        AppearanceMode::FollowSystem,
+        appearance_mode_key(AppearanceMode::FollowSystem),
+    ),
+    (
+        AppearanceMode::Light,
+        appearance_mode_key(AppearanceMode::Light),
+    ),
+    (
+        AppearanceMode::Dark,
+        appearance_mode_key(AppearanceMode::Dark),
+    ),
+    (
+        AppearanceMode::Sepia,
+        appearance_mode_key(AppearanceMode::Sepia),
+    ),
 ];
 
 const FAMILIES: [(ThemeFamily, &str, &str); 4] = [
@@ -354,18 +377,14 @@ impl NativeDocumentWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let translator = &self.copy.translator;
-        let resolved = match self.resolved_theme_mode() {
-            ThemeMode::Light => "settings.light",
-            ThemeMode::Dark => "settings.dark",
-            ThemeMode::Sepia => "settings.sepia",
-        };
+        let selected = status_appearance_key(self.preferences.settings());
         let open = self.preferences.appearance_controls.quick.is_some();
         div()
             .id("appearance-status-controls")
             .flex()
             .items_center()
             .gap_2()
-            .child(div().child(label(translator, resolved)))
+            .child(div().child(label(translator, selected)))
             .child(
                 settings_button(
                     &self.appearance,
@@ -719,6 +738,13 @@ fn installed_theme_status(origin: ThemeOrigin) -> &'static str {
     }
 }
 
+/// 状态栏外观标签的文案键：与设置页标记为选中的是同一选择。
+///
+/// 跟随系统时显示“随系统”，不显示已解析的白天/夜间/护眼，避免两处状态不一致。
+fn status_appearance_key(settings: &aline_app_core::Settings) -> &'static str {
+    appearance_mode_key(settings.effective().appearance.mode)
+}
+
 fn theme_preview_label(translator: &aline_app_core::Translator, title: &str) -> SharedString {
     translator
         .t_with("theme.preview_named", &[("theme", title)])
@@ -737,4 +763,38 @@ fn theme_description(description: SharedString) -> gpui::Stateful<gpui::Div> {
         .focus(|style| style.line_clamp(usize::MAX))
         .aria_label(description.clone())
         .child(description)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aline_app_core::Settings;
+
+    #[test]
+    fn status_bar_label_shows_the_same_selection_as_the_settings_page() {
+        // 首次启动为跟随系统：状态栏显示“随系统”，不得显示已解析的白天。
+        let mut settings = Settings::default();
+        assert_eq!(
+            settings.effective().appearance.mode,
+            AppearanceMode::FollowSystem
+        );
+        assert_eq!(status_appearance_key(&settings), "settings.follow_system");
+        for (mode, key) in MODES {
+            settings.select_appearance_mode(mode);
+            assert_eq!(
+                status_appearance_key(&settings),
+                key,
+                "{mode:?} 的状态栏标签须与设置页一致",
+            );
+        }
+    }
+
+    #[test]
+    fn every_mode_has_a_distinct_label_key() {
+        let keys = MODES.iter().map(|(_, key)| *key).collect::<Vec<_>>();
+        let mut unique = keys.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), keys.len());
+    }
 }

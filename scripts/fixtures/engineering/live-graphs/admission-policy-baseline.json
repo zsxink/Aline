@@ -1,0 +1,543 @@
+{
+  "format": 1,
+  "reviewed": true,
+  "reviewed_on": "2026-11-26",
+  "review_evidence": "docs/v1-architecture.md#32-栈与依赖的状态; docs/engine-design.md#182-依赖准入与未解决实现风险; docs/decisions.md §36（2026-11-12 生产来源准入）; openspec/changes/m4-plugins-and-themes/admission-review.md（2026-11-26 用户裁决：export-pdf/export-docx/math-latex/diagram-mermaid/highlight-syntect）",
+  "purpose": "八成员 workspace 的逐依赖准入分组与许可证策略；分组说明是人工审查结论，包身份、选包、边、features 与校验和由账本自动核对",
+  "license": {
+    "allowed": [
+      "0BSD",
+      "Apache-2.0",
+      "Apache-2.0 WITH LLVM-exception",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "BSL-1.0",
+      "CC0-1.0",
+      "MIT",
+      "NCSA",
+      "Unicode-3.0",
+      "Unlicense",
+      "Zlib"
+    ],
+    "denied_examples": [
+      "AGPL-3.0-only",
+      "GPL-3.0-only",
+      "LGPL-2.1-or-later",
+      "MPL-2.0"
+    ],
+    "legacy_slash_means_or": true,
+    "forbid_unreviewed_local_paths": true,
+    "local_paths": [
+      {
+        "package": "gpui-pre@0.3.9",
+        "source": "local-patch",
+        "path": "vendor/gpui-pre-0.3.9",
+        "tree_sha256": "583595b2529317b7c578b74396ff500f04899502ab41b4652f9b58424fa1846f",
+        "files": {
+          "Cargo.toml": "43ac0a636d1283313dbb48810ff32c0f6b55737824a886bd9fad37735ec0c56c",
+          "LICENSE-APACHE": "752daf2fb234ca4a1fa372c073fe127f44b7b90fd2529ae44273a64f9d53da7a",
+          "src/elements/text.rs": "0d694cc11c81c09adaefaf60333da74f086c108729dbd7e6fe414f36934e0a58",
+          "src/text_system.rs": "30ca45d4393b626d05cff89db2354e48f67f6ad9250ca7aa6604040c38d56210",
+          "src/text_system/cjk_soft_break.rs": "739526f83e2172f648eca12c5d45c7ce8ef98f3fe664e6c8915003bef7b15b10",
+          "src/text_system/line.rs": "f2cb84c676508b5d4f9bbb09017690d924f37a5800f15812ec19055c6152e504",
+          "src/text_system/line_layout.rs": "80d41a01bc480c0be647a5a0e587e4a5cf1fb8fe9fb38edf2086c2997ade11a1",
+          "src/text_system/line_wrapper.rs": "928a6897e447894629c1e0531e7a3bee0b81c0e2aa14b2a7f2d3909d150f6571"
+        },
+        "license": "Apache-2.0",
+        "group": "gpui",
+        "basis": "2026-11-12 用户裁决：按完整生产准入链落地。发布包 .crate 的 sha256 与 registry checksum 34f61c1cfd36fc9c436af09308c963822ae27a45a84feb21a77ba5c9e051f1c0 一致；改动为已复审的 8 文件身份（相对发布包：改 5、增 1、未变 2），不新增依赖、不含 unsafe、不含平台诊断钩子。"
+      }
+    ],
+    "conclusion": "只准入宽松许可证；SPDX 表达式在允许集合下可满足即视为满足准入策略（OR 选允许分支，AND 全部需允许）。LGPL/GPL/AGPL/MPL 不作为允许原子；r-efi 等以 OR 列出 LGPL 时按 MIT/Apache-2.0 分支选择，不选 LGPL。2026-11-02 用户精确批准 cbindgen@0.28.0、option-ext@0.2.0 与 dwrote@0.11.5 的 MPL-2.0 metadata 闭包例外，以及 libloading@0.8.9 的 ISC 互斥条件 metadata-only 路径例外；不扩展全局 MPL 或 ISC 允许集合。",
+    "limits": "这是工程准入策略判定，不是法律意见；未执行许可证全文核对、再分发合规审查或跨平台构建。",
+    "exact_exceptions": [
+      {
+        "package": "cbindgen@0.28.0",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "eadd868a2ce9ca38de7eeafdcec9c7065ef89b42b32f0839278d55f35c54d1ff",
+        "license": "MPL-2.0",
+        "group": "gpui-macos-backend",
+        "root": "gpui-pre-macos@0.3.9",
+        "incoming": [
+          {
+            "from": "gpui-pre-apple@0.3.9",
+            "to": "cbindgen@0.28.0",
+            "alias": "cbindgen",
+            "kinds": [
+              {
+                "kind": "build",
+                "target": "cfg(any(target_os = \"macos\", target_os = \"ios\"))"
+              }
+            ]
+          }
+        ],
+        "basis": "2026-11-02 用户仅批准此精确包及 macOS 后端闭包的例外"
+      },
+      {
+        "package": "option-ext@0.2.0",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d",
+        "license": "MPL-2.0",
+        "group": "gpui-macos-backend",
+        "root": "gpui-pre-macos@0.3.9",
+        "incoming": [
+          {
+            "from": "dirs-sys@0.4.1",
+            "to": "option-ext@0.2.0",
+            "alias": "option_ext",
+            "kinds": [
+              {
+                "kind": null,
+                "target": null
+              }
+            ]
+          }
+        ],
+        "basis": "2026-11-02 用户仅批准此精确包及 macOS 后端闭包的例外"
+      },
+      {
+        "package": "dwrote@0.11.5",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "9e1b35532432acc8b19ceed096e35dfa088d3ea037fe4f3c085f1f97f33b4d02",
+        "license": "MPL-2.0",
+        "group": "gpui-macos-backend",
+        "root": "gpui-pre-macos@0.3.9",
+        "incoming": [
+          {
+            "from": "zed-font-kit@0.14.1-zed",
+            "to": "dwrote@0.11.5",
+            "alias": "dwrote",
+            "kinds": [
+              {
+                "kind": null,
+                "target": "cfg(target_family = \"windows\")"
+              }
+            ]
+          }
+        ],
+        "basis": "2026-11-02 用户批准此精确 metadata-only 身份/路径；完整 target 条件矛盾，desktop target tree 不选中"
+      },
+      {
+        "package": "libloading@0.8.9",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55",
+        "license": "ISC",
+        "group": "gpui-macos-backend",
+        "root": "gpui-pre-macos@0.3.9",
+        "incoming": [
+          {
+            "from": "dlib@0.5.3",
+            "to": "libloading@0.8.9",
+            "alias": "libloading",
+            "kinds": [
+              {
+                "kind": null,
+                "target": null
+              }
+            ]
+          }
+        ],
+        "path": {
+          "packages": [
+            {"package": "gpui-pre-macos@0.3.9", "source": "registry+https://github.com/rust-lang/crates.io-index", "checksum": "c7c988b7e49775cc8542dbe48d5a10e073d8e898a023ef3ff3d24f33363e9863"},
+            {"package": "gpui-pre-apple@0.3.9", "source": "registry+https://github.com/rust-lang/crates.io-index", "checksum": "b52f58893fe1a0836464428dfad2b5eaf42c9c303a9638f4c2aced5a69072a15"},
+            {"package": "zed-font-kit@0.14.1-zed", "source": "registry+https://github.com/rust-lang/crates.io-index", "checksum": "a3898e450f36f852edda72e3f985c34426042c4951790b23b107f93394f9bff5"},
+            {"package": "yeslogic-fontconfig-sys@6.0.1", "source": "registry+https://github.com/rust-lang/crates.io-index", "checksum": "1d8b8abf912b9a29ff112e1671c97c33636903d13a69712037190e6805af4f76"},
+            {"package": "dlib@0.5.3", "source": "registry+https://github.com/rust-lang/crates.io-index", "checksum": "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"},
+            {"package": "libloading@0.8.9", "source": "registry+https://github.com/rust-lang/crates.io-index", "checksum": "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"}
+          ],
+          "edges": [
+            {"from": "gpui-pre-macos@0.3.9", "to": "gpui-pre-apple@0.3.9", "alias": "gpui_apple", "kinds": [{"kind": null, "target": "cfg(target_os = \"macos\")"}]},
+            {"from": "gpui-pre-apple@0.3.9", "to": "zed-font-kit@0.14.1-zed", "alias": "font_kit", "kinds": [{"kind": null, "target": "cfg(any(target_os = \"macos\", target_os = \"ios\"))"}]},
+            {"from": "zed-font-kit@0.14.1-zed", "to": "yeslogic-fontconfig-sys@6.0.1", "alias": "fontconfig_sys", "kinds": [{"kind": null, "target": "cfg(not(any(target_family = \"windows\", target_os = \"macos\", target_os = \"ios\", target_arch = \"wasm32\", target_env = \"ohos\")))"}]},
+            {"from": "yeslogic-fontconfig-sys@6.0.1", "to": "dlib@0.5.3", "alias": "dlib", "kinds": [{"kind": null, "target": null}]},
+            {"from": "dlib@0.5.3", "to": "libloading@0.8.9", "alias": "libloading", "kinds": [{"kind": null, "target": null}]}
+          ]
+        },
+        "basis": "2026-11-02 用户仅批准此精确 ISC package/checksum、macOS 后端 root 与完整 metadata 路径；macOS 与 non-macOS fontconfig target 条件矛盾，desktop target tree 不选中；不扩展 ISC 全局允许集合"
+      }
+    ]
+  },
+  "groups": [
+    {
+      "id": "workspace",
+      "rule": {
+        "kind": "workspace"
+      },
+      "selected_allowed": true,
+      "purpose": "Aline 自有八成员；publish=false，不适用第三方许可证准入",
+      "consumer": "workspace 内部",
+      "alternatives": "不适用",
+      "necessity": "项目自身 crate，由架构 §4 依赖方向约束"
+    },
+    {
+      "id": "engine-markdown",
+      "rule": {
+        "kind": "closure",
+        "roots": [
+          "aline-markdown"
+        ]
+      },
+      "selected_allowed": true,
+      "purpose": "Markdown 解析、字素边界与映射所需的纯工具闭包：pulldown-cmark 0.13.6、unicode-segmentation 1.13.3、bitflags、memchr、unicase",
+      "consumer": "aline-markdown（aline-edit 经其传递）",
+      "alternatives": "解析器仅 pulldown-cmark；comrak/markdown-rs 等第二解析器被守卫拒绝。字素仅 unicode-segmentation，未引入第二个分段库",
+      "necessity": "M0 单解析器与三坐标映射地基；版本与 features 由 workspace 精确锁定"
+    },
+    {
+      "id": "engine-edit",
+      "rule": {
+        "kind": "closure",
+        "roots": [
+          "aline-edit"
+        ]
+      },
+      "selected_allowed": true,
+      "purpose": "编辑计划层不新增外部依赖；闭包由 aline-buffer/aline-markdown 共享",
+      "consumer": "aline-edit",
+      "alternatives": "不新增同类库；所需纯逻辑在 crate 内实现",
+      "necessity": "验证引擎闭包无 GPUI、无禁用依赖、无第二解析器"
+    },
+    {
+      "id": "engine-app-core",
+      "rule": {
+        "kind": "branches",
+        "root": "aline-app-core"
+      },
+      "selected_allowed": true,
+      "purpose": "catalog 嵌入、配置解析、摘要与资源扫描的零 GPUI 闭包",
+      "consumer": "aline-app-core（aline 经主链消费）",
+      "alternatives": "嵌入资源用 rust-embed；TOML 用 toml；未引入第二套嵌入/配置库",
+      "necessity": "M0 内置 catalog 与设置读取；引擎不得依赖 GPUI",
+      "branch_purposes": {
+        "rust-embed": "编译期嵌入 catalog 资源（debug-embed）；传递 sha2/walkdir/mime/mime_guess 等摘要与资源扫描闭包",
+        "toml": "配置解析（std/parse/serde，关闭默认 features）；传递 serde/winnow/indexmap 等解析闭包"
+      }
+    },
+    {
+      "id": "gpui",
+      "rule": {
+        "kind": "branches",
+        "root": "gpui-pre"
+      },
+      "selected_allowed": true,
+      "purpose": "已批准 gpui-pre =0.3.9 的受审子图；Aline 自有代码不直接依赖，仅 app/aline-ui/aline-plugin 经锁定路径消费",
+      "consumer": "aline-ui（app 经其消费；aline-plugin 属允许层但当前无依赖边）",
+      "alternatives": "无第二 GUI 栈；替代需重新架构决策并重新审计完整子图",
+      "necessity": "M0 已批准窗口/输入/渲染/平台抽象快照；子图身份、来源、features、边与选包由 engineering_policy.json 指纹约束",
+      "branch_purposes": {
+        "accesskit": "无障碍树与平台可访问性",
+        "anyhow": "GPUI 内部错误上下文",
+        "async-channel": "异步通道",
+        "async-task": "异步任务",
+        "backtrace": "回溯采集",
+        "bitflags": "位标记",
+        "chrono": "时间类型",
+        "ctor": "静态注册构造",
+        "derive_more": "derive 辅助",
+        "etagere": "图集布局",
+        "futures": "Future 组合子",
+        "getrandom": "平台随机源",
+        "gpui-pre-collections": "GPUI 受审内部集合",
+        "gpui-pre-http-client": "GPUI 受审 HTTP 客户端",
+        "gpui-pre-macros": "GPUI 宏",
+        "gpui-pre-refineable": "GPUI refineable 派生",
+        "gpui-pre-scheduler": "GPUI 调度器",
+        "gpui-pre-shared-string": "GPUI 共享字符串",
+        "gpui-pre-sum-tree": "GPUI 求和树",
+        "gpui-pre-util": "GPUI 工具函数",
+        "heapless": "固定容量容器",
+        "image": "GPUI 资源图片解码",
+        "inventory": "静态注册表",
+        "itertools": "迭代器工具",
+        "libc": "平台 libc 绑定",
+        "log": "日志门面",
+        "lyon": "矢量路径细分",
+        "num_cpus": "CPU 数量探测",
+        "objc2-core-foundation": "macOS Core Foundation 绑定",
+        "objc2-core-video": "macOS Core Video 绑定",
+        "parking": "阻塞原语",
+        "parking_lot": "锁",
+        "pin-project": "pin 投影",
+        "pollster": "阻塞执行器",
+        "profiling": "profiling 门面",
+        "rand": "随机数",
+        "raw-window-handle": "原始窗口句柄抽象",
+        "regex": "GPUI 受审精确例外（架构 §3.2 登记的 regex/regex-automata/regex-syntax 子图）",
+        "resvg": "SVG 渲染",
+        "schemars": "JSON Schema 派生",
+        "seahash": "哈希",
+        "serde": "序列化",
+        "serde_json": "JSON",
+        "slotmap": "槽位图",
+        "smallvec": "小向量",
+        "spin": "自旋锁",
+        "strum": "枚举派生",
+        "taffy": "布局引擎",
+        "thiserror": "错误派生",
+        "ttf-parser": "字体解析",
+        "url": "URL 类型",
+        "usvg": "SVG 解析",
+        "uuid": "UUID",
+        "waker-fn": "Waker 适配",
+        "windows": "Windows 平台绑定"
+      }
+    },
+    {
+      "id": "gpui-macos-backend",
+      "rule": {
+        "kind": "closure",
+        "roots": [
+          "gpui-pre-macos"
+        ],
+        "optional": true,
+        "root_identities": [
+          {
+            "package": "gpui-pre-macos@0.3.9",
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "checksum": "c7c988b7e49775cc8542dbe48d5a10e073d8e898a023ef3ff3d24f33363e9863"
+          }
+        ],
+        "root_incoming": [
+          {
+            "from": "aline-ui@0.1.0",
+            "to": "gpui-pre-macos@0.3.9",
+            "alias": "gpui_macos",
+            "kinds": [
+              {
+                "kind": null,
+                "target": "cfg(target_os = \"macos\")"
+              }
+            ]
+          }
+        ]
+      },
+      "selected_allowed": true,
+      "purpose": "已批准 gpui-pre-macos =0.3.9 的 macOS 原生后端与 font-kit 闭包；与既有 GPUI 核心共享包按先登记分组归属",
+      "consumer": "aline-ui，仅 cfg(target_os = \"macos\")",
+      "alternatives": "同快照发布后端避免自行 vendor/unsafe 平台实现；Windows/Linux 后端未纳入本次裁决",
+      "necessity": "M1 原生单窗只读入口；版本、来源、checksum、入边和许可证例外均精确核对"
+    },
+    {
+      "id": "system-locale",
+      "rule": {
+        "kind": "closure",
+        "roots": [
+          "sys-locale"
+        ],
+        "optional": true,
+        "root_identities": [
+          {
+            "package": "sys-locale@0.3.2",
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "checksum": "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
+          }
+        ],
+        "root_incoming": [
+          {
+            "from": "aline@0.1.0",
+            "to": "sys-locale@0.3.2",
+            "alias": "sys_locale",
+            "kinds": [
+              {
+                "kind": null,
+                "target": null
+              }
+            ]
+          }
+        ]
+      },
+      "selected_allowed": true,
+      "purpose": "sys-locale =0.3.2 的真实系统首选语言检测；桌面闭包无第三方依赖",
+      "consumer": "app（aline），启动时映射到 app-core Locale",
+      "alternatives": "GPUI 核心没有系统首选语言 API；显式测试语言和 LANG 不能替代 macOS GUI 系统偏好",
+      "necessity": "M1 默认随系统语言；许可证按全局允许集合校验，不适用 MPL 例外"
+    },
+    {
+      "id": "export-pdf",
+      "rule": {
+        "kind": "closure",
+        "roots": [
+          "krilla"
+        ],
+        "optional": true,
+        "root_identities": [
+          {
+            "package": "krilla@0.8.2",
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "checksum": "27da593198b20eeba65caeb73c2bbeec3e53ab08fa549898312ce81c4fce5e33"
+          }
+        ],
+        "root_incoming": [
+          {
+            "from": "aline-plugin@0.1.0",
+            "to": "krilla@0.8.2",
+            "alias": "krilla",
+            "kinds": [
+              {
+                "kind": null,
+                "target": null
+              }
+            ]
+          }
+        ]
+      },
+      "selected_allowed": true,
+      "purpose": "krilla =0.8.2 PDF 闭包（raster-images + simple-text）；V-02 实测纸型/方向/四边页边距与 CJK 字体子集",
+      "consumer": "aline-plugin，EXPORT-02～04 PDF 后端",
+      "alternatives": "printpdf 因 MPL/tokio 被排除；无第二个 PDF 候选进入实测",
+      "necessity": "V-02 实测产物与预算达标；版本、来源、checksum、入边与 features 精确核对；2026-11-26 用户裁决准入"
+    },
+    {
+      "id": "export-docx",
+      "rule": {
+        "kind": "closure",
+        "roots": [
+          "docx-rs"
+        ],
+        "optional": true,
+        "root_identities": [
+          {
+            "package": "docx-rs@0.4.22",
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "checksum": "7fdf00e8af6d0b3e92d4bbf9b76f773d8b84ea80f310324ad16cbdc2e653e02c"
+          }
+        ],
+        "root_incoming": [
+          {
+            "from": "aline-plugin@0.1.0",
+            "to": "docx-rs@0.4.22",
+            "alias": "docx_rs",
+            "kinds": [
+              {
+                "kind": null,
+                "target": null
+              }
+            ]
+          }
+        ]
+      },
+      "selected_allowed": true,
+      "purpose": "docx-rs =0.4.22 闭包（default-features=false，不含 image）；Word 标题/正文/代码样式与可编辑边界",
+      "consumer": "aline-plugin，EXPORT-02～04 Word 后端；zip/typed-path 由主题 ZIP 导入共享",
+      "alternatives": "无第二个 DOCX 候选进入实测；image feature 会引入获批根以外的 wasip2 路径，明确不启用",
+      "necessity": "V-02 实测 Word 样式/编号/表格/脚注可用；2026-11-26 用户裁决准入，生产清单必须 default-features=false"
+    },
+    {
+      "id": "math-latex",
+      "rule": {
+        "kind": "closure",
+        "roots": [
+          "latex-rust"
+        ],
+        "optional": true,
+        "root_identities": [
+          {
+            "package": "latex-rust@2.1.1",
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "checksum": "f8094b939c8af51f9c7d08256ffa607b743e24d466d9a0ccc602dc748c911e54"
+          }
+        ],
+        "root_incoming": [
+          {
+            "from": "aline-plugin@0.1.0",
+            "to": "latex-rust@2.1.1",
+            "alias": "latex_rust",
+            "kinds": [
+              {
+                "kind": null,
+                "target": null
+              }
+            ]
+          }
+        ]
+      },
+      "selected_allowed": true,
+      "purpose": "latex-rust =2.1.1 公式闭包（std，无默认 features）；V-03 七类公式在同一后端实测通过",
+      "consumer": "aline-plugin，公式渲染",
+      "alternatives": "无第二个公式候选进入实测；ratex 需浏览器/WebView，§3.2 禁止",
+      "necessity": "V-03 七类公式通过；内嵌 STIX 字体（OFL-1.1）与 dvipsnames（LPPL-1.3c）已由用户 2026-11-26 裁决随附许可证文本分发"
+    },
+    {
+      "id": "diagram-mermaid",
+      "rule": {
+        "kind": "closure",
+        "roots": [
+          "mermaid-rs-renderer"
+        ],
+        "optional": true,
+        "root_identities": [
+          {
+            "package": "mermaid-rs-renderer@0.3.1",
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "checksum": "6cb5b469222ce6b9896edf0a969cf68464f5a028ef394fd6643f00bd943df117"
+          }
+        ],
+        "root_incoming": [
+          {
+            "from": "aline-plugin@0.1.0",
+            "to": "mermaid-rs-renderer@0.3.1",
+            "alias": "mermaid_rs_renderer",
+            "kinds": [
+              {
+                "kind": null,
+                "target": null
+              }
+            ]
+          }
+        ]
+      },
+      "selected_allowed": true,
+      "purpose": "mermaid-rs-renderer =0.3.1 闭包（无默认 features，不启用 png/cli）；输出 SVG，由计划中的 resvg 0.46 栅格化",
+      "consumer": "aline-plugin，23 类 Mermaid 图",
+      "alternatives": "§3.2 禁止借浏览器/WebView 补图表；无第二个图表候选进入实测",
+      "necessity": "V-03 23 类图类型实测通过；regex 入边已由用户 2026-11-26 精确裁决并登记"
+    },
+    {
+      "id": "highlight-syntect",
+      "rule": {
+        "kind": "closure",
+        "roots": [
+          "syntect"
+        ],
+        "optional": true,
+        "root_identities": [
+          {
+            "package": "syntect@5.3.0",
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "checksum": "656b45c05d95a5704399aeef6bd0ddec7b2b3531b7c9e900abbf7c4d2190c925"
+          }
+        ],
+        "root_incoming": [
+          {
+            "from": "aline-plugin@0.1.0",
+            "to": "syntect@5.3.0",
+            "alias": "syntect",
+            "kinds": [
+              {
+                "kind": null,
+                "target": null
+              }
+            ]
+          }
+        ]
+      },
+      "selected_allowed": true,
+      "purpose": "syntect =5.3.0 闭包（parsing/default-syntaxes/default-themes/dump-load/regex-fancy）；语言识别与 scope 着色",
+      "consumer": "aline-plugin，PLUGIN-05 / PL-02 代码高亮",
+      "alternatives": "无第二个高亮候选进入实测；two-face 为历史可选语法集，未引入",
+      "necessity": "PLUGIN-05 需要语言识别与独立配色；regex-automata/regex-syntax 入边已由用户 2026-11-26 精确裁决并登记"
+    },
+    {
+      "id": "unassigned",
+      "rule": {
+        "kind": "remaining"
+      },
+      "selected_allowed": false,
+      "purpose": "兜底分组：未被 workspace/引擎闭包/GPUI 直接分支覆盖的包；正常图应为空，非空时必须逐包重新审查后才能进入运行时",
+      "consumer": "无（未进入运行时分组；已选包出现在此组即拒绝）",
+      "alternatives": "不适用；须登记到具体运行时分组或明确拒绝",
+      "necessity": "防止新包因分组遗漏而绕过用途/许可证/禁库审查；正常图空组本身是覆盖完整的检查结果"
+    }
+  ]
+}
