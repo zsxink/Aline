@@ -4643,25 +4643,159 @@ fn closing_an_inactive_image_tab_needs_no_session() -> Result<(), Box<dyn Error>
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn activating_an_image_tab_is_refused_and_keeps_the_document_active() -> Result<(), Box<dyn Error>>
+fn activating_an_image_tab_switches_the_document_session_out_and_back() -> Result<(), Box<dyn Error>>
 {
     let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     let document_tab = state.active_tab().ok_or("缺少首个标签")?;
     let document_owner = state.owner();
     let image = state
-        .tabs
-        .open_image(PathBuf::from("/tmp/aline-picture.png"))
-        .map_err(|error| error.to_string())?;
-    assert!(state.activate_tab(document_tab));
+        .open_image_tab(PathBuf::from("/tmp/aline-picture.png"))
+        .ok_or("应可打开图片标签")?;
 
+    assert_eq!(state.active_tab(), Some(image));
+    assert_eq!(state.owner(), document_owner, "图片标签不改变后台文档身份");
+    assert_eq!(state.tab_kind(image), Some(super::TabKind::Image));
+    assert!(state.session().is_none(), "图片标签没有活动文档会话");
     assert!(
-        !state.activate_tab(image),
-        "图片标签的激活由 3.4 接管，这里必须拒绝"
+        state.session_at(document_owner).is_some(),
+        "后台文档会话仍可寻址"
     );
-    assert_eq!(state.active_tab(), Some(document_tab));
+
+    assert!(state.activate_tab(document_tab));
     assert_eq!(state.owner(), document_owner);
+    assert!(state.session().is_some(), "切回文档标签恢复活动会话");
+
+    assert!(state.activate_tab(image));
+    assert!(state.session().is_none());
+    Ok(())
+}
+
+#[test]
+fn opening_the_same_image_path_reuses_its_tab() -> Result<(), Box<dyn Error>> {
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let document_tab = state.active_tab().ok_or("缺少首个标签")?;
+    let first = state
+        .open_image_tab(PathBuf::from("/tmp/aline-a.png"))
+        .ok_or("应可打开甲图")?;
+    let second = state
+        .open_image_tab(PathBuf::from("/tmp/aline-b.png"))
+        .ok_or("应可打开乙图")?;
+    let again = state
+        .open_image_tab(PathBuf::from("/tmp/aline-a.png"))
+        .ok_or("应可重新定位甲图")?;
+
+    assert_ne!(first, second);
+    assert_eq!(again, first, "同一路径只保留一个图片标签");
+    assert_eq!(state.tab_count(), 3);
+    assert_eq!(state.active_tab(), Some(first));
+    assert_eq!(state.tab_kind(first), Some(super::TabKind::Image));
+    assert_eq!(state.tab_kind(second), Some(super::TabKind::Image));
+    assert_eq!(state.tab_kind(document_tab), Some(super::TabKind::Document));
+    Ok(())
+}
+
+#[test]
+fn opening_from_an_image_tab_creates_a_markdown_target_and_reverts_to_the_image()
+-> Result<(), Box<dyn Error>> {
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let image = state
+        .open_image_tab(PathBuf::from("/tmp/aline-a.png"))
+        .ok_or("应可打开图片标签")?;
+
+    assert!(state.prepare_open_target());
+    let target = state.active_tab().ok_or("缺少临时标签")?;
+    assert_ne!(target, image);
+    assert_eq!(state.tab_kind(target), Some(super::TabKind::Document));
+    assert!(state.session().is_some(), "临时标签必须承接打开请求");
+
+    assert_eq!(state.revert_open_target(), Some(image));
+    assert_eq!(state.active_tab(), Some(image));
+    assert!(state.session().is_none());
+    assert_eq!(state.tab_count(), 2, "回退后只移除临时标签");
+    Ok(())
+}
+
+#[test]
+fn rejected_open_from_an_image_tab_keeps_the_blocking_feedback() -> Result<(), Box<dyn Error>> {
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let image = state
+        .open_image_tab(PathBuf::from("/tmp/aline-a.png"))
+        .ok_or("应可打开图片标签")?;
+    assert!(state.prepare_open_target());
+    assert_ne!(state.active_tab(), Some(image), "打开意图先落到临时标签");
+
+    let request = state.request_open()?;
+    let outcome =
+        state.accept_dialog_routed(&request, Ok(Some(vec![PathBuf::from("photo.png")])), false);
+    assert!(matches!(outcome, super::DialogOutcome::Rejected));
+    assert_eq!(state.feedback_key(), Some("open_error.preview_blocked"));
+
+    assert_eq!(state.revert_open_target(), Some(image));
+    assert_eq!(state.active_tab(), Some(image));
+    assert_eq!(
+        state.feedback_key(),
+        Some("open_error.preview_blocked"),
+        "回退到图片标签不得吞掉拦截说明"
+    );
+    assert_eq!(state.tab_count(), 2, "回退只移除临时标签");
+    Ok(())
+}
+
+#[test]
+fn blocked_open_reverts_past_a_later_image_tab_without_losing_the_feedback()
+-> Result<(), Box<dyn Error>> {
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let document_owner = state.owner();
+    let alpha = state
+        .open_image_tab(PathBuf::from("/tmp/aline-a.png"))
+        .ok_or("应可打开甲图")?;
+    let beta = state
+        .open_image_tab(PathBuf::from("/tmp/aline-b.png"))
+        .ok_or("应可打开乙图")?;
+    // 驱动脚本的真实顺序：切回甲图后再尝试打开，右侧仍有乙图。
+    assert!(state.activate_tab(alpha));
+    assert!(state.prepare_open_target());
+    let request = state.request_open()?;
+    let outcome =
+        state.accept_dialog_routed(&request, Ok(Some(vec![PathBuf::from("gamma.png")])), false);
+    assert!(matches!(outcome, super::DialogOutcome::Rejected));
+    assert_eq!(state.feedback_key(), Some("open_error.preview_blocked"));
+
+    assert_eq!(state.revert_open_target(), Some(alpha));
+    assert_eq!(
+        state.active_tab(),
+        Some(alpha),
+        "回退必须落在打开前的图片标签"
+    );
+    assert_eq!(state.tab_count(), 3, "回退只移除临时标签");
+    assert_eq!(
+        state.feedback_key(),
+        Some("open_error.preview_blocked"),
+        "右邻标签存在时回退也不得吞掉拦截说明"
+    );
+    assert_eq!(
+        state.owner(),
+        document_owner,
+        "owner 仍指向最后的 Markdown 标签"
+    );
+    assert_eq!(state.tab_kind(beta), Some(super::TabKind::Image));
+    Ok(())
+}
+
+#[test]
+fn closing_the_active_image_tab_needs_no_session_and_focuses_the_document()
+-> Result<(), Box<dyn Error>> {
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let document_tab = state.active_tab().ok_or("缺少首个标签")?;
+    let image = state
+        .open_image_tab(PathBuf::from("/tmp/aline-a.png"))
+        .ok_or("应可打开图片标签")?;
+
+    assert!(state.close_tab(image));
+    assert_eq!(state.active_tab(), Some(document_tab));
+    assert!(state.session().is_some());
+    assert_eq!(state.tab_count(), 1);
     Ok(())
 }
 

@@ -8,6 +8,7 @@ mod close_flow;
 mod document;
 pub mod image_actions;
 pub mod image_preview;
+mod image_tabs;
 pub mod media;
 mod plugins;
 mod quit_flow;

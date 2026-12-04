@@ -97,6 +97,7 @@ use crate::image_preview::{
     FileVersion, ImageSize, PreviewEnable, PreviewFailure, PreviewPhase, PreviewSlot, PreviewView,
     PreviewViewport, failure_from_body_image, file_version,
 };
+use crate::image_tabs::ImageTabs;
 use crate::window_tabs::{TabEntry, TabKind, WindowTabs};
 use crate::{
     DocLimits, DocumentId, EditorMode, ModeSwitchOutcome, OpenDisposition, OpenError,
@@ -616,21 +617,18 @@ impl NativeOpenCoordinator {
         Some(owner)
     }
 
-    /// 激活现存标签；未知 ID、图片标签或在途打开时返回 `false` 且不改活动项。
+    /// 激活现存标签；未知 ID 或在途打开时返回 `false` 且不改活动项。
     ///
-    /// 图片标签的视口与预览切换归 3.4；在那之前拒绝激活，避免活动项与
-    /// `owner` 脱节。
+    /// 图片标签没有文档会话：激活只换活动项，`owner` 仍指向最后的文档标签，
+    /// 使后台保存与恢复回执继续落到原文档。
     pub(super) fn activate_tab(&mut self, id: TabId) -> bool {
         if self.tabs.active() == Some(id) {
             return true;
         }
-        if !self
-            .tabs
-            .entry(id)
-            .is_some_and(|entry| entry.kind() == TabKind::Document)
-        {
+        let Some(entry) = self.tabs.entry(id) else {
             return false;
-        }
+        };
+        let owner = entry.owner();
         if let Some(key) = self.tab_change_blocker() {
             self.feedback = Some(key);
             return false;
@@ -638,12 +636,45 @@ impl NativeOpenCoordinator {
         if !self.tabs.activate(id) {
             return false;
         }
-        let Some(owner) = self.tabs.entry(id).and_then(TabEntry::owner) else {
-            return false;
-        };
-        self.owner = owner;
+        if let Some(owner) = owner {
+            self.owner = owner;
+        }
         self.feedback = None;
         true
+    }
+
+    /// 打开或定位图片标签；同路径复用原标签并切为活动。
+    ///
+    /// 返回 `None` 表示标签变更被拒绝（在途打开、组合或保存），反馈已选定。
+    pub(super) fn open_image_tab(&mut self, path: PathBuf) -> Option<TabId> {
+        if let Some(key) = self.tab_change_blocker() {
+            self.feedback = Some(key);
+            return None;
+        }
+        let tab = match self.tabs.open_image(path) {
+            Ok(tab) => tab,
+            Err(_) => {
+                self.feedback = Some("document.tab_busy");
+                return None;
+            }
+        };
+        self.feedback = None;
+        Some(tab)
+    }
+
+    /// 标签内容类别；未知 ID 为 `None`。
+    pub(super) fn tab_kind(&self, id: TabId) -> Option<TabKind> {
+        self.tabs.entry(id).map(TabEntry::kind)
+    }
+
+    /// 图片标签的路径；Markdown 标签或未知 ID 为 `None`。
+    pub(super) fn image_tab_path(&self, id: TabId) -> Option<&Path> {
+        self.tabs.entry(id).and_then(TabEntry::image_path)
+    }
+
+    /// 标签是否仍然存在。
+    pub(super) fn has_tab(&self, id: TabId) -> bool {
+        self.tabs.entry(id).is_some()
     }
 
     /// 关闭活动标签；正文必须已由关闭流程结算，空标签直接移除。
@@ -653,17 +684,21 @@ impl NativeOpenCoordinator {
         if self.tabs.active() != Some(id) {
             return false;
         }
-        if self.session().and_then(ReadonlySession::document).is_some() {
-            return false;
-        }
-        let Some(owner) = self.tabs.entry(id).and_then(TabEntry::owner) else {
+        let Some(entry) = self.tabs.entry(id) else {
             return false;
         };
+        let owner = entry.owner();
+        // 图片标签没有会话可结算，关闭不需要保存；文档标签必须已由关闭流程释放。
+        if owner.is_some() && self.session().and_then(ReadonlySession::document).is_some() {
+            return false;
+        }
         let Some(outcome) = self.tabs.close(id) else {
             return false;
         };
-        let removed = self.sessions.remove(owner);
-        debug_assert!(removed.is_some(), "已打开的 Markdown 标签必有会话");
+        if let Some(owner) = owner {
+            let removed = self.sessions.remove(owner);
+            debug_assert!(removed.is_some(), "已打开的 Markdown 标签必有会话");
+        }
         if let Some(next) = outcome
             .active()
             .and_then(|tab| self.tabs.entry(tab))
@@ -740,6 +775,14 @@ impl NativeOpenCoordinator {
         let Some(previous) = self.tabs.active() else {
             return self.open_tab().is_some();
         };
+        // 图片标签不能承接打开请求：先建临时 Markdown 标签，回退目标仍是原图。
+        if self.active_is_image() {
+            if self.open_tab().is_none() {
+                return false;
+            }
+            self.open_return_tab = Some(previous);
+            return true;
+        }
         if self.session().and_then(ReadonlySession::document).is_none() {
             return true;
         }
@@ -764,9 +807,22 @@ impl NativeOpenCoordinator {
         if self.session().and_then(ReadonlySession::document).is_some() {
             return None;
         }
-        if !self.close_tab(active) || !self.activate_tab(previous) {
+        if !self.close_tab(active) {
             return None;
         }
+        // 回退是打开失败的一部分：直接换活动项，不再经过 `activate_tab`——
+        // 它会被在途检查二次拦截，也会把刚写入的失败说明清空。
+        if !self.tabs.activate(previous) {
+            return None;
+        }
+        // 关闭临时标签可能先激活右邻居：按回退目标（图片则取最后的 Markdown
+        // 标签）把 owner 校正回来，后台回执继续落到原文档。
+        self.owner = self
+            .tabs
+            .entry(previous)
+            .and_then(TabEntry::owner)
+            .or_else(|| self.tabs.entries().filter_map(TabEntry::owner).last())
+            .unwrap_or(self.owner);
         self.tabs.active()
     }
 
@@ -805,8 +861,19 @@ impl NativeOpenCoordinator {
         self.large_document_source_threshold = usize::try_from(bytes).unwrap_or(usize::MAX);
     }
 
-    /// 本标签的会话；身份未登记时为空。
+    /// 活动标签是否为图片；图片标签没有文档会话。
+    fn active_is_image(&self) -> bool {
+        self.tabs
+            .active()
+            .and_then(|id| self.tabs.entry(id))
+            .is_some_and(|entry| entry.kind() == TabKind::Image)
+    }
+
+    /// 本标签的会话；活动标签是图片或身份未登记时为空。
     pub(super) fn session(&self) -> Option<&ReadonlySession> {
+        if self.active_is_image() {
+            return None;
+        }
         self.session_at(self.owner)
     }
 
@@ -816,7 +883,13 @@ impl NativeOpenCoordinator {
     }
 
     /// 仅供窗口层在原子采纳路径上执行恢复文档构造与准备。
+    ///
+    /// 活动标签是图片时没有可承接输入或打开的文档，返回 `None`；后台文档仍
+    /// 按各自身份通过 [`Self::session_mut_at`] 结算。
     pub(super) fn session_mut(&mut self) -> Option<&mut ReadonlySession> {
+        if self.active_is_image() {
+            return None;
+        }
         self.session_mut_at(self.owner)
     }
 
@@ -2857,6 +2930,25 @@ pub(crate) fn platform_appearance(mode: AppearanceMode) -> Option<WindowAppearan
     }
 }
 
+/// 单个图片标签的窗口侧运行时：解码结果与在途加载任务。
+///
+/// 路径、视口与阶段由 [`ImageTabs`] 中的预览槽持有；这里只保存不能跨标签
+/// 复用、也不参与纯视口计算的 GPUI 对象。
+struct ImageRuntime {
+    tab: TabId,
+    image: Option<Arc<gpui::RenderImage>>,
+    task: Option<(u64, Task<()>)>,
+}
+
+/// 一次图片读取：标签、请求编号、路径、文件版本与插件代次。
+struct ImageLoad {
+    tab: TabId,
+    request: u64,
+    path: PathBuf,
+    version: FileVersion,
+    generation: u64,
+}
+
 struct NativeDocumentWindow {
     copy: NativeWindowCopy,
     preferences: preferences::Preferences,
@@ -2933,12 +3025,10 @@ struct NativeDocumentWindow {
     content_plugins: code_palette::ContentPluginConfig,
     /// 内置插件门控；建窗先按有效设置发布启用集合。
     plugins: PluginGate,
-    /// 只读图片预览单槽；与文档会话互不替换。
-    preview: PreviewSlot,
-    /// 已通过入口校验的预览图片；加载中被清空。
-    preview_image: Option<Arc<gpui::RenderImage>>,
-    /// 预览加载任务；新请求替换旧任务，迟到结果由槽按请求与代次拒绝。
-    preview_task: Option<(u64, Task<()>)>,
+    /// 逐标签图片预览槽：每个图片标签独立保存路径、视口与阶段。
+    image_tabs: ImageTabs,
+    /// 图片标签的窗口侧运行时；按标签 ID 与槽一一对应。
+    image_runtime: Vec<ImageRuntime>,
     /// 左键拖拽平移的上一个位置。
     preview_drag: Option<(f32, f32)>,
     /// 标签栏横向滚动；滚轮按轴映射驱动，不显示滚动条。
@@ -3081,9 +3171,8 @@ impl NativeDocumentWindow {
                 gate.publish_enabled(crate::enabled_capabilities(content_plugins.plugins));
                 gate
             },
-            preview: PreviewSlot::new(),
-            preview_image: None,
-            preview_task: None,
+            image_tabs: ImageTabs::new(),
+            image_runtime: Vec::new(),
             preview_drag: None,
             tab_scroll: ScrollHandle::new(),
             last_active_tab: None,
@@ -3387,7 +3476,11 @@ impl NativeDocumentWindow {
                 }
                 match outcome {
                     DialogOutcome::Read(job) => this.start_read(job, window, cx),
-                    DialogOutcome::Preview(path) => this.open_preview(path, window, cx),
+                    DialogOutcome::Preview(path) => {
+                        // 先撤销为选择而建的临时 Markdown 标签，再落到图片标签。
+                        this.abandon_open_target(window, cx);
+                        this.open_image(path, window, cx);
+                    }
                     DialogOutcome::Rejected => this.abandon_open_target(window, cx),
                 }
                 this.update_menu(cx);
@@ -3424,8 +3517,12 @@ impl NativeDocumentWindow {
         self.invalidate_document_export();
         self.invalidate_diagram_output();
         self.asset_preview.synchronize(None, cx);
-        if self.preview.phase() != PreviewPhase::Closed {
-            self.close_preview(window, cx);
+        self.preview_drag = None;
+        if let Some(tab) = self.active_image_tab() {
+            self.show_image_tab(tab, window, cx);
+            self.update_menu(cx);
+            cx.notify();
+            return;
         }
         let Some(generation) = self.next_reader_generation.checked_add(1) else {
             self.state.feedback = Some("open_error.internal");
@@ -3564,9 +3661,7 @@ impl NativeDocumentWindow {
                         window.set_window_title(name.as_ref());
                         this.loaded_name = Some(name);
                         if untitled {
-                            if this.preview.phase() != PreviewPhase::Closed {
-                                this.close_preview(window, cx);
-                            }
+                            // 打开落在文档标签；并存的图片标签不受影响。
                             this.focus.focus(window, cx);
                         }
                     }
@@ -3602,9 +3697,9 @@ impl NativeDocumentWindow {
     }
 
     fn close_document(&mut self, _: &CloseDocument, window: &mut Window, cx: &mut Context<Self>) {
-        // Cmd+W 先关预览视口；没有预览时才关闭文档，避免一次按键同时丢两种上下文。
-        if self.preview.phase() != PreviewPhase::Closed {
-            self.close_preview(window, cx);
+        // Cmd+W 关闭活动标签：图片标签不需要保存，文档标签走结算流程。
+        if let Some(tab) = self.active_image_tab() {
+            self.close_image_tab(tab, window, cx);
             return;
         }
         if !self.close_with_evidence(cx) {
@@ -3662,57 +3757,143 @@ impl NativeDocumentWindow {
         }
     }
 
-    /// 打开预览：同路径复用现有视口，不同路径开始新加载。
-    fn open_preview(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    /// 活动标签是图片时返回其标签 ID。
+    fn active_image_tab(&self) -> Option<TabId> {
+        let tab = self.state.active_tab()?;
+        (self.state.tab_kind(tab) == Some(TabKind::Image)).then_some(tab)
+    }
+
+    /// 图片标签的窗口运行时；未登记时为 `None`。
+    fn image_runtime(&self, tab: TabId) -> Option<&ImageRuntime> {
+        self.image_runtime.iter().find(|runtime| runtime.tab == tab)
+    }
+
+    /// 取得或建立图片标签的运行时。
+    fn image_runtime_mut(&mut self, tab: TabId) -> &mut ImageRuntime {
+        let index = self
+            .image_runtime
+            .iter()
+            .position(|runtime| runtime.tab == tab)
+            .unwrap_or_else(|| {
+                self.image_runtime.push(ImageRuntime {
+                    tab,
+                    image: None,
+                    task: None,
+                });
+                self.image_runtime.len() - 1
+            });
+        &mut self.image_runtime[index]
+    }
+
+    /// 关闭标签后移除其运行时；迟到的加载结果随任务一起作废。
+    fn remove_image_runtime(&mut self, tab: TabId) {
+        self.image_runtime.retain(|runtime| runtime.tab != tab);
+    }
+
+    /// 活动图片标签的预览快照；非图片标签返回空阶段。
+    fn active_preview_state(&self) -> (PreviewPhase, Option<PreviewView>, Option<PreviewFailure>) {
+        let Some(tab) = self.active_image_tab() else {
+            return (PreviewPhase::Closed, None, None);
+        };
+        let Some(slot) = self.image_tabs.slot(tab) else {
+            return (PreviewPhase::Closed, None, None);
+        };
+        (slot.phase(), slot.view().copied(), slot.failure())
+    }
+
+    /// 打开图片：建立或复用标签，随后按该标签的视口开始加载。
+    fn open_image(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if !self.preview_enabled() {
             self.state.feedback = Some("open_error.preview_blocked");
-            cx.notify();
-            return;
-        }
-        let viewport = self.current_preview_viewport(window);
-        let generation = self.plugins.plugin_generation();
-        let version = file_version(&path);
-        if let Some(name) = path.file_name() {
-            window.set_window_title(name.to_string_lossy().as_ref());
-        }
-        let Some(request) = self.preview.open(
-            path.clone(),
-            version.unwrap_or(FileVersion::new(0, None)),
-            generation,
-            viewport,
-        ) else {
-            // 同一路径：保留当前模式、缩放与平移，只按新视口重算。
-            self.preview.set_viewport(viewport);
-            self.state.feedback = None;
             self.update_menu(cx);
             cx.notify();
             return;
-        };
-        self.state.feedback = None;
-        match version {
-            Some(version) => {
-                self.spawn_preview_load(request, path, version, generation, window, cx)
-            }
-            None => {
-                // 元数据都读不到时不必进入后台：直接给可重试的读取失败。
-                self.preview.accept_failed(request, PreviewFailure::Io);
-                self.preview_image = None;
-                self.update_menu(cx);
-                cx.notify();
-            }
         }
+        // 同一文件的不同词法写法（别名、`.` 段、符号链接目录）合并到同一标签。
+        let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+        if self.state.open_image_tab(resolved).is_none() {
+            self.update_menu(cx);
+            cx.notify();
+            return;
+        }
+        self.show_active_tab(window, cx);
     }
 
-    /// 后台读取并校验图片；结果连同完成时的文件版本交回槽复验。
-    fn spawn_preview_load(
+    /// 呈现图片标签：标题取文件名，视口按当前窗口重算，尚未加载则开始读取。
+    fn show_image_tab(&mut self, tab: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        self.reader = None;
+        self.loaded_name = None;
+        let path = self.state.image_tab_path(tab).map(Path::to_path_buf);
+        match path.as_deref().and_then(Path::file_name) {
+            Some(name) => window.set_window_title(name.to_string_lossy().as_ref()),
+            None => window.set_window_title(self.copy.title.as_ref()),
+        }
+        let viewport = self.current_preview_viewport(window);
+        self.image_tabs.ensure(tab).set_viewport(viewport);
+        let closed = self
+            .image_tabs
+            .slot(tab)
+            .is_some_and(|slot| slot.phase() == PreviewPhase::Closed);
+        if closed && let Some(path) = path {
+            let generation = self.plugins.plugin_generation();
+            match file_version(&path) {
+                Some(version) => self.start_image_load(tab, path, version, generation, window, cx),
+                None => {
+                    // 元数据都读不到时不必进入后台：直接给可重试的读取失败。
+                    if let Some(slot) = self.image_tabs.slot_mut(tab) {
+                        let request =
+                            slot.open(path, FileVersion::new(0, None), generation, viewport);
+                        if let Some(request) = request {
+                            let _ = slot.accept_failed(request, PreviewFailure::Io);
+                        }
+                    }
+                    self.state.feedback = Some(PreviewFailure::Io.key());
+                }
+            }
+        }
+        self.focus.focus(window, cx);
+    }
+
+    /// 开始读取图片标签；完成时按标签与请求编号回填槽与解码结果。
+    fn start_image_load(
         &mut self,
-        request: u64,
+        tab: TabId,
         path: PathBuf,
         version: FileVersion,
         generation: u64,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let viewport = self.current_preview_viewport(window);
+        let Some(request) = self
+            .image_tabs
+            .open(tab, path.clone(), version, generation, viewport)
+        else {
+            // 同一标签同一路径：保留当前模式、缩放与平移，只按新视口重算。
+            return;
+        };
+        self.spawn_preview_load(
+            ImageLoad {
+                tab,
+                request,
+                path,
+                version,
+                generation,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 后台读取并校验图片；结果连同完成时的文件版本按标签交回槽复验。
+    fn spawn_preview_load(&mut self, load: ImageLoad, window: &Window, cx: &mut Context<Self>) {
+        let ImageLoad {
+            tab,
+            request,
+            path,
+            version,
+            generation,
+        } = load;
         let budget = self.media_budget;
         let delay = preview_load_delay_from_env();
         let load_path = path.clone();
@@ -3725,91 +3906,111 @@ impl NativeDocumentWindow {
             let after = file_version(&load_path);
             (result, after)
         });
-        self.preview_image = None;
-        self.preview_task = Some((
-            request,
-            cx.spawn_in(window, async move |weak, cx| {
-                let (snapshot, after) = work.await;
-                let result = match (snapshot, after) {
-                    (Ok(image), Some(after)) if after == version => {
-                        let size =
-                            ImageSize::new(image.dimensions().width(), image.dimensions().height());
-                        let format = image.format();
-                        let animated = image.frames() > 1;
-                        let task = cx
-                            .update(|_, app| {
-                                spawn_decode(image.into_bytes(), format, animated, app)
-                            })
-                            .ok()
-                            .flatten();
-                        match (task, size) {
-                            (Some(task), Some(size)) => task
-                                .await
-                                .map(|decoded| (decoded, size, after))
-                                .map_err(|_| PreviewFailure::Unsupported),
-                            _ => Err(PreviewFailure::Unsupported),
-                        }
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            let (snapshot, after) = work.await;
+            let result = match (snapshot, after) {
+                (Ok(image), Some(after)) if after == version => {
+                    let size =
+                        ImageSize::new(image.dimensions().width(), image.dimensions().height());
+                    let format = image.format();
+                    let animated = image.frames() > 1;
+                    let task = cx
+                        .update(|_, app| spawn_decode(image.into_bytes(), format, animated, app))
+                        .ok()
+                        .flatten();
+                    match (task, size) {
+                        (Some(task), Some(size)) => task
+                            .await
+                            .map(|decoded| (decoded, size, after))
+                            .map_err(|_| PreviewFailure::Unsupported),
+                        _ => Err(PreviewFailure::Unsupported),
                     }
-                    (Ok(_), _) => Err(PreviewFailure::Changed),
-                    (Err(error), _) => Err(failure_from_body_image(error)),
+                }
+                (Ok(_), _) => Err(PreviewFailure::Changed),
+                (Err(error), _) => Err(failure_from_body_image(error)),
+            };
+            let _ = weak.update_in(cx, |this, _window, cx| {
+                let Some(runtime) = this
+                    .image_runtime
+                    .iter_mut()
+                    .find(|runtime| runtime.tab == tab)
+                else {
+                    // 标签已关闭：迟到结果不再可达。
+                    return;
                 };
-                let _ = weak.update_in(cx, |this, _window, cx| {
-                    if this
-                        .preview_task
-                        .as_ref()
-                        .is_none_or(|(pending, _)| *pending != request)
-                    {
-                        return;
-                    }
-                    let _completed = this.preview_task.take();
-                    // 停用预览会撤回本请求。其他插件开关不改变已读取的本地图像。
-                    if !this.preview_enabled() {
-                        return;
-                    }
-                    match result {
-                        Ok((image, size, after)) => {
-                            if this.preview.accept_loaded(request, generation, size, after) {
-                                this.preview_image = Some(image);
-                            }
+                if runtime
+                    .task
+                    .as_ref()
+                    .is_none_or(|(pending, _)| *pending != request)
+                {
+                    return;
+                }
+                runtime.task = None;
+                // 停用预览会撤回本请求。其他插件开关不改变已读取的本地图像。
+                if !this.preview_enabled() {
+                    return;
+                }
+                match result {
+                    Ok((image, size, after)) => {
+                        let accepted = this.image_tabs.slot_mut(tab).is_some_and(|slot| {
+                            slot.accept_loaded(request, generation, size, after)
+                        });
+                        if let Some(runtime) = this
+                            .image_runtime
+                            .iter_mut()
+                            .find(|runtime| runtime.tab == tab)
+                        {
+                            runtime.image = accepted.then_some(image);
                         }
-                        Err(error) => {
-                            if this.preview.accept_failed(request, error) {
-                                this.preview_image = None;
-                            }
+                    }
+                    Err(error) => {
+                        if let Some(slot) = this.image_tabs.slot_mut(tab) {
+                            let _ = slot.accept_failed(request, error);
+                        }
+                        if let Some(runtime) = this
+                            .image_runtime
+                            .iter_mut()
+                            .find(|runtime| runtime.tab == tab)
+                        {
+                            runtime.image = None;
                         }
                     }
-                    cx.notify();
-                });
-            }),
-        ));
+                }
+                cx.notify();
+            });
+        });
+        let runtime = self.image_runtime_mut(tab);
+        runtime.image = None;
+        runtime.task = Some((request, task));
         self.update_menu(cx);
         cx.notify();
     }
 
-    /// 关闭预览视口；文档会话与阅读位置保持不变。
-    fn close_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.preview.close();
-        self.preview_image = None;
-        self.preview_task = None;
-        self.preview_drag = None;
-        self.state.feedback = None;
-        match &self.loaded_name {
-            Some(name) => window.set_window_title(name.as_ref()),
-            None => window.set_window_title(self.copy.title.as_ref()),
+    /// 关闭图片标签：不询问保存，焦点交给相邻标签。
+    fn close_image_tab(&mut self, tab: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.close_tab(tab) {
+            self.image_tabs.remove(tab);
+            self.remove_image_runtime(tab);
+            let state = &self.state;
+            self.image_tabs.retain(|open| state.has_tab(open));
+            self.show_active_tab(window, cx);
+            self.reschedule_sessions(window, cx);
         }
-        self.focus.focus(window, cx);
         self.update_menu(cx);
         cx.notify();
     }
 
-    /// 失败后按当前文件版本重试。
-    fn retry_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 失败后按当前文件版本重试该标签。
+    fn retry_preview(&mut self, tab: TabId, window: &mut Window, cx: &mut Context<Self>) {
         if !self.preview_enabled() {
             self.state.feedback = Some("open_error.preview_blocked");
             cx.notify();
             return;
         }
-        let Some(path) = self.preview.path().map(Path::to_path_buf) else {
+        let Some(slot) = self.image_tabs.slot(tab) else {
+            return;
+        };
+        let Some(path) = slot.path().map(Path::to_path_buf) else {
             return;
         };
         let Some(version) = file_version(&path) else {
@@ -3819,8 +4020,22 @@ impl NativeDocumentWindow {
         };
         let viewport = self.current_preview_viewport(window);
         let generation = self.plugins.plugin_generation();
-        if let Some(request) = self.preview.retry(version, generation, viewport) {
-            self.spawn_preview_load(request, path, version, generation, window, cx);
+        let request = self
+            .image_tabs
+            .slot_mut(tab)
+            .and_then(|slot| slot.retry(version, generation, viewport));
+        if let Some(request) = request {
+            self.spawn_preview_load(
+                ImageLoad {
+                    tab,
+                    request,
+                    path,
+                    version,
+                    generation,
+                },
+                window,
+                cx,
+            );
         }
     }
 
@@ -3831,30 +4046,38 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(tab) = self.active_image_tab() else {
+            return;
+        };
         match control {
-            PreviewControl::Fit => self.preview.fit(),
-            PreviewControl::ActualSize => self.preview.actual_size(),
+            PreviewControl::Fit => {
+                if let Some(slot) = self.image_tabs.slot_mut(tab) {
+                    slot.fit();
+                }
+            }
+            PreviewControl::ActualSize => {
+                if let Some(slot) = self.image_tabs.slot_mut(tab) {
+                    slot.actual_size();
+                }
+            }
             PreviewControl::ZoomIn => {
-                if self
-                    .preview
-                    .zoom_in()
-                    .is_some_and(|outcome| outcome.at_limit)
-                {
+                let outcome = self.image_tabs.slot_mut(tab).and_then(PreviewSlot::zoom_in);
+                if outcome.is_some_and(|outcome| outcome.at_limit) {
                     self.state.feedback = Some("preview.zoom_limit");
                 }
             }
             PreviewControl::ZoomOut => {
-                if self
-                    .preview
-                    .zoom_out()
-                    .is_some_and(|outcome| outcome.at_limit)
-                {
+                let outcome = self
+                    .image_tabs
+                    .slot_mut(tab)
+                    .and_then(PreviewSlot::zoom_out);
+                if outcome.is_some_and(|outcome| outcome.at_limit) {
                     self.state.feedback = Some("preview.zoom_limit");
                 }
             }
-            PreviewControl::Retry => self.retry_preview(window, cx),
+            PreviewControl::Retry => self.retry_preview(tab, window, cx),
             PreviewControl::Close => {
-                self.close_preview(window, cx);
+                self.close_image_tab(tab, window, cx);
                 return;
             }
         }
@@ -3862,14 +4085,17 @@ impl NativeDocumentWindow {
     }
 
     /// 预览状态文案：就绪显示百分比，其余显示对应说明。
-    fn preview_state_label(&self, phase: PreviewPhase, view: Option<&PreviewView>) -> SharedString {
+    fn preview_state_label(
+        &self,
+        phase: PreviewPhase,
+        view: Option<&PreviewView>,
+        failure: Option<PreviewFailure>,
+    ) -> SharedString {
         match phase {
             PreviewPhase::Closed => SharedString::from(""),
             PreviewPhase::Loading => self.copy.preview_loading.clone(),
             PreviewPhase::Disabled => self.copy.preview_disabled.clone(),
-            PreviewPhase::Failed => self
-                .preview
-                .failure()
+            PreviewPhase::Failed => failure
                 .and_then(|failure| self.copy.errors.get(failure.key()).cloned())
                 .unwrap_or_else(|| self.copy.preview_label.clone()),
             PreviewPhase::Ready => view.map_or_else(
@@ -3928,8 +4154,7 @@ impl NativeDocumentWindow {
 
     /// 工具栏内的预览控件：适应、1:1、缩放、百分比、重试与关闭。
     fn render_preview_controls(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let phase = self.preview.phase();
-        let view = self.preview.view().copied();
+        let (phase, view, failure) = self.active_preview_state();
         let ready = phase == PreviewPhase::Ready;
         div()
             .flex()
@@ -3969,7 +4194,7 @@ impl NativeDocumentWindow {
                     .text_center()
                     .text_xs()
                     .text_color(rgb(tokens::SECONDARY))
-                    .child(self.preview_state_label(phase, view.as_ref())),
+                    .child(self.preview_state_label(phase, view.as_ref(), failure)),
             )
             .child(self.preview_button(
                 "preview-zoom-in",
@@ -3999,8 +4224,10 @@ impl NativeDocumentWindow {
 
     /// 预览视口：整块内容区，图片按缩放尺寸居中并按平移偏移绘制。
     fn render_preview(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let phase = self.preview.phase();
-        let view = self.preview.view().copied();
+        let Some(tab) = self.active_image_tab() else {
+            return div().into_any_element();
+        };
+        let (phase, view, failure) = self.active_preview_state();
         let mut area = div()
             .id("image-preview")
             .flex_1()
@@ -4028,7 +4255,12 @@ impl NativeDocumentWindow {
                 let x = f32::from(event.position.x);
                 let y = f32::from(event.position.y);
                 this.preview_drag = Some((x, y));
-                if this.preview.pan_by(x - last_x, y - last_y) {
+                let Some(tab) = this.active_image_tab() else {
+                    return;
+                };
+                if let Some(slot) = this.image_tabs.slot_mut(tab)
+                    && slot.pan_by(x - last_x, y - last_y)
+                {
                     cx.notify();
                 }
             }))
@@ -4040,12 +4272,18 @@ impl NativeDocumentWindow {
             )
             .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
                 let (dx, dy) = preview_scroll_delta(event.delta);
-                if this.preview.pan_by(dx, dy) {
+                if let Some(tab) = this.active_image_tab()
+                    && let Some(slot) = this.image_tabs.slot_mut(tab)
+                    && slot.pan_by(dx, dy)
+                {
                     cx.notify();
                 }
                 cx.stop_propagation();
             }));
-        if let (Some(image), Some(view)) = (&self.preview_image, view) {
+        let image = self
+            .image_runtime(tab)
+            .and_then(|runtime| runtime.image.as_ref());
+        if let (Some(image), Some(view)) = (image, view) {
             let source = image.clone();
             let scale = view.scale();
             let width = view.image().width() as f32 * scale;
@@ -4078,9 +4316,9 @@ impl NativeDocumentWindow {
                     div()
                         .text_sm()
                         .text_color(rgb(tokens::TEXT))
-                        .child(self.preview_state_label(phase, view.as_ref())),
+                        .child(self.preview_state_label(phase, view.as_ref(), failure)),
                 );
-            if let Some(path) = self.preview.path() {
+            if let Some(path) = self.image_tabs.slot(tab).and_then(PreviewSlot::path) {
                 message = message.child(
                     div()
                         .text_xs()
@@ -4119,23 +4357,36 @@ impl NativeDocumentWindow {
         cx: &mut Context<Self>,
     ) {
         if !enabled {
-            self.preview.disable();
-            self.preview_task = None;
-            self.preview_image = None;
+            // 停用保留每个标签的路径与视口；解码结果与在途任务全部撤回。
+            self.image_tabs.disable_all();
+            self.image_runtime.clear();
             self.preview_drag = None;
         } else {
             let viewport = self.current_preview_viewport(window);
-            let path = self.preview.path().map(Path::to_path_buf);
-            let version = path.as_deref().and_then(file_version);
-            match self.preview.enable(version, generation, viewport) {
-                PreviewEnable::Idle => {}
-                PreviewEnable::Failed(failure) => {
-                    self.preview_image = None;
-                    self.state.feedback = Some(failure.key());
-                }
-                PreviewEnable::Loading(request) => {
-                    if let (Some(path), Some(version)) = (path, version) {
-                        self.spawn_preview_load(request, path, version, generation, window, cx);
+            let outcomes = self
+                .image_tabs
+                .enable_all(generation, viewport, |_, path| file_version(path));
+            for outcome in outcomes {
+                match outcome.outcome {
+                    PreviewEnable::Idle => {}
+                    PreviewEnable::Failed(failure) => {
+                        self.remove_image_runtime(outcome.tab);
+                        self.state.feedback = Some(failure.key());
+                    }
+                    PreviewEnable::Loading(request) => {
+                        if let Some(version) = outcome.version {
+                            self.spawn_preview_load(
+                                ImageLoad {
+                                    tab: outcome.tab,
+                                    request,
+                                    path: outcome.path,
+                                    version,
+                                    generation,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
                     }
                 }
             }
@@ -4909,10 +5160,7 @@ impl NativeDocumentWindow {
                 // 新文档接管窗口：旧状态与在途输入全部作废；恢复/自动保存等待首次关联。
                 self.clear_input_state();
                 self.reset_recovery_tasks();
-                // 文档接管内容区：预览视口让位，迟到的图片结果不再可达。
-                self.preview.close();
-                self.preview_image = None;
-                self.preview_task = None;
+                // 文档接管活动文档标签；并存的图片标签保留各自的视口。
                 self.preview_drag = None;
                 self.state.panel.mark_restored(document);
                 reader.schedule_height_hint(window, cx);
@@ -4967,6 +5215,11 @@ impl NativeDocumentWindow {
 
     /// 关闭前捕获当前核心，关闭后在后台读磁盘并只创建证据文件。
     fn close_with_evidence(&mut self, cx: &mut App) -> bool {
+        if self.active_image_tab().is_some() {
+            // 图片标签没有会话可结算；关窗只放弃展示态。逐标签关闭归 4.3。
+            self.clear_input_state();
+            return true;
+        }
         // M2 取证在释放前最后采样一次：脏判定与关闭结论只在此时可算。
         if let Some(evidence) = self.m2_evidence.as_mut()
             && let Some(document) = self
@@ -5784,7 +6037,7 @@ impl NativeDocumentWindow {
                     .state
                     .session()
                     .is_some_and(ReadonlySession::is_loading)
-                || self.preview.phase() != PreviewPhase::Closed,
+                || self.active_image_tab().is_some(),
             (editable, table),
             (
                 self.state.save_as_enabled(),
@@ -6142,10 +6395,14 @@ impl Render for NativeDocumentWindow {
         let viewport_width = f32::from(window.viewport_size().width);
         let metrics = content_metrics(viewport_width, viewport_width);
         // 预览占据整块内容区：每帧按当前窗口重算视口，适应模式随之收敛。
-        let preview_active = self.preview.phase() != PreviewPhase::Closed;
-        if preview_active {
-            self.preview
-                .set_viewport(self.current_preview_viewport(window));
+        let active_image = self.active_image_tab();
+        let preview_active = active_image.is_some();
+        if let Some(tab) = active_image {
+            // 每帧按当前窗口重算活动图片的视口；其它标签保持各自上次的视口。
+            let viewport = self.current_preview_viewport(window);
+            if let Some(slot) = self.image_tabs.slot_mut(tab) {
+                slot.set_viewport(viewport);
+            }
         }
         let mut reader_reset = false;
         if let (Some(reader), Some(document)) = (
@@ -6455,8 +6712,7 @@ impl Render for NativeDocumentWindow {
             .as_ref()
             .filter(|(id, _, _)| current_id.is_some_and(|current| current == id));
         let status = if preview_active {
-            let preview_phase = self.preview.phase();
-            let preview_view = self.preview.view().copied();
+            let (preview_phase, preview_view, preview_failure) = self.active_preview_state();
             shell::status_row(&self.appearance)
                 .child(div().child(self.copy.preview_label.clone()))
                 .when_some(
@@ -6466,7 +6722,11 @@ impl Render for NativeDocumentWindow {
                     |row, message| row.child(div().child(message)),
                 )
                 .child(div().flex_1())
-                .child(div().child(self.preview_state_label(preview_phase, preview_view.as_ref())))
+                .child(div().child(self.preview_state_label(
+                    preview_phase,
+                    preview_view.as_ref(),
+                    preview_failure,
+                )))
         } else {
             shell::status_row(&self.appearance)
                 .when(document_open, |row| match adopted {

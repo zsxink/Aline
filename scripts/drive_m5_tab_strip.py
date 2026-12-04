@@ -49,7 +49,12 @@ from drive_m5_multiwindow import (  # noqa: E402
     wait_process,
 )
 from evidence_paths import display_path, write_json, write_text  # noqa: E402
-from m4_open_cua import Cua, SESSION as OPEN_SESSION, windows  # noqa: E402
+from m4_open_cua import (
+    Cua,
+    SESSION as OPEN_SESSION,
+    DriverError as CuaError,
+    windows,
+)  # noqa: E402
 from validation_output import output_directory  # noqa: E402
 
 SESSION = "m5tabs"
@@ -117,20 +122,24 @@ class Driver(WindowDriver):
 
     def dismiss_extra_windows(self, main_id):
         for window in windows(self.cua, self.pid):
-            if window["window_id"] == main_id:
+            if window["window_id"] == main_id or not window.get("is_on_screen"):
+                # 不在屏上的幽灵面板拿不到焦点，强行投递只会失败。
                 continue
-            self.cua.call("press_key", {
-                "pid": self.pid, "window_id": window["window_id"],
-                "session": OPEN_SESSION, "key": "escape",
-                "delivery_mode": "foreground",
-            }, "关闭遗留面板")
+            try:
+                self.cua.call("press_key", {
+                    "pid": self.pid, "window_id": window["window_id"],
+                    "session": OPEN_SESSION, "key": "escape",
+                    "delivery_mode": "foreground",
+                }, "关闭遗留面板")
+            except (DriverError, CuaError):
+                pass
         time.sleep(0.5)
 
     def open_tab(self, window_id, document):
         """打开一个标签；面板流程偶发卡住时清理一次再重试。"""
         try:
             self.open_document(window_id, document)
-        except DriverError as first:
+        except (DriverError, CuaError) as first:
             self.step("打开流程重试", {"error": str(first)})
             self.dismiss_extra_windows(window_id)
             self.open_document(window_id, document)
@@ -509,7 +518,7 @@ def main():
         write_text(evidence / "summary.txt", "\n".join(summary) + "\n")
         print("\n".join(summary))
         return 0
-    except DriverError as error:
+    except (DriverError, CuaError) as error:
         write_text(evidence / "failure.txt", str(error))
         write_json(evidence / "checks.json", checks)
         print(f"失败：{error}", file=sys.stderr)
@@ -538,6 +547,6 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except DriverError as error:
+    except (DriverError, CuaError) as error:
         print(f"失败：{error}", file=sys.stderr)
         sys.exit(1)

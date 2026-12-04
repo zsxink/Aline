@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -56,6 +57,7 @@ EXTENSION_NOTICE = "请选择扩展名为 .md 的文件。"
 OCR_FIXTURE = ROOT / "scripts" / "fixtures" / "read_text.swift"
 STARTUP_TIMEOUT = 30.0
 TITLE_TIMEOUT = 15.0
+CANCEL_BUTTON = re.compile(r'\[(\d+)\]\s+AXButton[^\n]*\[id=CancelButton(?:\s|\])')
 
 
 class DriverError(RuntimeError):
@@ -115,8 +117,8 @@ class Driver:
         return {window["window_id"]: window.get("title")
                 for window in self.doc_windows()}
 
-    def wait_title(self, window_id, expected, note):
-        deadline = now() + TITLE_TIMEOUT
+    def wait_title(self, window_id, expected, note, timeout=TITLE_TIMEOUT):
+        deadline = now() + timeout
         seen = None
         while now() < deadline:
             for window in self.doc_windows():
@@ -210,22 +212,68 @@ class Driver:
         focused = (value.get("observed") or {}).get("focused_window_id")
         return focused if focused and focused != window_id else None
 
+    def cancel_panel(self, panel_id):
+        """取消一个未送达本窗口的面板：先 Escape，必要时点取消按钮。"""
+        try:
+            self.cua.call("press_key", {
+                "pid": self.pid, "window_id": panel_id, "session": SESSION,
+                "key": "escape", "delivery_mode": "foreground"}, "取消错位面板")
+        except CuaError:
+            pass
+        deadline = now() + 6.0
+        while now() < deadline:
+            if not any(window["window_id"] == panel_id
+                       and window.get("is_on_screen")
+                       for window in windows(self.cua, self.pid)):
+                return
+            state = window_state(self.cua, self.pid, panel_id, "读取待取消面板")
+            match = CANCEL_BUTTON.search(state.get("tree_markdown") or "")
+            if match:
+                try:
+                    self.cua.call("click", {
+                        "pid": self.pid, "window_id": panel_id,
+                        "session": SESSION,
+                        "element_token": f"{state['snapshot_id']}:{match.group(1)}",
+                        "delivery_mode": "foreground"}, "点击取消")
+                except CuaError:
+                    pass
+            time.sleep(0.6)
+        self.step("取消面板未确认", {"panel_window": panel_id})
+
     def open_document(self, window_id, document):
         """在指定窗口经系统面板打开文件；面板关闭后才返回。"""
         before = {window["window_id"] for window in windows(self.cua, self.pid)}
         self.focus_window(window_id)
         panel = None
-        for attempt in range(3):
+        for attempt in range(4):
+            main_space = self.window_by_id(window_id).get("current_space_id")
             self.hotkey(window_id, ["cmd", "o"], "打开文件面板")
             try:
-                panel = wait_window(
+                found = wait_window(
                     self.cua, self.pid,
                     lambda window: window["window_id"] not in before
                     and (window.get("title") or "") in ("Open", "打开"), 8.0)
-                break
             except CuaError:
+                found = None
                 self.step("打开面板重试", {"attempt": attempt + 1})
-                time.sleep(0.8)
+            if found is not None:
+                panel_space = found.get("current_space_id")
+                if (panel_space is not None and main_space is not None
+                        and panel_space != main_space):
+                    # 面板落在了别的空间：系统的前台焦点在另一块屏/空间，
+                    # 该面板的确认不会回到本窗口，只能取消后整轮重来。
+                    self.step("面板落在别的空间", {
+                        "attempt": attempt + 1,
+                        "panel_window": found["window_id"],
+                        "panel_space": panel_space,
+                        "main_space": main_space,
+                    })
+                    self.cancel_panel(found["window_id"])
+                    self.focus_window(window_id)
+                else:
+                    panel = found
+                    break
+            time.sleep(0.8)
         if panel is None:
             lines = self.capture_text(window_id, "panel-missing")
             raise DriverError(
@@ -296,7 +344,10 @@ class Driver:
                                             "delivery_mode": "foreground"}, "回车打开")
             deadline = now() + 6.0
             while now() < deadline:
+                # 面板确认后偶尔变成不在屏上的幽灵窗口：它仍在窗口列表里，
+                # 但不再接受焦点。视同已关闭，避免对它重复投递回车。
                 if not any(window["window_id"] == panel_id
+                           and window.get("is_on_screen")
                            for window in windows(self.cua, self.pid)):
                     return
                 time.sleep(0.3)

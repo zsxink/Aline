@@ -491,6 +491,8 @@ impl NativeDocumentWindow {
         }
         if self.state.close_inactive_tab(id) {
             self.tab_list_open = false;
+            self.image_tabs.remove(id);
+            self.remove_image_runtime(id);
         }
         self.drain_retired(cx);
         self.update_menu(cx);
@@ -527,11 +529,22 @@ impl NativeDocumentWindow {
         }
         self.tab_list_open = false;
         while let Some(active) = self.state.active_tab() {
+            if self.state.tab_kind(active) == Some(crate::window_tabs::TabKind::Image) {
+                // 图片标签没有会话，直接移除即可。
+                if !self.state.close_tab(active) {
+                    break;
+                }
+                continue;
+            }
             if !self.close_with_evidence(cx) {
                 break;
             }
             let _ = self.state.close_tab(active);
         }
+        let state = &self.state;
+        self.image_tabs.retain(|tab| state.has_tab(tab));
+        self.image_runtime
+            .retain(|runtime| state.has_tab(runtime.tab));
         self.show_active_tab(window, cx);
         self.reschedule_sessions(window, cx);
         self.update_menu(cx);
