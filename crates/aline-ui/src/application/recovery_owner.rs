@@ -4,13 +4,27 @@
 //! 或退役。认领只在应用进程内有效，磁盘上的一次性保护仍由恢复存储的
 //! 所有权锁负责。
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use crate::document::{RecoveryDocumentId, RecoveryScan};
+use gpui::Global;
+
+use crate::document::{RecoveryDocumentId, RecoveryScan, RecoveryStoreError};
 
 /// 一次认领的编号；宿主用它把认领映射到窗口或面板。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) struct RecoveryClaimId(u64);
+
+/// 一次启动扫描的结算结果。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RecoveryScanSettle {
+    /// 扫描结果已安装；用 `scan()` 读取。
+    Installed { generation: u64 },
+    /// 代次不符的迟到结果；不得覆盖已安装扫描。
+    Ignored,
+    /// 扫描失败；代次已复位，允许再次申请。
+    Failed,
+}
 
 /// 独占认领结果。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,6 +41,11 @@ pub(crate) enum RecoveryClaimOutcome {
 #[derive(Debug, Default)]
 pub(crate) struct RecoveryOwner {
     scan: Option<RecoveryScan>,
+    /// 最近一次发放的扫描代次；只增，迟到结果按代次丢弃。
+    scan_generation: u64,
+    /// 是否已有扫描在途或已安装；两种情况都不再开始新扫描。
+    scan_started: bool,
+    scan_installed: bool,
     claims: BTreeMap<RecoveryDocumentId, RecoveryClaimId>,
     next_claim: u64,
 }
@@ -34,6 +53,44 @@ pub(crate) struct RecoveryOwner {
 impl RecoveryOwner {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// 申请开始一次启动扫描；已开始或已安装时返回 `None`。
+    ///
+    /// 多窗各自在启动时调用，但只有第一个窗口取得代次并实际扫描；其余窗口
+    /// 只读取 [`Self::scan`] 的安装结果，不重复扫描。
+    pub(crate) fn begin_scan(&mut self) -> Option<u64> {
+        if self.scan_started || self.scan_installed {
+            return None;
+        }
+        self.scan_generation += 1;
+        self.scan_started = true;
+        Some(self.scan_generation)
+    }
+
+    /// 结算一次扫描。失败后代次复位以允许再次申请；迟到代次一律忽略。
+    pub(crate) fn finish_scan(
+        &mut self,
+        generation: u64,
+        result: Result<RecoveryScan, RecoveryStoreError>,
+    ) -> RecoveryScanSettle {
+        if !self.scan_started || generation != self.scan_generation {
+            return RecoveryScanSettle::Ignored;
+        }
+        self.scan_started = false;
+        match result {
+            Ok(scan) => {
+                self.install_scan(scan);
+                self.scan_installed = true;
+                RecoveryScanSettle::Installed { generation }
+            }
+            Err(_) => RecoveryScanSettle::Failed,
+        }
+    }
+
+    /// 已安装扫描的代次；扫描尚未完成或已失败时为 `None`。
+    pub(crate) fn scan_generation(&self) -> Option<u64> {
+        self.scan_installed.then_some(self.scan_generation)
     }
 
     /// 安装启动扫描结果；重复安装以最新结果为准，已有认领保持不变。
@@ -90,6 +147,33 @@ impl RecoveryOwner {
     }
 }
 
+/// 应用宿主持有的恢复所有者。
+///
+/// 所有窗口共享同一实例：启动扫描只由第一个窗口发起，后续窗口读取安装
+/// 结果；恢复/退役的认领也在应用范围内互斥。
+#[derive(Debug)]
+pub(crate) struct RecoveryGlobal {
+    owner: RefCell<RecoveryOwner>,
+}
+
+impl Global for RecoveryGlobal {}
+
+impl RecoveryGlobal {
+    pub(crate) fn new(owner: RecoveryOwner) -> Self {
+        Self {
+            owner: RefCell::new(owner),
+        }
+    }
+
+    pub(crate) fn with<R>(&self, read: impl FnOnce(&RecoveryOwner) -> R) -> R {
+        read(&self.owner.borrow())
+    }
+
+    pub(crate) fn with_mut<R>(&self, update: impl FnOnce(&mut RecoveryOwner) -> R) -> R {
+        update(&mut self.owner.borrow_mut())
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use std::error::Error;
@@ -101,10 +185,12 @@ mod tests {
 
     use aline_source::Cancellation;
 
-    use super::{RecoveryClaimOutcome, RecoveryOwner};
+    use super::{
+        RecoveryClaimId, RecoveryClaimOutcome, RecoveryGlobal, RecoveryOwner, RecoveryScanSettle,
+    };
     use crate::document::{
         RecoveryDocumentId, RecoveryGenerationInput, RecoveryPath, RecoveryPublishOutcome,
-        RecoveryRoot, RecoveryStore,
+        RecoveryRoot, RecoveryStore, RecoveryStoreError,
     };
 
     type TestResult = Result<(), Box<dyn Error>>;
@@ -218,6 +304,83 @@ mod tests {
         assert_eq!(owner.claim(document), RecoveryClaimOutcome::Unavailable);
         assert!(owner.scan().is_none());
         assert_eq!(owner.recoverable_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_starts_once_across_windows_and_failures_allow_retry() -> TestResult {
+        let temporary = TempRecovery::new()?;
+        let store = temporary.create_store()?;
+        let document = store
+            .open_lineage(100)
+            .map_err(|error| format!("{error:?}"))?;
+        publish(&store, document)?;
+
+        // 两个窗口先后启动：第一个取得代次，第二个不得重复扫描。
+        let mut owner = RecoveryOwner::new();
+        assert_eq!(owner.begin_scan(), Some(1));
+        assert_eq!(owner.begin_scan(), None);
+        assert_eq!(owner.scan_generation(), None);
+
+        let scan = store.scan().map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            owner.finish_scan(1, Ok(scan)),
+            RecoveryScanSettle::Installed { generation: 1 }
+        );
+        assert_eq!(owner.scan_generation(), Some(1));
+        assert_eq!(owner.recoverable_count(), 1);
+        // 安装完成后仍不再扫描；后开窗口只读取安装结果。
+        assert_eq!(owner.begin_scan(), None);
+        // 迟到或未知代次不得覆盖已安装扫描。
+        let rescan = store.scan().map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            owner.finish_scan(9, Ok(rescan)),
+            RecoveryScanSettle::Ignored
+        );
+        assert_eq!(owner.scan_generation(), Some(1));
+
+        // 失败后代次复位，下一次申请使用新代次；失败不留下扫描结果。
+        let mut failing = RecoveryOwner::new();
+        assert_eq!(failing.begin_scan(), Some(1));
+        assert_eq!(
+            failing.finish_scan(1, Err(RecoveryStoreError::InvalidInput)),
+            RecoveryScanSettle::Failed
+        );
+        assert_eq!(failing.scan_generation(), None);
+        assert!(failing.scan().is_none());
+        assert_eq!(failing.begin_scan(), Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn windows_share_one_scan_and_claims_through_the_global() -> TestResult {
+        let temporary = TempRecovery::new()?;
+        let store = temporary.create_store()?;
+        let document = store
+            .open_lineage(100)
+            .map_err(|error| format!("{error:?}"))?;
+        publish(&store, document)?;
+        let scan = store.scan().map_err(|error| format!("{error:?}"))?;
+
+        let global = RecoveryGlobal::new(RecoveryOwner::new());
+        assert_eq!(global.with_mut(RecoveryOwner::begin_scan), Some(1));
+        assert_eq!(global.with_mut(RecoveryOwner::begin_scan), None);
+        assert_eq!(
+            global.with_mut(|owner| owner.finish_scan(1, Ok(scan))),
+            RecoveryScanSettle::Installed { generation: 1 }
+        );
+        assert_eq!(global.with(|owner| owner.recoverable_count()), 1);
+        let first = match global.with_mut(|owner| owner.claim(document)) {
+            RecoveryClaimOutcome::Claimed(claim) => claim,
+            other => return Err(format!("期望 Claimed，实际 {other:?}").into()),
+        };
+        assert_eq!(
+            global.with_mut(|owner| owner.claim(document)),
+            RecoveryClaimOutcome::AlreadyClaimed(first)
+        );
+        assert!(global.with_mut(|owner| owner.release(first)));
+        assert_eq!(global.with(|owner| owner.holder(document)), None);
+        let _: RecoveryClaimId = first;
         Ok(())
     }
 }

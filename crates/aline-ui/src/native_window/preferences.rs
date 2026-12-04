@@ -12,13 +12,14 @@ use gpui::{
 };
 
 use super::geometry::TOOLBAR_HEIGHT;
-use super::settings_store::{
-    SettingsRead, SettingsStore, SettingsStoreError, SettingsWrite, StartupSettings,
-};
+use super::settings_store::SettingsStoreError;
 use super::text_field::{ChromeColors, TextField, TextFieldEvent};
 use super::theme_host::{ImportThemePackage, OpenThemeDirectory, RefreshThemes};
 use super::theme_style::NativeTheme;
 use super::{FocusNext, FocusPrevious, NativeDocumentWindow, NativeWindowCopy, shell, tokens};
+use crate::application::settings_owner::{
+    SettingsBegin, SettingsBeginError, SettingsGlobal, SettingsSettle,
+};
 
 mod appearance;
 mod information;
@@ -32,8 +33,8 @@ pub(crate) struct Preferences {
     system_locale: Locale,
     startup_issues: Vec<SettingsIssue>,
     language_fallback: bool,
-    store: Option<SettingsStore>,
-    baseline: Option<SettingsRead>,
+    /// 本窗已采纳的发布代次；提交候选时交回应用级所有者校验。
+    generation: u64,
     task: Option<Task<()>>,
     page: Option<SettingsPage>,
     appearance_controls: appearance::AppearanceControls,
@@ -96,17 +97,18 @@ impl DeferredChoices {
 
 impl Preferences {
     pub(crate) fn new(
-        startup: StartupSettings,
+        settings: Settings,
+        startup_issues: Vec<SettingsIssue>,
+        generation: u64,
         system_locale: Locale,
         language_fallback: bool,
     ) -> Self {
         Self {
-            settings: startup.load.settings,
+            settings,
             system_locale,
-            startup_issues: startup.load.issues,
+            startup_issues,
             language_fallback,
-            store: startup.store,
-            baseline: startup.baseline,
+            generation,
             task: None,
             page: None,
             appearance_controls: appearance::AppearanceControls::new(),
@@ -1175,8 +1177,6 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let repair =
-            !self.preferences.startup_issues.is_empty() && self.preferences.baseline.is_some();
         if self.preferences.task.is_some() {
             // 写入在途时不能并发写盘；主题与外观类选择已由延迟重放覆盖，
             // 其余字段本次不写入，并明确告知用户稍后重试，不静默丢弃。
@@ -1184,73 +1184,87 @@ impl NativeDocumentWindow {
             cx.notify();
             return;
         }
-        if !repair && self.preferences.settings == candidate {
+        // 文案必须在取得写入资格前准备好：失败时不能把所有者留在写入中。
+        let Some(copy) = self.settings_copy_for(&candidate) else {
+            self.setting_write_failed("settings.save_failed", cx);
             return;
+        };
+        let begin = cx
+            .global_mut::<SettingsGlobal>()
+            .with_mut(|owner| owner.begin(self.preferences.generation, candidate.clone()));
+        match begin {
+            Err(SettingsBeginError::Busy) => {
+                self.state.feedback = Some("settings.save_busy");
+                cx.notify();
+            }
+            Err(SettingsBeginError::NoStore) => {
+                self.setting_write_failed("settings.save_failed", cx);
+            }
+            Ok(SettingsBegin::Unchanged) => {}
+            Ok(SettingsBegin::Stale {
+                current,
+                generation,
+            }) => {
+                // 另一窗口已发布更新的代次：先采纳其设置，再提示本窗修改未写入。
+                // 按字段重放本窗意图属于双窗接通（3.3）的职责。
+                let Some(copy) = self.settings_copy_for(&current) else {
+                    self.setting_write_failed("settings.save_failed", cx);
+                    return;
+                };
+                self.preferences.generation = generation;
+                self.publish_preferences(*current, copy, window, cx);
+                self.setting_write_failed("settings.save_conflict", cx);
+            }
+            Ok(SettingsBegin::Prepared(change)) => {
+                let worker = cx.background_executor().spawn(async move { change.save() });
+                self.preferences.task = Some(cx.spawn_in(window, async move |weak, cx| {
+                    let save = worker.await;
+                    let _ = weak.update_in(cx, |this, window, cx| {
+                        this.preferences.task = None;
+                        let settled = cx
+                            .global_mut::<SettingsGlobal>()
+                            .with_mut(|owner| owner.settle(save));
+                        match settled {
+                            SettingsSettle::Published { generation } => {
+                                this.preferences.generation = generation;
+                                this.preferences.startup_issues.clear();
+                                this.publish_preferences(candidate, copy, window, cx);
+                                if is_settings_write_feedback(this.state.feedback) {
+                                    this.state.feedback = None;
+                                }
+                            }
+                            other => {
+                                let key = settings_failure_key(&other);
+                                this.setting_write_failed(key, cx);
+                            }
+                        }
+                        this.update_menu(cx);
+                        this.persist_theme_reselections(window, cx);
+                        this.apply_deferred_choices(window, cx);
+                        cx.notify();
+                    });
+                }));
+                cx.notify();
+            }
         }
+    }
+
+    /// 目标语言与当前文案不同时准备新文案；翻译失败返回 `None`。
+    fn settings_copy_for(&self, settings: &Settings) -> Option<Option<NativeWindowCopy>> {
         let locale = crate::native::startup_locale(
-            candidate.effective().general.language,
+            settings.effective().general.language,
             self.preferences.system_locale,
             false,
         )
         .0;
-        let copy = if locale == self.copy.translator.locale() {
-            None
-        } else {
-            let Ok(copy) = Translator::embedded(locale)
-                .map_err(|error| error.to_string())
-                .and_then(NativeWindowCopy::new)
-            else {
-                self.setting_write_failed("settings.save_failed", cx);
-                return;
-            };
-            Some(copy)
-        };
-        let Some(store) = self.preferences.store.take() else {
-            self.setting_write_failed("settings.save_failed", cx);
-            return;
-        };
-        let baseline = self.preferences.baseline.take();
-        let current = self.preferences.settings.clone();
-        let worker = cx.background_executor().spawn(async move {
-            let baseline = baseline.or_else(|| matching_baseline(&store, &current, &candidate));
-            let result = baseline
-                .as_ref()
-                .map(|baseline| store.save(baseline, &candidate));
-            let baseline = match result {
-                Some(
-                    Ok(SettingsWrite::PublishedUncertain) | Err(SettingsStoreError::TargetChanged),
-                ) => None,
-                _ => baseline,
-            };
-            (store, baseline, candidate, result)
-        });
-        self.preferences.task = Some(cx.spawn_in(window, async move |weak, cx| {
-            let (store, baseline, candidate, result) = worker.await;
-            let _ = weak.update_in(cx, |this, window, cx| {
-                this.preferences.task = None;
-                this.preferences.store = Some(store);
-                match result {
-                    Some(Ok(SettingsWrite::Saved(saved))) => {
-                        this.preferences.baseline = Some(*saved);
-                        this.preferences.startup_issues.clear();
-                        this.publish_preferences(candidate, copy, window, cx);
-                        if is_settings_write_feedback(this.state.feedback) {
-                            this.state.feedback = None;
-                        }
-                    }
-                    _ => {
-                        this.preferences.baseline = baseline;
-                        let key = settings_failure_key(&result);
-                        this.setting_write_failed(key, cx);
-                    }
-                }
-                this.update_menu(cx);
-                this.persist_theme_reselections(window, cx);
-                this.apply_deferred_choices(window, cx);
-                cx.notify();
-            });
-        }));
-        cx.notify();
+        if locale == self.copy.translator.locale() {
+            return Some(None);
+        }
+        Translator::embedded(locale)
+            .map_err(|error| error.to_string())
+            .and_then(NativeWindowCopy::new)
+            .ok()
+            .map(Some)
     }
 
     /// 按结算后的设置逐项重放。没有发起写入的选择不会阻塞剩余队列。
@@ -1450,41 +1464,31 @@ impl NativeDocumentWindow {
 ///
 /// 不同原因给出不同说明：未确认写入、目标被改动、目标不可写、超限、
 /// 内容未通过校验都各有处置方式，不能共用一句“保存失败”。
-fn settings_failure_key(
-    result: &Option<Result<SettingsWrite, SettingsStoreError>>,
-) -> &'static str {
-    match result {
-        Some(Ok(SettingsWrite::PublishedUncertain)) => "settings.save_uncertain",
-        Some(Ok(SettingsWrite::Saved(_))) => "settings.save_failed",
-        Some(Err(SettingsStoreError::InvalidPath)) => "settings.save_path",
-        Some(Err(SettingsStoreError::InvalidValues)) => "settings.save_invalid",
-        Some(Err(SettingsStoreError::TooLarge)) => "settings.save_too_large",
-        Some(Err(SettingsStoreError::TargetChanged)) => "settings.save_conflict",
-        Some(Err(SettingsStoreError::TargetRefused)) => "settings.save_refused",
-        Some(Err(SettingsStoreError::CleanupFailed(_))) => "settings.save_failed",
-        Some(Err(SettingsStoreError::Io(_))) => "settings.save_failed",
-        // 没有基线说明磁盘上的设置已被改动，本次没有写入。
-        None => "settings.save_conflict",
+fn settings_failure_key(settle: &SettingsSettle) -> &'static str {
+    match settle {
+        SettingsSettle::Published { .. } => "settings.save_failed",
+        SettingsSettle::Failed(error) => settings_store_failure_key(error),
+        // 没有可写入的基线说明磁盘上的设置已被改动，本次没有写入。
+        SettingsSettle::Skipped => "settings.save_conflict",
+        SettingsSettle::Uncertain => "settings.save_uncertain",
+    }
+}
+
+fn settings_store_failure_key(error: &SettingsStoreError) -> &'static str {
+    match error {
+        SettingsStoreError::InvalidPath => "settings.save_path",
+        SettingsStoreError::InvalidValues => "settings.save_invalid",
+        SettingsStoreError::TooLarge => "settings.save_too_large",
+        SettingsStoreError::TargetChanged => "settings.save_conflict",
+        SettingsStoreError::TargetRefused => "settings.save_refused",
+        SettingsStoreError::CleanupFailed(_) => "settings.save_failed",
+        SettingsStoreError::Io(_) => "settings.save_failed",
     }
 }
 
 /// 反馈键是否属于设置写入结果；成功写入后这类提示应一并清除。
 fn is_settings_write_feedback(key: Option<&'static str>) -> bool {
     key.is_some_and(|key| key.starts_with("settings.save_") || key == "settings.saving")
-}
-
-/// 新操作可重新观察磁盘。外部写入的其它覆盖绝不被本会话旧快照覆盖。
-fn matching_baseline(
-    store: &SettingsStore,
-    current: &Settings,
-    candidate: &Settings,
-) -> Option<SettingsRead> {
-    let observed = store.load().ok()?;
-    let matches = observed.settings().map_or_else(
-        || *current == Settings::default(),
-        |load| load.issues.is_empty() && (&load.settings == current || &load.settings == candidate),
-    );
-    matches.then_some(observed)
 }
 
 pub(super) fn image_settings(directory: &str) -> Option<crate::document::ImageSettings> {
@@ -1604,7 +1608,7 @@ mod tests {
     use aline_app_core::{HighlightModeChoice, HighlightThemeChoice};
 
     use super::{
-        DeferredChoice, DeferredChoices, SettingsStoreError, SettingsWrite, settings_failure_key,
+        DeferredChoice, DeferredChoices, SettingsSettle, SettingsStoreError, settings_failure_key,
     };
 
     #[test]
@@ -1637,28 +1641,31 @@ mod tests {
 
     #[test]
     fn settings_write_failures_map_to_distinct_keys() {
-        let uncertain = Some(Ok(SettingsWrite::PublishedUncertain));
-        assert_eq!(settings_failure_key(&uncertain), "settings.save_uncertain");
-        let changed = Some(Err(SettingsStoreError::TargetChanged));
-        assert_eq!(settings_failure_key(&changed), "settings.save_conflict");
-        let refused = Some(Err(SettingsStoreError::TargetRefused));
-        assert_eq!(settings_failure_key(&refused), "settings.save_refused");
-        let too_large = Some(Err(SettingsStoreError::TooLarge));
-        assert_eq!(settings_failure_key(&too_large), "settings.save_too_large");
-        let invalid = Some(Err(SettingsStoreError::InvalidValues));
-        assert_eq!(settings_failure_key(&invalid), "settings.save_invalid");
-        let invalid_path = Some(Err(SettingsStoreError::InvalidPath));
-        assert_eq!(settings_failure_key(&invalid_path), "settings.save_path");
-        let io = Some(Err(SettingsStoreError::Io(
-            std::io::ErrorKind::PermissionDenied,
-        )));
-        assert_eq!(settings_failure_key(&io), "settings.save_failed");
-        let cleanup = Some(Err(SettingsStoreError::CleanupFailed(
-            std::io::ErrorKind::PermissionDenied,
-        )));
-        assert_eq!(settings_failure_key(&cleanup), "settings.save_failed");
+        assert_eq!(
+            settings_failure_key(&SettingsSettle::Uncertain),
+            "settings.save_uncertain"
+        );
+        for (error, key) in [
+            (SettingsStoreError::TargetChanged, "settings.save_conflict"),
+            (SettingsStoreError::TargetRefused, "settings.save_refused"),
+            (SettingsStoreError::TooLarge, "settings.save_too_large"),
+            (SettingsStoreError::InvalidValues, "settings.save_invalid"),
+            (SettingsStoreError::InvalidPath, "settings.save_path"),
+            (
+                SettingsStoreError::Io(std::io::ErrorKind::PermissionDenied),
+                "settings.save_failed",
+            ),
+            (
+                SettingsStoreError::CleanupFailed(std::io::ErrorKind::PermissionDenied),
+                "settings.save_failed",
+            ),
+        ] {
+            assert_eq!(settings_failure_key(&SettingsSettle::Failed(error)), key);
+        }
         // 没有基线说明磁盘上的设置已被改动，本次没有写入。
-        let missing: Option<Result<SettingsWrite, SettingsStoreError>> = None;
-        assert_eq!(settings_failure_key(&missing), "settings.save_conflict");
+        assert_eq!(
+            settings_failure_key(&SettingsSettle::Skipped),
+            "settings.save_conflict"
+        );
     }
 }

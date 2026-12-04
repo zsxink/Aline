@@ -14,6 +14,7 @@ use super::recovery_panel::{
     RecoveryPanelAction, RecoveryPanelEntryStatus, RecoveryPanelState, RecoveryPanelStep,
 };
 use super::recovery_runtime::production_recovery_with;
+use crate::application::recovery_owner::{RecoveryOwner, RecoveryScanSettle};
 use crate::document::{
     ReadonlySession, RecoveredDocument, RecoveredPath, RecoveryDocumentId, RecoveryGenerationScan,
     RecoveryGenerationStatus, RecoveryLineageDisposition, RecoveryLineageScan, RecoveryScan,
@@ -3010,18 +3011,22 @@ fn startup_creates_recovery_dirs_and_scans_once() -> Result<(), Box<dyn Error>> 
         assert_eq!(metadata.uid(), fs::metadata(&home)?.uid());
     }
 
-    assert_eq!(state.begin_startup_scan(), Some(1));
-    assert!(state.begin_startup_scan().is_none(), "扫描只能启动一次");
+    // 扫描资格由应用级所有者持有：第一个窗口取得代次，重复申请被拒绝。
+    let mut owner = RecoveryOwner::new();
+    assert_eq!(owner.begin_scan(), Some(1));
+    assert!(owner.begin_scan().is_none(), "扫描只能启动一次");
     let document = ok(store.open_lineage(100))?;
     publish_record(&store, document, "recovered\n", Vec::new())?;
     let scan = ok(store.scan())?;
-    assert!(state.startup_scan_finished(1, Ok(scan.clone())));
+    assert_eq!(
+        owner.finish_scan(1, Ok(scan)),
+        RecoveryScanSettle::Installed { generation: 1 }
+    );
+    let scan = owner.scan().ok_or("安装后应可读取扫描结果")?;
+    assert!(state.install_startup_scan(1, scan));
     assert_eq!(state.panel.entries().len(), 1);
     assert!(state.panel.is_visible());
-    assert!(
-        !state.startup_scan_finished(1, Ok(scan)),
-        "重复代次不得再次安装"
-    );
+    assert!(!state.install_startup_scan(1, scan), "重复代次不得再次安装");
     assert_eq!(state.panel.entries().len(), 1);
     Ok(())
 }
@@ -3040,14 +3045,17 @@ fn startup_scan_failure_allows_retry_without_auto_rescan() -> Result<(), Box<dyn
         .install_recovery_runtime(runtime)
         .ok_or("启用后应安装存储")?;
 
-    assert_eq!(state.begin_startup_scan(), Some(1));
-    assert!(
-        !state.startup_scan_finished(1, Err(crate::document::RecoveryStoreError::InvalidInput))
+    let mut owner = RecoveryOwner::new();
+    assert_eq!(owner.begin_scan(), Some(1));
+    assert_eq!(
+        owner.finish_scan(1, Err(crate::document::RecoveryStoreError::InvalidInput)),
+        RecoveryScanSettle::Failed
     );
+    state.startup_scan_failed();
     assert_eq!(state.feedback_key(), Some("document.recovery_scan_failed"));
-    assert_eq!(state.begin_startup_scan(), Some(1), "失败后应允许再次开始");
+    assert_eq!(owner.begin_scan(), Some(2), "失败后应允许再次开始");
     assert!(
-        state.begin_startup_scan().is_none(),
+        owner.begin_scan().is_none(),
         "同一轮仍只能启动一次，不自动循环重扫"
     );
     Ok(())
@@ -3066,7 +3074,6 @@ fn startup_without_home_disables_recovery_and_keeps_editing_available() -> Resul
     let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     assert!(state.install_recovery_runtime(runtime).is_none());
     assert_eq!(state.feedback_key(), Some("document.recovery_disabled"));
-    assert!(state.begin_startup_scan().is_none());
     assert!(!state.panel.is_visible());
 
     let directory = WindowSaveDir::create("aline-window-no-home")?;

@@ -5,7 +5,10 @@
 //! `Stale` 与当前设置，由窗口重放自己的字段修改；磁盘写入失败或无法确认
 //! 时保持已发布设置不变，绝不用旧快照覆盖外部改动。
 
+use std::cell::RefCell;
+
 use aline_app_core::{Settings, SettingsIssue};
+use gpui::Global;
 
 use crate::native_window::settings_store::{
     SettingsRead, SettingsStore, SettingsStoreError, SettingsWrite, StartupSettings,
@@ -199,6 +202,35 @@ impl SettingsChange {
     }
 }
 
+/// 应用宿主持有的设置发布所有者。
+///
+/// 所有窗口共享同一实例：窗口只提交候选、读取已发布设置，并在结算后
+/// 取回结果；写入资格、代次与失败保持都由所有者统一裁决。
+#[derive(Debug)]
+pub(crate) struct SettingsGlobal {
+    owner: RefCell<SettingsOwner>,
+}
+
+impl Global for SettingsGlobal {}
+
+impl SettingsGlobal {
+    pub(crate) fn new(owner: SettingsOwner) -> Self {
+        Self {
+            owner: RefCell::new(owner),
+        }
+    }
+
+    /// 只读访问已发布设置、代次与诊断。
+    pub(crate) fn with<R>(&self, read: impl FnOnce(&SettingsOwner) -> R) -> R {
+        read(&self.owner.borrow())
+    }
+
+    /// 可变访问；窗口的 `begin`/`settle` 必须经此串行化。
+    pub(crate) fn with_mut<R>(&self, update: impl FnOnce(&mut SettingsOwner) -> R) -> R {
+        update(&mut self.owner.borrow_mut())
+    }
+}
+
 /// 基线缺失时重新观察磁盘；只有磁盘仍等于窗口所见或候选本身才允许写入，
 /// 外部写入的其它覆盖绝不被旧快照覆盖。
 fn matching_baseline(
@@ -224,7 +256,10 @@ mod tests {
 
     use aline_app_core::{AppearanceMode, LanguagePreference, Settings};
 
-    use super::{SettingsBegin, SettingsBeginError, SettingsChange, SettingsOwner, SettingsSettle};
+    use super::{
+        SettingsBegin, SettingsBeginError, SettingsChange, SettingsGlobal, SettingsOwner,
+        SettingsSettle,
+    };
     use crate::native_window::settings_store::{SettingsStoreError, load_startup};
 
     type TestResult = Result<(), Box<dyn Error>>;
@@ -445,6 +480,49 @@ mod tests {
         assert!(matches!(
             owner.begin(0, candidate),
             Err(SettingsBeginError::NoStore)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn windows_share_one_publication_owner_through_the_global() -> TestResult {
+        let temporary = TempSettings::new()?;
+        let global = SettingsGlobal::new(owner(&temporary));
+
+        let mut first = Settings::default();
+        first.general.autosave = Some(false);
+        let change = match global.with_mut(|owner| owner.begin(0, first)) {
+            Ok(SettingsBegin::Prepared(change)) => *change,
+            other => return Err(format!("期望 Prepared，实际 {other:?}").into()),
+        };
+        // 第二个窗口在写入在途时被明确拒绝，不并发写盘。
+        let mut second = Settings::default();
+        second.appearance.mode = Some(AppearanceMode::Dark);
+        assert!(matches!(
+            global.with_mut(|owner| owner.begin(0, second.clone())),
+            Err(SettingsBeginError::Busy)
+        ));
+        assert!(matches!(
+            global.with_mut(|owner| owner.settle(change.save())),
+            SettingsSettle::Published { generation: 1 }
+        ));
+        assert_eq!(global.with(|owner| owner.generation()), 1);
+
+        // 第二个窗口仍基于旧代次：取得当前设置后重放自己的字段，两者都保留。
+        let (current, generation) = match global.with_mut(|owner| owner.begin(0, second)) {
+            Ok(SettingsBegin::Stale {
+                current,
+                generation,
+            }) => (*current, generation),
+            other => return Err(format!("期望 Stale，实际 {other:?}").into()),
+        };
+        assert_eq!(generation, 1);
+        assert_eq!(current.general.autosave, Some(false));
+        let mut reapplied = current;
+        reapplied.appearance.mode = Some(AppearanceMode::Dark);
+        assert!(matches!(
+            global.with_mut(|owner| owner.begin(generation, reapplied)),
+            Ok(SettingsBegin::Prepared(_))
         ));
         Ok(())
     }

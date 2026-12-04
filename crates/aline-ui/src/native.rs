@@ -7,6 +7,8 @@ use std::time::Duration;
 use aline_app_core::{AppearanceMode, LanguagePreference, Locale, SettingsIssue, Translator};
 use gpui::{App, Application, Platform, QuitMode};
 
+use crate::application::recovery_owner::{RecoveryGlobal, RecoveryOwner};
+use crate::application::settings_owner::{SettingsGlobal, SettingsOwner};
 use crate::application::window_identity::WindowIdentity;
 use crate::native_window::{
     NativeWindowCopy, media_assets::MediaAssets, open_initial_window, preferences, settings_store,
@@ -26,7 +28,11 @@ pub(super) fn run(
         .map(|dir| dir.join("themes"));
     let system_locale = locale;
     let loaded = settings_store::load_startup(settings_path);
-    let settings = loaded.load.settings.effective();
+    let settings_owner = SettingsOwner::startup(loaded);
+    let settings = settings_owner.settings().effective();
+    let window_settings = settings_owner.settings().clone();
+    let startup_issues = settings_owner.issues().to_vec();
+    let settings_generation = settings_owner.generation();
     let (locale, _) = startup_locale(settings.general.language, locale, fallback_used);
     let translator = Translator::embedded(locale).map_err(|error| error.to_string())?;
     let window_failed = translator
@@ -59,8 +65,18 @@ pub(super) fn run(
                 AppearanceMode::Light | AppearanceMode::Sepia => Some(Light),
                 AppearanceMode::Dark => Some(Dark),
             });
+            // 设置发布由应用级所有者统一裁决；窗口只提交候选并展示结算结果。
+            cx.set_global(SettingsGlobal::new(settings_owner));
+            // 恢复扫描与认领同样跨窗口共享；首个窗口发起扫描，其余窗口采纳结果。
+            cx.set_global(RecoveryGlobal::new(RecoveryOwner::new()));
             // 后端诊断只用于判断成败，不拼进用户可见文案（铁律 7）。
-            let preferences = preferences::Preferences::new(loaded, system_locale, fallback_used);
+            let preferences = preferences::Preferences::new(
+                window_settings,
+                startup_issues,
+                settings_generation,
+                system_locale,
+                fallback_used,
+            );
             // 窗口编号由应用宿主统一分配且只增，窗口关闭后的迟到回执按身份丢弃。
             let window_id = cx.default_global::<WindowIdentity>().allocate();
             if open_initial_window(cx, copy, preferences, theme_root, window_id).is_err() {

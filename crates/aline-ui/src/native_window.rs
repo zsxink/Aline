@@ -58,6 +58,8 @@ use recovery_panel::{
 };
 use recovery_runtime::{RecoveryRuntime, production_recovery};
 
+use crate::application::recovery_owner::{RecoveryGlobal, RecoveryScanSettle};
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -283,8 +285,6 @@ pub(super) struct NativeOpenCoordinator {
     /// 生产恢复存储与临时根；仅在配置成功时存在。
     recovery_store: Option<RecoveryStore>,
     recovery_temp_root: Option<TempRoot>,
-    /// 启动扫描代次；0 表示尚未开始，保证每窗口只扫描一次。
-    startup_scan_generation: u64,
     /// 生效的大文档阈值（字节）；由设置发布方写入，影响后续打开的初始视图。
     large_document_source_threshold: usize,
 }
@@ -375,7 +375,6 @@ impl NativeOpenCoordinator {
             panel: RecoveryPanelState::default(),
             recovery_store: None,
             recovery_temp_root: None,
-            startup_scan_generation: 0,
             large_document_source_threshold: readonly_layout::default_source_threshold(),
         }
     }
@@ -863,41 +862,18 @@ impl NativeOpenCoordinator {
         Some(store)
     }
 
-    /// 启动扫描每轮只允许开始一次；失败后由 [`Self::startup_scan_finished`]
-    /// 重置代次，允许再次开始。返回本轮扫描代次。
-    pub(super) fn begin_startup_scan(&mut self) -> Option<u64> {
-        if self.startup_scan_generation != 0 || self.recovery_store.is_none() {
-            return None;
+    /// 采纳应用级所有者安装的启动扫描；重复代次不覆盖面板条目。
+    pub(super) fn install_startup_scan(&mut self, generation: u64, scan: &RecoveryScan) -> bool {
+        let installed = self.panel.install_scan(generation, scan);
+        if installed {
+            self.feedback = self.panel.feedback_key();
         }
-        self.startup_scan_generation = 1;
-        Some(1)
+        installed
     }
 
-    /// 采纳启动扫描；代次不符或存储失败都不改动现有面板条目。
-    pub(super) fn startup_scan_finished(
-        &mut self,
-        generation: u64,
-        result: Result<RecoveryScan, crate::document::RecoveryStoreError>,
-    ) -> bool {
-        if self.startup_scan_generation != generation {
-            return false;
-        }
-        match result {
-            Ok(scan) => {
-                let installed = self.panel.install_scan(generation, &scan);
-                if installed {
-                    self.feedback = self.panel.feedback_key();
-                }
-                installed
-            }
-            Err(_) => {
-                // 失败后重置代次，允许后续入口再次 begin_startup_scan；
-                // 不在此自动循环重扫。
-                self.startup_scan_generation = 0;
-                self.feedback = Some("document.recovery_scan_failed");
-                false
-            }
-        }
+    /// 启动扫描失败：提示一次，不自动循环重扫；是否重试由应用级所有者裁决。
+    pub(super) fn startup_scan_failed(&mut self) {
+        self.feedback = Some("document.recovery_scan_failed");
     }
 
     /// 手工保存入口：无目标时请求选择器，待重试迁移优先重试。
@@ -2716,22 +2692,47 @@ impl NativeDocumentWindow {
         state.asset_preview.install_quit_hook(cx);
         state.update_menu(cx);
         state.initialize_themes(window, cx);
-        // 生产恢复只接 HOME：配置失败也不影响内存文档与保存。启动只扫描一次。
+        // 生产恢复只接 HOME：配置失败也不影响内存文档与保存。扫描资格由应用级
+        // 所有者裁决：第一个窗口发起，后续窗口只采纳已安装结果。
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let runtime = production_recovery(home.as_deref());
-        if let Some(store) = state.state.install_recovery_runtime(runtime)
-            && let Some(generation) = state.state.begin_startup_scan()
-        {
-            let work = cx.background_executor().spawn(async move { store.scan() });
-            state.startup_scan_task = Some(cx.spawn_in(window, async move |weak, cx| {
-                let result = work.await;
-                let _ = weak.update_in(cx, |this, _, cx| {
-                    this.startup_scan_task = None;
-                    this.state.startup_scan_finished(generation, result);
-                    this.update_menu(cx);
-                    cx.notify();
+        if let Some(store) = state.state.install_recovery_runtime(runtime) {
+            let begin = cx
+                .global_mut::<RecoveryGlobal>()
+                .with_mut(|owner| owner.begin_scan());
+            if let Some(generation) = begin {
+                let work = cx.background_executor().spawn(async move { store.scan() });
+                state.startup_scan_task = Some(cx.spawn_in(window, async move |weak, cx| {
+                    let result = work.await;
+                    let _ = weak.update_in(cx, |this, _, cx| {
+                        this.startup_scan_task = None;
+                        let settled = cx
+                            .global_mut::<RecoveryGlobal>()
+                            .with_mut(|owner| owner.finish_scan(generation, result));
+                        match settled {
+                            RecoveryScanSettle::Installed { generation } => {
+                                cx.global::<RecoveryGlobal>().with(|owner| {
+                                    if let Some(scan) = owner.scan() {
+                                        this.state.install_startup_scan(generation, scan);
+                                    }
+                                });
+                            }
+                            RecoveryScanSettle::Failed => this.state.startup_scan_failed(),
+                            RecoveryScanSettle::Ignored => {}
+                        }
+                        this.update_menu(cx);
+                        cx.notify();
+                    });
+                }));
+            } else {
+                // 其他窗口已开始或已安装扫描：直接采纳已安装结果。
+                cx.global::<RecoveryGlobal>().with(|owner| {
+                    if let (Some(generation), Some(scan)) = (owner.scan_generation(), owner.scan())
+                    {
+                        state.state.install_startup_scan(generation, scan);
+                    }
                 });
-            }));
+            }
         }
         state
     }
