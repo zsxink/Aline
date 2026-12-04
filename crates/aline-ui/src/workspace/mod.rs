@@ -6,6 +6,9 @@
 mod file_actions;
 mod move_plan;
 mod open_input;
+/// 移动发布后的跨窗口路径更新；原生接线（6.4）前只由 crate 内测试驱动。
+#[cfg_attr(not(test), allow(dead_code))]
+mod path_update;
 mod preferences;
 #[cfg(test)]
 mod test_support;

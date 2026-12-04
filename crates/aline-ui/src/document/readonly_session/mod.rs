@@ -303,6 +303,51 @@ fn image_alt_text(stem: &str) -> String {
     escaped.trim().to_owned()
 }
 
+/// 移动发布后重绑文档路径的拒绝原因。
+///
+/// 预检与执行共用同一守卫；拒绝时不改变任何文档状态。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RebindPathError {
+    /// 保存协调器在途、排队、组合等待或文档正在关闭。
+    Busy,
+    /// 上次发布结果尚未确认，必须先解决不确定状态。
+    Unconfirmed,
+    /// 新路径不是绝对路径。
+    InvalidPath,
+    /// 路径代次耗尽。
+    Exhausted,
+}
+
+impl fmt::Display for RebindPathError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy => formatter.write_str("保存进行中，无法重绑路径"),
+            Self::Unconfirmed => formatter.write_str("上次发布结果未确认，无法重绑路径"),
+            Self::InvalidPath => formatter.write_str("重绑路径必须是绝对路径"),
+            Self::Exhausted => formatter.write_str("路径代次已耗尽"),
+        }
+    }
+}
+
+impl std::error::Error for RebindPathError {}
+
+impl RebindPathError {
+    fn from_save(error: SaveError) -> Self {
+        match error {
+            SaveError::Busy | SaveError::Closing => Self::Busy,
+            SaveError::PublishedUncertain => Self::Unconfirmed,
+            SaveError::InvalidPath => Self::InvalidPath,
+            SaveError::Exhausted => Self::Exhausted,
+            // 其余错误不会由重绑守卫产生；保守归为 Busy，调用方整体拒绝。
+            SaveError::ForeignDocument | SaveError::StaleAssociation | SaveError::NoQueuedWrite => {
+                Self::Busy
+            }
+            #[cfg(test)]
+            SaveError::InconsistentBaseline => Self::Busy,
+        }
+    }
+}
+
 /// 已完整构造且可阅读的单文档；存储基线与 DocCore 共同保留读取事实。
 pub struct ReadonlyDocument {
     path: PathBuf,
@@ -376,6 +421,45 @@ impl ReadonlyDocument {
             return Err(DocError::ReadOnly);
         }
         Ok(&mut self.core)
+    }
+
+    /// 移动发布后的重绑前置检查：只读文档恒可；可编辑文档由保存协调器守卫。
+    /// 不读时钟、不改状态，供跨文档整体预检。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn check_rebind_after_move(&self) -> Result<(), RebindPathError> {
+        // 首次保存/另存为的关联或资源迁移在途时，目标路径由该操作决定，
+        // 不能与移动重绑并发；与显式保存的既有拒绝保持一致。
+        if self.association.is_some() || self.pending_migration.is_some() {
+            return Err(RebindPathError::Busy);
+        }
+        match self.persistence.as_ref() {
+            Some(coordinator) => coordinator.can_rebind().map_err(RebindPathError::from_save),
+            None => Ok(()),
+        }
+    }
+
+    /// 移动发布成功后把文档路径重绑到新位置。
+    ///
+    /// 保留文档身份、读盘基线、当前文本、历史与保存基线；只替换路径并递增
+    /// 路径代次，不写盘、不伪造保存。拒绝时不改变任何状态。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn rebind_path_after_move(&mut self, path: PathBuf) -> Result<(), RebindPathError> {
+        self.check_rebind_after_move()?;
+        if !path.is_absolute() {
+            return Err(RebindPathError::InvalidPath);
+        }
+        let moved = self.path != path;
+        if let Some(coordinator) = self.persistence.as_mut() {
+            coordinator
+                .rebind_path(path.clone())
+                .map_err(RebindPathError::from_save)?;
+        }
+        self.path = path;
+        // 内容未变也不得按“未变化”跳过恢复发布，否则恢复记录仍关联旧路径。
+        if moved && let Some(recovery) = self.recovery.as_mut() {
+            recovery.invalidate_published();
+        }
+        Ok(())
     }
 
     /// 受检撤销：Visual 下若下一次撤销触及 MD-11 保护区间，零副作用拒绝。
@@ -2245,7 +2329,7 @@ impl ReadonlyDocument {
 
     /// 仅供 crate 内测试读取当前是否脏；不扩大生产 API。
     #[cfg(test)]
-    pub(super) fn persistence_is_dirty(&self, current: &super::CurrentSnapshot) -> Option<bool> {
+    pub(crate) fn persistence_is_dirty(&self, current: &super::CurrentSnapshot) -> Option<bool> {
         self.persistence
             .as_ref()
             .map(|coordinator| coordinator.is_dirty(current))

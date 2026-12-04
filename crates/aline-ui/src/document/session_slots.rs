@@ -71,6 +71,11 @@ impl MarkdownSessions {
             .map(|slot| &mut slot.session)
     }
 
+    /// 按插入顺序列出全部会话所有者；用于移动发布后的跨窗口路径更新。
+    pub(crate) fn owners(&self) -> impl Iterator<Item = SessionOwner> + '_ {
+        self.slots.iter().map(|slot| slot.owner)
+    }
+
     /// 会话数量。
     pub(crate) fn len(&self) -> usize {
         self.slots.len()

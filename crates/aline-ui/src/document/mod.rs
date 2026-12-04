@@ -99,6 +99,8 @@ pub use open_registry::{
     ReserveError, SessionOwner, TabId, TargetError, TargetKey, TargetState, WindowId,
     resolve_target,
 };
+/// 移动发布后的路径重绑拒绝分类；原生接线（6.4）前只由 crate 内测试驱动。
+pub(crate) use readonly_session::RebindPathError;
 pub use readonly_session::{
     CloseDisposition, OpenDisposition, OpenError, OpenRequestId, ParseRefreshCompletion,
     ParseRefreshDisposition, ParseRefreshJob, ReadonlyDocument, ReadonlyFileAccess,

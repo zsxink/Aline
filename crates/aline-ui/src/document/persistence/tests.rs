@@ -418,6 +418,52 @@ fn persistence_state_uncertain_publication_retains_both_baselines_and_blocks_clo
 }
 
 #[test]
+fn persistence_rebind_path_keeps_baseline_and_refuses_busy_or_uncertain_targets() -> TestResult {
+    let (mut doc, mut state) = fixture(b"x\n")?;
+    let original = state.target_path().to_path_buf();
+    let generation = state.path_generation();
+    let moved = fixture_path("moved/notes.md");
+
+    state
+        .rebind_path(moved.clone())
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(state.target_path(), moved.as_path());
+    assert_eq!(state.path_generation().value(), generation.value() + 1);
+    assert_eq!(state.saved_baseline().source(), "x\n");
+    assert_eq!(state.status(), SaveStatus::Idle);
+
+    doc.type_text(1, "a", 0)?;
+    queue(&mut state, &mut doc)?;
+    let work = start(&mut state)?;
+    assert_eq!(state.rebind_path(original.clone()), Err(SaveError::Busy));
+    assert_eq!(state.target_path(), moved.as_path());
+
+    let settlement = state.reconcile(published(work, b"xa\n", 1, false)?);
+    assert!(settlement.adopted);
+    assert_eq!(state.status(), SaveStatus::PublishedUncertain);
+    assert_eq!(
+        state.rebind_path(original.clone()),
+        Err(SaveError::PublishedUncertain)
+    );
+    assert_eq!(state.target_path(), moved.as_path());
+    Ok(())
+}
+
+#[test]
+fn persistence_rebind_path_requires_an_absolute_path() -> TestResult {
+    let (_doc, mut state) = fixture(b"x\n")?;
+    let path = state.target_path().to_path_buf();
+    let generation = state.path_generation();
+    assert_eq!(
+        state.rebind_path(PathBuf::from("relative.md")),
+        Err(SaveError::InvalidPath)
+    );
+    assert_eq!(state.target_path(), path.as_path());
+    assert_eq!(state.path_generation(), generation);
+    Ok(())
+}
+
+#[test]
 fn persistence_close_blocker_names_the_action_that_unblocks_close() -> TestResult {
     let (_doc, mut state) = fixture(b"x\n")?;
     state.status = SaveStatus::Failed;
@@ -4824,5 +4870,35 @@ fn close_status_is_ready_after_saved_association() -> TestResult {
             .close_status(),
         CloseStatus::Ready
     );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn rebind_after_move_refuses_while_an_association_is_in_flight() -> TestResult {
+    use crate::document::RebindPathError;
+
+    let directory = TempSaveDir::create("aline-rebind-assoc")?;
+    let home = directory.0.join("home");
+    let root = temp_resource_root(&home)?;
+    let target = directory.0.join("out/notes.md");
+    std::fs::create_dir_all(target.parent().ok_or("target parent")?)?;
+    let mut session = untitled_editable_session(Some(root))?;
+    let locator = stage_image(&mut session, "pic.png", b"png")?;
+    append_text(&mut session, &locator)?;
+
+    let completion = association_copy(&mut session, WriteKind::Create, &target)?;
+    // 复制阶段：关联与待发布迁移都在途，但保存协调器尚未冻结写盘。
+    let _completion = completion;
+    let document = session.document_mut().ok_or("应存在可编辑文档")?;
+    assert_eq!(
+        document.check_rebind_after_move(),
+        Err(RebindPathError::Busy)
+    );
+    assert_eq!(
+        document.rebind_path_after_move(target.clone()),
+        Err(RebindPathError::Busy)
+    );
+    assert_eq!(document.path(), Path::new("untitled.md"));
     Ok(())
 }

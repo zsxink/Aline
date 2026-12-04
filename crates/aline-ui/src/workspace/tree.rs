@@ -9,6 +9,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::document::CaseSensitivity;
+
+use super::move_plan::rebase_path;
+
 /// 目录扫描代次；同一目录只接受最近一次请求的结果。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ScanGeneration(u64);
@@ -194,6 +198,40 @@ impl WorkspaceTree {
         self.pending.clear();
         self.expanded.clear();
         self.selection = None;
+        self.root = root;
+        let directory = self.root.clone()?;
+        Some(self.begin_scan(directory))
+    }
+
+    /// 移动发布成功后重绑根、展开状态与选区。
+    ///
+    /// 所有缓存记录与未完成扫描失效（返回新根的扫描请求）；根、展开项与
+    /// 选区位于移动范围内时改到新位置，否则保持不变。移动可能涉及任意窗口
+    /// 的树，因此调用方对每棵树都执行本方法。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn rebase_after_move(
+        &mut self,
+        source: &Path,
+        destination: &Path,
+        case: CaseSensitivity,
+    ) -> Option<ScanRequest> {
+        let root = std::mem::take(&mut self.root)
+            .map(|root| rebase_path(&root, source, destination, case).unwrap_or(root));
+        let within = |path: &Path| root.as_ref().is_some_and(|root| path.starts_with(root));
+        let expanded: Vec<PathBuf> = std::mem::take(&mut self.expanded)
+            .into_iter()
+            .filter_map(|path| {
+                let path = rebase_path(&path, source, destination, case).unwrap_or(path);
+                within(&path).then_some(path)
+            })
+            .collect();
+        let selection = std::mem::take(&mut self.selection)
+            .map(|path| rebase_path(&path, source, destination, case).unwrap_or(path))
+            .filter(|path| within(path));
+        self.records.clear();
+        self.pending.clear();
+        self.expanded = expanded;
+        self.selection = selection;
         self.root = root;
         let directory = self.root.clone()?;
         Some(self.begin_scan(directory))
@@ -474,6 +512,7 @@ mod tests {
         BulkAction, DirectoryState, TreeEntry, TreeEntryKind, TreeScanError, WorkspaceTree,
         scan_directory,
     };
+    use crate::document::CaseSensitivity;
 
     fn entry(path: &str, kind: TreeEntryKind) -> Result<TreeEntry, Box<dyn Error>> {
         TreeEntry::new(PathBuf::from(path), kind)
@@ -763,5 +802,94 @@ mod tests {
             Err(TreeScanError::NotFound) => Ok(()),
             other => Err(format!("缺失目录应报不存在，实际 {other:?}").into()),
         }
+    }
+
+    #[test]
+    fn rebase_after_move_rebinds_root_selection_and_expansion_and_discards_caches()
+    -> Result<(), Box<dyn Error>> {
+        let mut tree = WorkspaceTree::new();
+        let request = tree
+            .set_root(Some(PathBuf::from("/ws/project")))
+            .ok_or("换根应产生扫描请求")?;
+        assert!(tree.apply_scan(
+            request,
+            Ok(vec![
+                entry("/ws/project/sub", TreeEntryKind::Directory)?,
+                entry("/ws/project/a.md", TreeEntryKind::Markdown)?,
+            ]),
+        ));
+        let stale = tree
+            .expand(Path::new("/ws/project/sub"))
+            .ok_or("展开子目录")?;
+        tree.select(Some(PathBuf::from("/ws/project/a.md")));
+
+        let request = tree
+            .rebase_after_move(
+                Path::new("/ws/project"),
+                Path::new("/ws/archive/project"),
+                CaseSensitivity::Sensitive,
+            )
+            .ok_or("重绑后应重扫新根")?;
+        assert_eq!(tree.root(), Some(Path::new("/ws/archive/project")));
+        assert_eq!(tree.selected(), Some(Path::new("/ws/archive/project/a.md")));
+        assert!(tree.any_expanded(), "展开状态应随移动重绑");
+        assert!(!tree.apply_scan(stale, Ok(Vec::new())), "旧扫描必须失效");
+        assert!(
+            tree.visible_children(Path::new("/ws/archive/project"))
+                .is_empty(),
+            "旧缓存不得残留"
+        );
+        assert!(tree.apply_scan(
+            request,
+            Ok(vec![entry(
+                "/ws/archive/project/b.md",
+                TreeEntryKind::Markdown
+            )?]),
+        ));
+        assert_eq!(
+            names(&tree.visible_children(Path::new("/ws/archive/project"))),
+            vec!["b.md"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rebase_after_move_keeps_paths_outside_the_move() -> Result<(), Box<dyn Error>> {
+        let mut tree = WorkspaceTree::new();
+        let request = tree
+            .set_root(Some(PathBuf::from("/ws")))
+            .ok_or("换根应产生扫描请求")?;
+        assert!(tree.apply_scan(
+            request,
+            Ok(vec![
+                entry("/ws/project", TreeEntryKind::Directory)?,
+                entry("/ws/keep", TreeEntryKind::Directory)?,
+            ]),
+        ));
+        assert!(tree.expand(Path::new("/ws/keep")).is_some());
+        tree.select(Some(PathBuf::from("/ws/keep/x.md")));
+
+        let request = tree
+            .rebase_after_move(
+                Path::new("/ws/project"),
+                Path::new("/elsewhere/project"),
+                CaseSensitivity::Sensitive,
+            )
+            .ok_or("根未移动也应重扫")?;
+        assert_eq!(tree.root(), Some(Path::new("/ws")));
+        assert_eq!(tree.selected(), Some(Path::new("/ws/keep/x.md")));
+        assert!(tree.any_expanded());
+        assert!(tree.apply_scan(request, Ok(Vec::new())));
+        Ok(())
+    }
+
+    #[test]
+    fn rebase_after_move_without_a_root_returns_no_request() {
+        let mut tree = WorkspaceTree::new();
+        assert!(
+            tree.rebase_after_move(Path::new("/a"), Path::new("/b"), CaseSensitivity::Sensitive)
+                .is_none()
+        );
+        assert_eq!(tree.root(), None);
     }
 }

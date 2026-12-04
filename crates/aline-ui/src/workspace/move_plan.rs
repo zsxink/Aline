@@ -329,7 +329,9 @@ fn plan_move_unix(
                 .map(|tracked| (tracked, ImpactKind::Resource)),
         )
     {
-        let Some(rest) = strip_prefix_case(tracked.path(), &request.source, case) else {
+        let Some(updated) =
+            rebase_path(tracked.path(), &request.source, &request.destination, case)
+        else {
             continue;
         };
         if let Some(existing) = impacts
@@ -342,11 +344,7 @@ fn plan_move_unix(
         }
         impacts.push(PathImpact {
             original: tracked.path.clone(),
-            updated: if rest.as_os_str().is_empty() {
-                request.destination.clone()
-            } else {
-                request.destination.join(rest)
-            },
+            updated,
             kind,
             work_in_flight: tracked.work_in_flight,
         });
@@ -359,6 +357,23 @@ fn plan_move_unix(
         impacts,
         case,
     })
+}
+
+/// 把位于移动源之下的路径重绑到目标位置；不在源之下返回 `None`。
+///
+/// 大小写语义由调用方按目标卷提供；源自身重绑为目标本身。
+pub(crate) fn rebase_path(
+    path: &Path,
+    source: &Path,
+    destination: &Path,
+    case: CaseSensitivity,
+) -> Option<PathBuf> {
+    let rest = strip_prefix_case(path, source, case)?;
+    if rest.as_os_str().is_empty() {
+        Some(destination.to_path_buf())
+    } else {
+        Some(destination.join(rest))
+    }
 }
 
 fn strip_prefix_case(path: &Path, prefix: &Path, case: CaseSensitivity) -> Option<PathBuf> {

@@ -118,6 +118,8 @@ pub(super) enum SaveError {
     Closing,
     NoQueuedWrite,
     Exhausted,
+    /// 上次发布结果尚未确认；重绑路径前必须先解决不确定状态。
+    PublishedUncertain,
 }
 
 #[derive(Debug)]
@@ -998,6 +1000,45 @@ impl PersistenceCoordinator {
             storage: baseline,
         };
         self.status = SaveStatus::Idle;
+        Ok(())
+    }
+
+    /// 移动发布后的重绑前置检查：在途写入、排队写入、组合等待、关闭中或
+    /// 不确定发布都拒绝。不改任何状态，供跨文档整体预检。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn can_rebind(&self) -> Result<(), SaveError> {
+        if self.active.is_some() || self.queued.is_some() || self.waiting.is_some() {
+            return Err(SaveError::Busy);
+        }
+        if self.closing {
+            return Err(SaveError::Closing);
+        }
+        if self.status == SaveStatus::PublishedUncertain {
+            return Err(SaveError::PublishedUncertain);
+        }
+        Ok(())
+    }
+
+    /// 移动发布成功后把保存目标重绑到新路径：保留保存基线与逻辑视图，
+    /// 只替换路径并递增路径代次；不写盘、不伪造保存。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn rebind_path(&mut self, path: PathBuf) -> Result<(), SaveError> {
+        self.can_rebind()?;
+        if !path.is_absolute() {
+            return Err(SaveError::InvalidPath);
+        }
+        let generation = PathGeneration(
+            self.target
+                .generation
+                .0
+                .checked_add(1)
+                .ok_or(SaveError::Exhausted)?,
+        );
+        self.target.path = path;
+        self.target.generation = generation;
+        self.target.creating = false;
+        // 侧目标路径缓存随移动失效：旧路径不再可信，重试资格按新目标重新判定。
+        self.partial_association = None;
         Ok(())
     }
 

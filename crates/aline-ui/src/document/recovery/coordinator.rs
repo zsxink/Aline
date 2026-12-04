@@ -405,6 +405,12 @@ impl RecoverySession {
         })
     }
 
+    /// 目标路径变化后丢弃最近成功发布身份：内容未变也不得按“未变化”跳过，
+    /// 否则恢复记录仍关联旧路径与旧代次。下一次捕获会以新路径重新发布。
+    pub(crate) fn invalidate_published(&mut self) {
+        self.last_published = None;
+    }
+
     /// 清空本次尝试的三项状态；不改计时与最近成功发布身份。
     fn clear_attempt(&mut self) {
         self.phase = RecoveryPhase::Idle;

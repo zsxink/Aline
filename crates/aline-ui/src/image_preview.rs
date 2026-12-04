@@ -707,6 +707,39 @@ impl PreviewSlot {
         }
     }
 
+    /// 移动发布后把预览路径重绑到新位置。
+    ///
+    /// 加载中的请求随即作废并换发新请求（返回新编号），旧读取结果会被拒绝；
+    /// 就绪、失败与停用状态只替换路径：移动不改变文件字节与版本。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn rebind_path(&mut self, new_path: PathBuf) -> Option<u64> {
+        let state = std::mem::replace(&mut self.state, PreviewState::Closed);
+        let mut reload = None;
+        self.state = match state {
+            PreviewState::Closed => PreviewState::Closed,
+            PreviewState::Loading(mut load) => {
+                let request = self.take_request();
+                load.request = request;
+                load.path = new_path;
+                reload = Some(request);
+                PreviewState::Loading(load)
+            }
+            PreviewState::Ready(mut ready) => {
+                ready.path = new_path;
+                PreviewState::Ready(ready)
+            }
+            PreviewState::Failed(mut failed) => {
+                failed.path = new_path;
+                PreviewState::Failed(failed)
+            }
+            PreviewState::Disabled(mut disabled) => {
+                disabled.path = new_path;
+                PreviewState::Disabled(disabled)
+            }
+        };
+        reload
+    }
+
     /// 放大一步；非就绪状态返回 `None`。
     pub fn zoom_in(&mut self) -> Option<ZoomOutcome> {
         match &mut self.state {
@@ -1336,5 +1369,44 @@ mod tests {
         assert_eq!(PreviewFailure::TooLarge.key(), "preview.error.too_large");
         assert_eq!(PreviewFailure::Io.key(), "preview.error.io");
         assert_eq!(PreviewFailure::Changed.key(), "preview.error.changed");
+    }
+
+    #[test]
+    fn rebind_path_keeps_a_ready_view_and_only_moves_the_path() -> TestResult {
+        let mut slot = loaded_slot(1600, 1200)?;
+        slot.actual_size();
+        assert!(slot.zoom_in().ok_or("缩放")?.changed);
+
+        assert_eq!(slot.rebind_path(PathBuf::from("/tmp/moved/a.png")), None);
+        assert_eq!(slot.phase(), PreviewPhase::Ready);
+        assert_eq!(slot.path(), Some(Path::new("/tmp/moved/a.png")));
+        assert_eq!(slot.view().ok_or("视图")?.percent(), 125);
+        Ok(())
+    }
+
+    #[test]
+    fn rebind_path_reissues_a_loading_request_and_rejects_the_old_result() -> TestResult {
+        let mut slot = PreviewSlot::new();
+        let old = slot
+            .open(PathBuf::from("/tmp/a.png"), version(1), 7, viewport())
+            .ok_or("加载")?;
+        let new = slot
+            .rebind_path(PathBuf::from("/tmp/moved/a.png"))
+            .ok_or("加载中重绑应换发请求")?;
+        assert_ne!(old, new);
+        assert_eq!(slot.phase(), PreviewPhase::Loading);
+        assert_eq!(slot.path(), Some(Path::new("/tmp/moved/a.png")));
+        assert!(!slot.accept_loaded(old, 7, size(10, 10)?, version(1)));
+        assert!(slot.accept_loaded(new, 7, size(10, 10)?, version(1)));
+        assert_eq!(slot.phase(), PreviewPhase::Ready);
+        Ok(())
+    }
+
+    #[test]
+    fn rebind_path_on_a_closed_slot_does_nothing() {
+        let mut slot = PreviewSlot::new();
+        assert_eq!(slot.rebind_path(PathBuf::from("/tmp/a.png")), None);
+        assert_eq!(slot.phase(), PreviewPhase::Closed);
+        assert_eq!(slot.path(), None);
     }
 }
