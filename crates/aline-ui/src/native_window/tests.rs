@@ -201,6 +201,23 @@ fn production_window_entry_remains_compiled() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn document_command_feedback_keys_are_renderable() -> Result<(), Box<dyn Error>> {
+    // 空窗与图片标签上的菜单命令只经 feedback 键给出说明；键必须同时存在于
+    // 状态栏文案表，否则拒绝被静默丢弃，等于没有说明。
+    for locale in [aline_app_core::Locale::ZhCn, aline_app_core::Locale::En] {
+        let translator = aline_app_core::Translator::embedded(locale)?;
+        let copy = super::NativeWindowCopy::new(translator)?;
+        for key in ["find.no_document", "export.no_document"] {
+            assert!(
+                copy.errors.contains_key(key),
+                "反馈键 {key} 不在状态栏文案表里"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn newly_opened_large_document_defaults_source_with_specific_reason() -> Result<(), Box<dyn Error>>
 {
     let bytes = "中".repeat((4 * 1024 * 1024) / 3 + 1).into_bytes();
@@ -4619,6 +4636,35 @@ fn closing_an_inactive_tab_removes_only_its_own_tab() -> Result<(), Box<dyn Erro
         Some("document.close_pending_changes"),
         "应提示先结算未保存编辑"
     );
+    Ok(())
+}
+
+#[test]
+fn document_commands_require_an_active_markdown_document() -> Result<(), Box<dyn Error>> {
+    let directory = WindowSaveDir::create("aline-window-active-document")?;
+    let target = directory.0.join("notes.md");
+    std::fs::write(&target, b"# notes\n")?;
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    assert!(
+        !state.has_active_document(),
+        "空窗只有空会话，没有可作用的 Markdown 文档"
+    );
+    open_window_document(&mut state, &target, b"# notes\n")?;
+    assert!(state.has_active_document(), "打开的 Markdown 标签承载文档");
+    let image = state
+        .tabs
+        .open_image(PathBuf::from("/tmp/aline-picture.png"))
+        .map_err(|error| error.to_string())?;
+    assert_eq!(state.active_tab(), Some(image));
+    assert!(!state.has_active_document(), "图片标签不承载 Markdown 文档");
+    let document_tab = state
+        .tabs
+        .entries()
+        .find(|entry| entry.id() != image)
+        .map(|entry| entry.id())
+        .ok_or("缺少文档标签")?;
+    assert!(state.activate_tab(document_tab));
+    assert!(state.has_active_document(), "切回文档标签恢复作用目标");
     Ok(())
 }
 

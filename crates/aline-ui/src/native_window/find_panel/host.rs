@@ -27,6 +27,13 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 图片标签与空窗没有可查找的正文；此前会建立不渲染的面板并夺走焦点，
+        // 键盘输入落空。按 catalog 的同一说明拒绝，菜单与快捷键行为一致。
+        if !self.state.has_active_document() {
+            self.state.feedback = Some("find.no_document");
+            cx.notify();
+            return;
+        }
         let composing = self
             .state
             .session()

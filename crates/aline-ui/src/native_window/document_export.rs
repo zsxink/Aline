@@ -14,7 +14,7 @@ use aline_plugin::{
 use aline_source::Cancellation;
 use gpui::{
     AnyElement, BackgroundExecutor, Context, Menu, MenuItem, Role, SharedString, SvgRenderer, Task,
-    Window, div, prelude::*, rgb,
+    Window, div, prelude::*, rgb, rgba,
 };
 
 use super::{NativeDocumentWindow, tokens};
@@ -640,6 +640,10 @@ impl NativeDocumentWindow {
             .session_mut()
             .and_then(|session| session.document_mut())
         else {
+            // 图片标签与空窗没有可导出的正文。菜单项照 UI §10.5 保留，
+            // 但必须给出明确说明，不能静默无反应。
+            self.state.feedback = Some("export.no_document");
+            cx.notify();
             return;
         };
         self.document_export.toolbar_open = false;
@@ -971,14 +975,21 @@ fn export_option_group(
 }
 
 fn export_button(id: &'static str, label: SharedString) -> gpui::Stateful<gpui::Div> {
+    // 与模式按钮同一焦点约定：可经 Tab 到达，聚焦时以强调色描边，
+    // Enter/Space 由 GPUI 对聚焦 Div 的键盘点击映射触发 on_click。
     div()
         .id(id)
+        .focusable()
+        .tab_stop(true)
         .role(Role::Button)
         .aria_label(label.clone())
+        .focus(|style| style.border_color(rgb(tokens::ACCENT)))
         .cursor_pointer()
         .px_2()
         .py_1()
         .rounded_md()
+        .border_1()
+        .border_color(rgba(tokens::TRANSPARENT_BORDER))
         .hover(|style| style.bg(rgb(tokens::NOTICE_SURFACE)))
         .child(label)
 }

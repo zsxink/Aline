@@ -869,6 +869,15 @@ impl NativeOpenCoordinator {
             .is_some_and(|entry| entry.kind() == TabKind::Image)
     }
 
+    /// 活动标签是否承载可作用的 Markdown 文档；图片标签与空窗为否。
+    ///
+    /// 菜单、快捷键与工具栏共用这一判断，避免对错误文档执行命令。
+    pub(super) fn has_active_document(&self) -> bool {
+        self.session()
+            .and_then(|session| session.document())
+            .is_some()
+    }
+
     /// 本标签的会话；活动标签是图片或身份未登记时为空。
     pub(super) fn session(&self) -> Option<&ReadonlySession> {
         if self.active_is_image() {
@@ -2491,6 +2500,7 @@ impl NativeWindowCopy {
             "document.recovery_restored",
             "find.failed",
             "find.refused",
+            "find.no_document",
             "open_error.selection",
             "open_error.extension",
             "open_error.not_regular",
@@ -2546,6 +2556,7 @@ impl NativeWindowCopy {
             "export.target_conflict",
             "export.budget",
             "export.publication_uncertain",
+            "export.no_document",
             "diagram.copy_done",
             "diagram.copy_failed",
             "diagram.save_done",
