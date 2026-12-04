@@ -15,6 +15,7 @@
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -376,6 +377,21 @@ class WindowDriver:
             raise DriverError(note + "失败：" + result.stderr[-600:])
         return result
 
+    def open_document_via_cua(self, path):
+        """系统面板不是应用 key window 时，按面板与前往文件夹的窗口号投递。
+
+        与 M4 取证共用同一打开流程（`m4_open_cua.open_document`）；仅在
+        `ALINE_OPEN_VIA_CUA=1` 时启用，原 Orca/System Events 流程保持不变，
+        便于复跑历史取证。
+        """
+        from m4_open_cua import DriverError as CuaError, cua_for, open_document
+
+        try:
+            open_document(cua_for(self), self.pid, Path(path))
+        except CuaError as error:
+            raise DriverError(str(error)) from error
+        self.snapshot()
+
     def open_document(self, path):
         """打开面板 → 前往文件夹（System Events）→ 直接写路径字段 → 回车导航 →
         核对面板区位与选中文件 → 打开。
@@ -387,6 +403,8 @@ class WindowDriver:
         """
         target = str(path)
         name = Path(path).name
+        if os.environ.get("ALINE_OPEN_VIA_CUA") == "1":
+            return self.open_document_via_cua(path)
         for attempt in range(1, 3):
             self.call(["hotkey", "--key", OPEN_PANEL_KEY], "打开文件面板")
             deadline = time.monotonic() + 8.0
