@@ -120,7 +120,10 @@ impl Drop for DiagramOutput {
 
 impl NativeDocumentWindow {
     fn begin_diagram_output(&mut self, explicit: Option<PreviewKey>) -> Option<OutputSnapshot> {
-        let document = self.state.session().document()?;
+        let document = self
+            .state
+            .session()
+            .and_then(|session| session.document())?;
         let key = explicit.or_else(|| {
             self.reader
                 .as_ref()?
@@ -145,12 +148,16 @@ impl NativeDocumentWindow {
             &self
                 .diagram_settings
                 .effective(self.content_plugins.app_mode),
-        ) && self.state.session().document().is_some_and(|document| {
-            let core = document.core();
-            core.mode() == EditorMode::Visual
-                && core.composition().is_none()
-                && self.plugins.validate_task(&output.ticket, core).is_ok()
-        })
+        ) && self
+            .state
+            .session()
+            .and_then(|session| session.document())
+            .is_some_and(|document| {
+                let core = document.core();
+                core.mode() == EditorMode::Visual
+                    && core.composition().is_none()
+                    && self.plugins.validate_task(&output.ticket, core).is_ok()
+            })
     }
 
     pub(super) fn invalidate_diagram_output(&self) {
@@ -174,7 +181,7 @@ impl NativeDocumentWindow {
         if self
             .state
             .session()
-            .document()
+            .and_then(|session| session.document())
             .is_some_and(|document| document.core().document_id() == &output.snapshot.document)
         {
             self.state.feedback = Some(status);
@@ -220,7 +227,7 @@ impl NativeDocumentWindow {
             let source = self
                 .state
                 .session()
-                .document()
+                .and_then(|session| session.document())
                 .map(|document| document.path().to_path_buf())
                 .unwrap_or_default();
             let directory = source.parent().unwrap_or(Path::new("."));
@@ -271,9 +278,12 @@ impl NativeDocumentWindow {
                 };
                 let _ = weak.update_in(cx, |this, window, cx| {
                     if this.diagram_output.as_ref().is_some_and(|output| {
-                        this.state.session().document().is_some_and(|document| {
-                            document.core().document_id() == &output.snapshot.document
-                        })
+                        this.state
+                            .session()
+                            .and_then(|session| session.document())
+                            .is_some_and(|document| {
+                                document.core().document_id() == &output.snapshot.document
+                            })
                     }) {
                         focus.focus(window, cx);
                     }

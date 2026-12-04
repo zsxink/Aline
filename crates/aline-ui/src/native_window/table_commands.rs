@@ -92,7 +92,7 @@ impl NativeDocumentWindow {
         let Some(document) = self
             .state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .filter(|document| table_editable(document))
         else {
             return false;
@@ -116,7 +116,10 @@ impl NativeDocumentWindow {
         if self.has_unsettled_input() {
             return None;
         }
-        let document = self.state.session_mut().document_mut()?;
+        let document = self
+            .state
+            .session_mut()
+            .and_then(|session| session.document_mut())?;
         if !table_editable(document) {
             return None;
         }
@@ -163,7 +166,11 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(document) = self.state.session_mut().document_mut() else {
+        let Some(document) = self
+            .state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+        else {
             return;
         };
         let Some(site) = frame.source_site() else {
@@ -197,7 +204,11 @@ impl NativeDocumentWindow {
         if self.has_unsettled_input() {
             return;
         }
-        let Some(document) = self.state.session_mut().document_mut() else {
+        let Some(document) = self
+            .state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+        else {
             return;
         };
         if !document.is_editable()
@@ -267,7 +278,10 @@ impl NativeDocumentWindow {
 
     fn visible_table_menu(&self) -> Option<&TableMenu> {
         let menu = self.table_menu.as_ref()?;
-        let document = self.state.session().document()?;
+        let document = self
+            .state
+            .session()
+            .and_then(|session| session.document())?;
         if menu.binding.identity.document_id() != document.core().document_id()
             || menu.binding.identity.working_version() != document.core().version()
             || &menu.binding.projection != document.parsed().projection().id()
@@ -446,7 +460,7 @@ impl NativeDocumentWindow {
             let document = self
                 .state
                 .session_mut()
-                .document_mut()
+                .and_then(|session| session.document_mut())
                 .ok_or(DocError::ClosedTarget)?;
             menu.binding.validate(document, layout)?;
             match operation {
@@ -487,7 +501,7 @@ impl NativeDocumentWindow {
             let document = self
                 .state
                 .session_mut()
-                .document_mut()
+                .and_then(|session| session.document_mut())
                 .ok_or(DocError::ClosedTarget)?;
             let core = document.edit_core()?;
             let command = TableCommand::new(target, operation);
@@ -509,7 +523,11 @@ impl NativeDocumentWindow {
         if self.has_unsettled_input() {
             return false;
         }
-        let Some(document) = self.state.session_mut().document_mut() else {
+        let Some(document) = self
+            .state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+        else {
             return false;
         };
         let core = document.core();

@@ -258,11 +258,15 @@ impl NativeDocumentWindow {
                 .plugins
                 .check_capability(CapabilityId::HIGHLIGHT)
                 .is_ok()
-            && self.state.session().document().is_some_and(|current| {
-                current.core().document_id() == document
-                    && current.is_parse_current()
-                    && current.parsed().projection().id() == projection
-            })
+            && self
+                .state
+                .session()
+                .and_then(|session| session.document())
+                .is_some_and(|current| {
+                    current.core().document_id() == document
+                        && current.is_parse_current()
+                        && current.parsed().projection().id() == projection
+                })
     }
 
     fn start_code_highlight(&mut self, request: HighlightRequest, cx: &mut Context<Self>) {
@@ -286,8 +290,10 @@ impl NativeDocumentWindow {
             let _ = weak.update(cx, |this, cx| {
                 this.highlight_work = HighlightWork::Idle;
                 if this.highlight_document(&document, &projection, generation)
-                    && let (Some(reader), Some(document)) =
-                        (&mut this.reader, this.state.session().document())
+                    && let (Some(reader), Some(document)) = (
+                        &mut this.reader,
+                        this.state.session().and_then(|session| session.document()),
+                    )
                 {
                     reader.accept_highlight(document.parsed(), generation, &block_start, result);
                 }

@@ -210,7 +210,7 @@ impl NativeDocumentWindow {
             let document = self
                 .state
                 .session_mut()
-                .document_mut()
+                .and_then(|session| session.document_mut())
                 .ok_or(DocError::ClosedTarget)?;
             if !document.is_editable() {
                 return Err(DocError::ReadOnly);
@@ -301,10 +301,11 @@ impl NativeDocumentWindow {
         let Some(dialog) = self.insert_dialog.as_ref() else {
             return false;
         };
-        let stale =
-            self.state.session().document().is_none_or(|document| {
-                dialog.identity.document_id() != document.core().document_id()
-            });
+        let stale = self
+            .state
+            .session()
+            .and_then(|session| session.document())
+            .is_none_or(|document| dialog.identity.document_id() != document.core().document_id());
         if stale {
             self.insert_dialog = None;
         }
@@ -354,7 +355,7 @@ impl NativeDocumentWindow {
                         let document = self
                             .state
                             .session_mut()
-                            .document_mut()
+                            .and_then(|session| session.document_mut())
                             .ok_or(DocError::ClosedTarget)?;
                         let current = document.input_identity()?;
                         if identity.document_id() != current.document_id() {

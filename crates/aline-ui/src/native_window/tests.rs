@@ -15,7 +15,7 @@ use super::recovery_panel::{
 };
 use super::recovery_runtime::production_recovery_with;
 use crate::document::{
-    RecoveredDocument, RecoveredPath, RecoveryDocumentId, RecoveryGenerationScan,
+    ReadonlySession, RecoveredDocument, RecoveredPath, RecoveryDocumentId, RecoveryGenerationScan,
     RecoveryGenerationStatus, RecoveryLineageDisposition, RecoveryLineageScan, RecoveryScan,
     RestoredRecovery, SessionOwner, TabId, WindowId, WriteKind,
 };
@@ -75,12 +75,17 @@ fn dialog_cancel_and_failure_restore_focus_without_creating_a_document()
     assert!(state.take_focus_return());
     assert!(!state.take_focus_return());
     assert!(state.feedback_key().is_none());
-    assert!(state.session().document().is_none());
+    assert!(
+        state
+            .session()
+            .and_then(|session| session.document())
+            .is_none()
+    );
     let request = state.request_open()?;
     assert!(state.accept_dialog(&request, Err(())).is_none());
     assert_eq!(state.feedback_key(), Some("open_error.dialog"));
     assert!(state.take_focus_return());
-    assert!(!state.session().is_loading());
+    assert!(!state.session().is_some_and(ReadonlySession::is_loading));
     Ok(())
 }
 
@@ -96,7 +101,7 @@ fn chooser_extension_rejection_is_localized_and_never_starts_a_reader() -> Resul
     );
     assert_eq!(state.feedback_key(), Some("open_error.extension"));
     assert!(state.take_focus_return());
-    assert!(!state.session().is_loading());
+    assert!(!state.session().is_some_and(ReadonlySession::is_loading));
     Ok(())
 }
 
@@ -124,7 +129,10 @@ fn one_running_read_and_one_latest_queued_read_keep_replacements_bounded()
     let latest = next.ok_or("missing latest queued read")?;
     let (next, _) = state.read_finished(latest.read_with(&Files(b"C")), false, |_| Ok(()));
     assert!(next.is_none());
-    let document = state.session().document().ok_or("missing C")?;
+    let document = state
+        .session()
+        .and_then(|session| session.document())
+        .ok_or("missing C")?;
     assert_eq!(document.core().buffer_text()?, "C");
     assert_eq!(document.path(), Path::new("c.md"));
     assert!(!document.core().has_open_block());
@@ -147,7 +155,12 @@ fn close_and_stale_dialog_never_restore_focus_or_revive_ready_state() -> Result<
     state.close_window(false);
     let (next, _) = state.read_finished(job.read_with(&Files(b"A")), false, |_| Ok(()));
     assert!(next.is_none());
-    assert!(state.session().document().is_none());
+    assert!(
+        state
+            .session()
+            .and_then(|session| session.document())
+            .is_none()
+    );
     assert!(!state.take_focus_return());
     assert!(state.request_open().is_err());
     Ok(())
@@ -174,7 +187,10 @@ fn newly_opened_large_document_defaults_source_with_specific_reason() -> Result<
         .accept_dialog(&request, Ok(Some(vec![PathBuf::from("large.md")])))
         .ok_or("job")?;
     state.read_finished(job.read_with(&Files(&bytes)), false, |_| Ok(()));
-    let document = state.session().document().ok_or("document")?;
+    let document = state
+        .session()
+        .and_then(|session| session.document())
+        .ok_or("document")?;
     assert_eq!(document.core().mode(), EditorMode::Source);
     assert_eq!(state.feedback_key(), Some("reading.large_source"));
     assert_eq!(super::parse_fallback_key(document.parsed()), None);
@@ -195,7 +211,10 @@ fn configured_large_document_threshold_changes_initial_view_with_same_reason()
         .accept_dialog(&request, Ok(Some(vec![PathBuf::from("threshold.md")])))
         .ok_or("job")?;
     state.read_finished(job.read_with(&Files(&bytes)), false, |_| Ok(()));
-    let document = state.session().document().ok_or("document")?;
+    let document = state
+        .session()
+        .and_then(|session| session.document())
+        .ok_or("document")?;
     assert_eq!(document.core().mode(), EditorMode::Source);
     assert_eq!(state.feedback_key(), Some("reading.large_source"));
     drop(state);
@@ -207,7 +226,10 @@ fn configured_large_document_threshold_changes_initial_view_with_same_reason()
         .accept_dialog(&request, Ok(Some(vec![PathBuf::from("threshold.md")])))
         .ok_or("job")?;
     state.read_finished(job.read_with(&Files(&bytes)), false, |_| Ok(()));
-    let document = state.session().document().ok_or("document")?;
+    let document = state
+        .session()
+        .and_then(|session| session.document())
+        .ok_or("document")?;
     assert_eq!(document.core().mode(), EditorMode::Visual);
     assert_eq!(state.feedback_key(), None);
     Ok(())
@@ -271,14 +293,14 @@ fn failed_reader_preparation_keeps_the_published_document_and_mode() -> Result<(
     assert_eq!(prepared, Some(()));
     let stable_id = state
         .session()
-        .document()
+        .and_then(|session| session.document())
         .ok_or("A")?
         .core()
         .document_id()
         .clone();
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("A")?
         .switch_mode(EditorMode::Source)?;
 
@@ -292,8 +314,11 @@ fn failed_reader_preparation_keeps_the_published_document_and_mode() -> Result<(
     assert!(next.is_none());
     assert!(prepared.is_none());
     assert_eq!(state.feedback_key(), Some("open_error.budget"));
-    assert!(!state.session().is_loading());
-    let document = state.session().document().ok_or("A")?;
+    assert!(!state.session().is_some_and(ReadonlySession::is_loading));
+    let document = state
+        .session()
+        .and_then(|session| session.document())
+        .ok_or("A")?;
     assert_eq!(document.core().document_id(), &stable_id);
     assert_eq!(document.path(), Path::new("a.md"));
     assert_eq!(document.core().mode(), EditorMode::Source);
@@ -319,8 +344,13 @@ fn first_open_preparation_failure_reports_without_publishing_a_document()
     });
     assert!(next.is_none());
     assert!(prepared.is_none());
-    assert!(state.session().document().is_none());
-    assert!(!state.session().is_loading());
+    assert!(
+        state
+            .session()
+            .and_then(|session| session.document())
+            .is_none()
+    );
+    assert!(!state.session().is_some_and(ReadonlySession::is_loading));
     assert_eq!(state.feedback_key(), Some("open_error.budget"));
     Ok(())
 }
@@ -343,7 +373,12 @@ fn stale_completion_never_runs_reader_preparation() -> Result<(), Box<dyn Error>
     assert!(!prepared);
     assert!(next.is_none());
     assert!(result.is_none());
-    assert!(state.session().document().is_none());
+    assert!(
+        state
+            .session()
+            .and_then(|session| session.document())
+            .is_none()
+    );
     Ok(())
 }
 
@@ -361,7 +396,10 @@ fn parse_budget_fallback_opens_source_with_a_localized_reason() -> Result<(), Bo
         });
     assert!(next.is_none());
     assert_eq!(prepared, Some(()));
-    let document = state.session().document().ok_or("document")?;
+    let document = state
+        .session()
+        .and_then(|session| session.document())
+        .ok_or("document")?;
     assert_eq!(document.core().mode(), EditorMode::Source);
     assert_eq!(
         super::parse_fallback_key(document.parsed()),
@@ -685,7 +723,7 @@ fn open_window_block(
 ) -> Result<(), Box<dyn Error>> {
     let document = state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?;
     let len = document.baseline().source().len();
     document.edit_core()?.open_block(0..len, selection)?;
@@ -701,7 +739,7 @@ fn window_type(
 ) -> Result<(), Box<dyn Error>> {
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?
         .edit_core()?
         .type_text(at, text, 0)?;
@@ -725,7 +763,7 @@ fn window_save_view(
 ) -> Result<WindowSaveView, Box<dyn Error>> {
     let document = state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?;
     let snapshot = document.current_snapshot()?;
     Ok(WindowSaveView {
@@ -769,7 +807,10 @@ fn window_save_publishes_and_reports_saved() -> Result<(), Box<dyn Error>> {
     );
     assert!(!state.take_focus_return(), "保存不得设置回焦标记");
     assert_eq!(
-        state.session_mut().close_document(),
+        state
+            .session_mut()
+            .ok_or("missing session")?
+            .close_document(),
         crate::CloseDisposition::Closed
     );
 
@@ -799,7 +840,10 @@ fn window_html_raw_edit_saves_and_reopens_exact_disk_bytes() -> Result<(), Box<d
     fs::write(&target, original.as_bytes())?;
     let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     open_window_document(&mut state, &target, &fs::read(&target)?)?;
-    let document = state.session_mut().document_mut().ok_or("应存在文档")?;
+    let document = state
+        .session_mut()
+        .and_then(|session| session.document_mut())
+        .ok_or("应存在文档")?;
     let snapshot = document.current_snapshot()?;
     let start = document
         .baseline()
@@ -822,12 +866,18 @@ fn window_html_raw_edit_saves_and_reopens_exact_disk_bytes() -> Result<(), Box<d
     let bytes = fs::read(&target)?;
     assert_eq!(bytes, expected.as_bytes());
     assert_eq!(
-        state.session_mut().close_document(),
+        state
+            .session_mut()
+            .ok_or("missing session")?
+            .close_document(),
         crate::CloseDisposition::Closed
     );
 
     open_window_document(&mut state, &target, &bytes)?;
-    let document = state.session().document().ok_or("应存在重开的文档")?;
+    let document = state
+        .session()
+        .and_then(|session| session.document())
+        .ok_or("应存在重开的文档")?;
     let drawn = document.parsed().projection().drawn_text();
     assert!(drawn.contains("甲 & 丙"));
     assert!(!drawn.contains("保留"));
@@ -848,7 +898,7 @@ fn window_save_while_composing_waits_and_cancel_preserves_input() -> Result<(), 
     open_window_block(&mut state, SelectionSpec::new(0, 1))?;
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?
         .edit_core()?
         .composition_start("候", 0)?;
@@ -864,7 +914,7 @@ fn window_save_while_composing_waits_and_cancel_preserves_input() -> Result<(), 
 
     let document = state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?;
     assert!(
         document.core().composition().is_some(),
@@ -881,7 +931,7 @@ fn window_save_while_composing_waits_and_cancel_preserves_input() -> Result<(), 
     );
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?
         .edit_core()?
         .composition_cancel(2)?;
@@ -913,7 +963,7 @@ fn window_natural_platform_finish_saves_latest_snapshot() -> Result<(), Box<dyn 
         {
             let core = state
                 .session_mut()
-                .document_mut()
+                .and_then(|session| session.document_mut())
                 .ok_or("应存在可编辑文档")?
                 .edit_core()?;
             core.composition_start("候", 0)?;
@@ -924,7 +974,7 @@ fn window_natural_platform_finish_saves_latest_snapshot() -> Result<(), Box<dyn 
         {
             let core = state
                 .session_mut()
-                .document_mut()
+                .and_then(|session| session.document_mut())
                 .ok_or("应存在可编辑文档")?
                 .edit_core()?;
             match outcome {
@@ -979,7 +1029,7 @@ fn window_composition_end_intent_settles_wait_and_saves_latest_snapshot()
         {
             let core = state
                 .session_mut()
-                .document_mut()
+                .and_then(|session| session.document_mut())
                 .ok_or("应存在可编辑文档")?
                 .edit_core()?;
             core.composition_start("候", 0)?;
@@ -990,7 +1040,7 @@ fn window_composition_end_intent_settles_wait_and_saves_latest_snapshot()
         {
             let core = state
                 .session_mut()
-                .document_mut()
+                .and_then(|session| session.document_mut())
                 .ok_or("应存在可编辑文档")?
                 .edit_core()?;
             match outcome {
@@ -1037,7 +1087,7 @@ fn window_finish_save_wait_intent_while_composing_is_rejected_not_saved()
     open_window_block(&mut state, SelectionSpec::new(0, 1))?;
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?
         .edit_core()?
         .composition_start("候", 0)?;
@@ -1055,7 +1105,7 @@ fn window_finish_save_wait_intent_while_composing_is_rejected_not_saved()
     assert_eq!(fs::read(&target)?, b"x\n", "组合活动时不得写盘");
     let document = state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?;
     assert!(document.core().composition().is_some(), "拒绝不得结束组合");
     Ok(())
@@ -1072,7 +1122,7 @@ fn window_composition_end_migrates_association_and_cancel_stays_available()
     {
         let document = state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or("应存在可编辑文档")?;
         let len = document.baseline().source().len();
         document
@@ -1092,7 +1142,7 @@ fn window_composition_end_migrates_association_and_cancel_stays_available()
     assert_eq!(state.feedback_key(), Some("document.save_waiting"));
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?
         .edit_core()?
         .composition_commit(2)?;
@@ -1137,7 +1187,10 @@ fn window_composition_end_migrates_association_and_cancel_stays_available()
     assert!(!state.save_cancel_enabled());
     assert!(!state.save_busy());
     {
-        let document = state.session().document().ok_or("应存在恢复文档")?;
+        let document = state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("应存在恢复文档")?;
         assert!(!document.association_active(), "取消后关联必须结束");
         assert_eq!(document.path(), Path::new("recovered.md"));
     }
@@ -1245,7 +1298,7 @@ fn window_foreign_owner_external_receipt_is_ignored() -> Result<(), Box<dyn Erro
     assert!(
         state
             .session()
-            .document()
+            .and_then(|session| session.document())
             .is_some_and(|document| document.external_view().is_none()),
         "外来标签的回执不得在本窗口呈现冲突"
     );
@@ -1300,7 +1353,10 @@ fn formatting_preview_leaves_autosave_and_replacement_document_untouched()
     open_window_block(&mut state, SelectionSpec::new(0, 0))?;
     window_type(&mut state, 5, "X")?;
     let before = window_save_view(&mut state)?;
-    let document = state.session_mut().document_mut().ok_or("应存在文档")?;
+    let document = state
+        .session_mut()
+        .and_then(|session| session.document_mut())
+        .ok_or("应存在文档")?;
     let plan = |parsed: &aline_markdown::Parsed,
                 selection: &aline_buffer::SrcSelection,
                 context: &aline_edit::EditContext,
@@ -1315,7 +1371,10 @@ fn formatting_preview_leaves_autosave_and_replacement_document_untouched()
     drop(preview);
     assert_eq!(window_save_view(&mut state)?, before);
 
-    let document = state.session_mut().document_mut().ok_or("应存在文档")?;
+    let document = state
+        .session_mut()
+        .and_then(|session| session.document_mut())
+        .ok_or("应存在文档")?;
     let preview = document
         .edit_core()?
         .prepare_command(plan)?
@@ -1324,14 +1383,20 @@ fn formatting_preview_leaves_autosave_and_replacement_document_untouched()
     assert_eq!(state.settle_save(state.owner(), job.run()).feedback, None);
     assert_eq!(fs::read(&target)?, b"##  tXitle  ##\n");
     assert_eq!(
-        state.session_mut().close_document(),
+        state
+            .session_mut()
+            .ok_or("missing session")?
+            .close_document(),
         crate::CloseDisposition::Closed
     );
 
     let next = directory.0.join("next.md");
     fs::write(&next, b"# clean\n")?;
     open_window_document(&mut state, &next, b"# clean\n")?;
-    let document = state.session_mut().document_mut().ok_or("应存在新文档")?;
+    let document = state
+        .session_mut()
+        .and_then(|session| session.document_mut())
+        .ok_or("应存在新文档")?;
     let core = document.edit_core()?;
     assert!(core.prepare_command(plan)?.is_none());
     assert!(matches!(
@@ -1355,7 +1420,7 @@ fn window_save_without_absolute_target_reports_unavailable() -> Result<(), Box<d
     assert!(
         state
             .session()
-            .document()
+            .and_then(|session| session.document())
             .is_some_and(crate::ReadonlyDocument::is_editable),
         "相对路径仍需以可编辑文档打开"
     );
@@ -1414,6 +1479,7 @@ fn window_close_cancels_recovery_and_queues_retire() -> Result<(), Box<dyn Error
             store: store.clone(),
             resources: Arc::new(UnavailableResources),
         }))
+        .ok_or("missing session")?
         .map_err(|error| format!("{error:?}"))?;
     open_window_document(&mut state, &target, b"x\n")?;
     // 打开成功即布防；下一次到期为注入时刻 + 10 秒。
@@ -1436,7 +1502,7 @@ fn window_close_cancels_recovery_and_queues_retire() -> Result<(), Box<dyn Error
     // 撤销后文档重新与保存基线等价，关闭才会获准。
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?
         .edit_core()?
         .undo()?;
@@ -1450,7 +1516,12 @@ fn window_close_cancels_recovery_and_queues_retire() -> Result<(), Box<dyn Error
     let scan = store.scan().map_err(|error| format!("{error:?}"))?;
     assert!(scan.lineages.is_empty(), "关闭退役应隐藏活动谱系");
     assert!(state.arm_recovery(0).is_none());
-    assert!(state.session().document().is_none());
+    assert!(
+        state
+            .session()
+            .and_then(|session| session.document())
+            .is_none()
+    );
     Ok(())
 }
 
@@ -1517,7 +1588,7 @@ fn window_save_conflict_requests_and_presents_external_check() -> Result<(), Box
     assert!(!outcome.start_save);
     let view = state
         .session()
-        .document()
+        .and_then(|session| session.document())
         .ok_or("应存在可编辑文档")?
         .external_view()
         .ok_or("应呈现外改冲突")?;
@@ -1552,7 +1623,10 @@ fn window_focus_auto_reload_still_reports_source() -> Result<(), Box<dyn Error>>
     );
     assert!(outcome.refresh);
     assert!(!outcome.start_save);
-    let document = state.session().document().ok_or("应存在可编辑文档")?;
+    let document = state
+        .session()
+        .and_then(|session| session.document())
+        .ok_or("应存在可编辑文档")?;
     assert_eq!(document.core().buffer_text()?, "y\n");
     Ok(())
 }
@@ -1751,6 +1825,7 @@ fn open_synthetic_recovered(
     let restored = synthetic_restored(source, 1, RecoveredPath::Unlinked)?;
     state
         .session_mut()
+        .ok_or("missing session")?
         .open_recovered(restored)
         .map_err(|error| format!("{error:?}"))?;
     Ok(())
@@ -1797,7 +1872,10 @@ fn open_memory_document(
 fn unsettled_native_delete_blocks_document_and_window_close() -> Result<(), Box<dyn Error>> {
     let mut state = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
     open_memory_document(&mut state, Path::new("fixture.md"), b"ab")?;
-    let document = state.session_mut().document_mut().ok_or("应存在文档")?;
+    let document = state
+        .session_mut()
+        .and_then(|session| session.document_mut())
+        .ok_or("应存在文档")?;
     document
         .edit_core()?
         .open_block(0..2, SelectionSpec::new(0, 0))?;
@@ -1822,7 +1900,7 @@ fn unsettled_native_delete_blocks_document_and_window_close() -> Result<(), Box<
     assert_eq!(state.feedback_key(), Some("document.close_pending_changes"));
     let document = state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("拒绝后应保留文档")?;
     assert_eq!(document.core().document_id(), &document_id);
     document.edit_core()?.publish_native_input(job.run()?)?;
@@ -1835,7 +1913,10 @@ fn unsettled_native_delete_blocks_document_and_window_close() -> Result<(), Box<
         state.close_document_with(false, |_| ()).is_err(),
         "已发布的脏编辑继续阻止关闭"
     );
-    let document = state.session_mut().document_mut().ok_or("脏文档应保留")?;
+    let document = state
+        .session_mut()
+        .and_then(|session| session.document_mut())
+        .ok_or("脏文档应保留")?;
     document.checked_undo()?;
     assert_eq!(document.core().buffer_text()?, "ab");
     assert!(
@@ -1843,7 +1924,12 @@ fn unsettled_native_delete_blocks_document_and_window_close() -> Result<(), Box<
         "输入结算且撤销回基线后可正常关闭"
     );
     assert!(state.closed);
-    assert!(state.session().document().is_none());
+    assert!(
+        state
+            .session()
+            .and_then(|session| session.document())
+            .is_none()
+    );
     Ok(())
 }
 
@@ -1857,7 +1943,10 @@ fn unsettled_native_delete_rejects_replacement_without_consuming_input()
     let replacement = state
         .accept_dialog(&request, Ok(Some(vec![PathBuf::from("replacement.md")])))
         .ok_or("应生成替换读取任务")?;
-    let document = state.session_mut().document_mut().ok_or("应存在文档")?;
+    let document = state
+        .session_mut()
+        .and_then(|session| session.document_mut())
+        .ok_or("应存在文档")?;
     document
         .edit_core()?
         .open_block(0..2, SelectionSpec::new(0, 0))?;
@@ -1878,12 +1967,15 @@ fn unsettled_native_delete_rejects_replacement_without_consuming_input()
     assert!(next.is_none());
     assert!(candidate.is_none());
     assert!(!prepared.get(), "未结算输入不得准备替换视图");
-    assert!(!state.session().is_loading(), "拒绝须结算已完成的打开请求");
+    assert!(
+        !state.session().is_some_and(ReadonlySession::is_loading),
+        "拒绝须结算已完成的打开请求"
+    );
     assert!(!state.reading);
     assert_eq!(state.feedback_key(), Some("document.close_pending_changes"));
     let document = state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("拒绝后应保留文档")?;
     assert_eq!(document.core().document_id(), &document_id);
     document.edit_core()?.publish_native_input(job.run()?)?;
@@ -1893,7 +1985,7 @@ fn unsettled_native_delete_rejects_replacement_without_consuming_input()
     assert_eq!(
         state
             .session()
-            .document()
+            .and_then(|session| session.document())
             .ok_or("应成功重试替换")?
             .core()
             .buffer_text()?,
@@ -1962,9 +2054,14 @@ fn save_as_action_accepts_picked_path_and_rejects_cancel() -> Result<(), Box<dyn
     assert!(cancelled.is_none());
     assert_eq!(state.feedback_key(), Some("document.save_cancelled"));
     assert!(matches!(state.save_host, super::SaveHost::Idle));
-    assert!(state.session().document().is_some_and(|document| {
-        !document.association_active() && document.path() == Path::new("recovered.md")
-    }));
+    assert!(
+        state
+            .session()
+            .and_then(|session| session.document())
+            .is_some_and(|document| {
+                !document.association_active() && document.path() == Path::new("recovered.md")
+            })
+    );
 
     let failed = state.accept_save_target(WriteKind::SaveAs, Err(()), 0);
     assert!(failed.is_none());
@@ -1973,7 +2070,7 @@ fn save_as_action_accepts_picked_path_and_rejects_cancel() -> Result<(), Box<dyn
     assert!(
         state
             .session()
-            .document()
+            .and_then(|session| session.document())
             .is_some_and(|document| !document.association_active())
     );
 
@@ -1989,7 +2086,7 @@ fn save_as_action_accepts_picked_path_and_rejects_cancel() -> Result<(), Box<dyn
     assert!(
         state
             .session()
-            .document()
+            .and_then(|session| session.document())
             .is_some_and(|document| document.association_active()),
         "选择目标后关联应处于活动态"
     );
@@ -2017,7 +2114,7 @@ fn cancel_association_copy_returns_to_idle_and_ignores_late_completion()
     assert!(
         state
             .session()
-            .document()
+            .and_then(|session| session.document())
             .is_some_and(|document| document.association_active()),
         "复制阶段关联应活动"
     );
@@ -2031,7 +2128,10 @@ fn cancel_association_copy_returns_to_idle_and_ignores_late_completion()
     assert!(!state.save_busy());
     assert!(state.save_as_enabled(), "取消后应可再次保存");
     {
-        let document = state.session().document().ok_or("应存在恢复文档")?;
+        let document = state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("应存在恢复文档")?;
         assert!(!document.association_active());
         assert_eq!(document.path(), Path::new("recovered.md"));
         assert_eq!(document.core().buffer_text()?, "x\n");
@@ -2043,7 +2143,10 @@ fn cancel_association_copy_returns_to_idle_and_ignores_late_completion()
     assert_eq!(state.feedback_key(), Some("document.save_cancelled"));
     assert!(matches!(state.save_host, super::SaveHost::Idle));
     {
-        let document = state.session().document().ok_or("应存在恢复文档")?;
+        let document = state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("应存在恢复文档")?;
         assert!(!document.association_active());
         assert_eq!(document.path(), Path::new("recovered.md"));
         assert_eq!(document.core().buffer_text()?, "x\n");
@@ -2063,7 +2166,7 @@ fn cancel_association_copy_returns_to_idle_and_ignores_late_completion()
     assert!(
         state
             .session()
-            .document()
+            .and_then(|session| session.document())
             .is_some_and(|document| !document.association_active())
     );
     Ok(())
@@ -2075,7 +2178,10 @@ fn save_as_target_without_home_reports_unavailable() -> Result<(), Box<dyn Error
     open_synthetic_recovered(&mut state, "x\n")?;
     assert!(state.save_target_plan(None).is_none());
     assert_eq!(state.feedback_key(), Some("document.save_target_failed"));
-    let document = state.session().document().ok_or("应存在恢复文档")?;
+    let document = state
+        .session()
+        .and_then(|session| session.document())
+        .ok_or("应存在恢复文档")?;
     assert_eq!(document.path(), Path::new("recovered.md"));
     assert!(document.recovered_original_path().is_none());
     assert!(!document.association_active());
@@ -2120,7 +2226,7 @@ fn composing_target_state() -> Result<super::NativeOpenCoordinator, Box<dyn Erro
     open_synthetic_recovered(&mut state, "x\n")?;
     let document = state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?;
     let len = document.baseline().source().len();
     let core = document.edit_core()?;
@@ -2137,7 +2243,7 @@ fn composing_target_entries_wait_then_choose_after_natural_end() -> Result<(), B
             let mut state = composing_target_state()?;
             let before = state
                 .session()
-                .document()
+                .and_then(|session| session.document())
                 .ok_or("应存在文档")?
                 .core()
                 .version();
@@ -2149,7 +2255,10 @@ fn composing_target_entries_wait_then_choose_after_natural_end() -> Result<(), B
             assert!(intent.is_none(), "组合期不得立即打开选择器");
             assert_eq!(state.feedback_key(), Some("document.save_waiting"));
             assert!(state.save_waiting() && state.save_cancel_enabled() && state.save_busy());
-            let document = state.session_mut().document_mut().ok_or("应存在文档")?;
+            let document = state
+                .session_mut()
+                .and_then(|session| session.document_mut())
+                .ok_or("应存在文档")?;
             assert_eq!(document.core().version(), before);
             assert!(!document.association_active());
             document.edit_core()?.composition_update("候选", 1)?;
@@ -2181,7 +2290,10 @@ fn composing_target_entries_wait_then_choose_after_natural_end() -> Result<(), B
                     .is_none()
             );
             assert!(!state.save_busy());
-            let document = state.session().document().ok_or("应存在文档")?;
+            let document = state
+                .session()
+                .and_then(|session| session.document())
+                .ok_or("应存在文档")?;
             assert_eq!(document.core().version(), version, "等待和选择取消不改版本");
             assert_eq!(document.core().undo_depth(), usize::from(!cancelled));
             assert_eq!(document.path(), Path::new("recovered.md"));
@@ -2204,6 +2316,7 @@ fn target_wait_selected_path_saves_latest_confirmed_text() -> Result<(), Box<dyn
     let mut state = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
     state
         .session_mut()
+        .ok_or("missing session")?
         .open_recovered(restored)
         .map_err(|error| format!("{error:?}"))?;
     assert_eq!(
@@ -2213,20 +2326,20 @@ fn target_wait_selected_path_saves_latest_confirmed_text() -> Result<(), Box<dyn
     open_window_block(&mut state, SelectionSpec::new(0, 0))?;
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在文档")?
         .edit_core()?
         .composition_start("候", 0)?;
     assert!(state.request_save_intent().is_none());
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在文档")?
         .edit_core()?
         .composition_update("确认", 1)?;
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在文档")?
         .edit_core()?
         .composition_commit(2)?;
@@ -2247,7 +2360,10 @@ fn target_wait_selected_path_saves_latest_confirmed_text() -> Result<(), Box<dyn
     };
     state.settle_save(state.owner(), job.run());
     assert_eq!(std::fs::read(&target)?, "确认x\n".as_bytes());
-    let document = state.session().document().ok_or("应存在文档")?;
+    let document = state
+        .session()
+        .and_then(|session| session.document())
+        .ok_or("应存在文档")?;
     assert_eq!(document.path(), target);
     assert_eq!(
         document.core().undo_depth(),
@@ -2272,7 +2388,10 @@ fn target_wait_cancel_preserves_composition_and_blocks_late_picker() -> Result<(
     assert_eq!(state.feedback_key(), Some("document.save_busy"));
     assert!(state.request_autosave().is_none());
     assert!(state.cancel_save_wait());
-    let document = state.session_mut().document_mut().ok_or("应存在文档")?;
+    let document = state
+        .session_mut()
+        .and_then(|session| session.document_mut())
+        .ok_or("应存在文档")?;
     assert!(document.core().composition().is_some());
     assert_eq!(document.core().undo_depth(), 0);
     document.edit_core()?.composition_update("继续", 1)?;
@@ -2296,7 +2415,7 @@ fn target_ready_cancel_close_and_replacement_reject_deferred_picker() -> Result<
         state.request_save_as_intent();
         state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or("应存在文档")?
             .edit_core()?
             .composition_cancel(1)?;
@@ -2329,7 +2448,7 @@ fn target_ready_reenters_wait_when_new_composition_starts_before_defer()
     assert!(state.save_waiting(), "提前的结束结果不能清除尚活动的等待");
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在文档")?
         .edit_core()?
         .composition_cancel(2)?;
@@ -2337,7 +2456,7 @@ fn target_ready_reenters_wait_when_new_composition_starts_before_defer()
     let old = state.ready_target().ok_or("应存在延后资格")?;
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在文档")?
         .edit_core()?
         .composition_start("新", 4)?;
@@ -2346,7 +2465,7 @@ fn target_ready_reenters_wait_when_new_composition_starts_before_defer()
     assert!(!state.ready_target_matches(&old));
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在文档")?
         .edit_core()?
         .composition_cancel(5)?;
@@ -2364,7 +2483,7 @@ fn target_dialog_completion_cannot_attach_to_replacement_document() -> Result<()
     let mut state = composing_target_state()?;
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在文档")?
         .edit_core()?
         .composition_cancel(1)?;
@@ -2401,7 +2520,7 @@ fn composing_save_intent_with_target_still_waits_for_natural_end() -> Result<(),
     open_window_block(&mut state, SelectionSpec::new(0, 1))?;
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?
         .edit_core()?
         .composition_start("候", 0)?;
@@ -2512,14 +2631,14 @@ fn stage_window_image(
     open_window_block(state, SelectionSpec::new(0, 0))?;
     let reference = state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?
         .stage_temp_image(name, bytes, 4096)
         .map_err(|error| format!("{error:?}"))?;
     let locator = reference.locator().to_owned();
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?
         .edit_core()?
         .leave_block(1)?;
@@ -2559,8 +2678,12 @@ fn configure_window_recovery(
             store: store.clone(),
             resources: Arc::new(UnavailableResources),
         }))
+        .ok_or("missing session")?
         .map_err(|error| format!("{error:?}"))?;
-    state.session_mut().configure_temp_root(Some(root));
+    state
+        .session_mut()
+        .ok_or("missing session")?
+        .configure_temp_root(Some(root));
     Ok(())
 }
 
@@ -2582,17 +2705,20 @@ fn close_cancels_autosave_and_recovery_before_release() -> Result<(), Box<dyn Er
     publish_active_recovery(&mut state)?;
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?
         .edit_core()?
         .undo()?;
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?
         .note_document_activity(0);
     {
-        let document = state.session().document().ok_or("应存在可编辑文档")?;
+        let document = state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("应存在可编辑文档")?;
         assert_eq!(document.autosave_deadline(), Some(1_000));
         assert_eq!(document.recovery_deadline(), Some(10_000));
     }
@@ -2606,7 +2732,12 @@ fn close_cancels_autosave_and_recovery_before_release() -> Result<(), Box<dyn Er
     let (recoveries, cleanups) = state.take_retired();
     assert!(!recoveries.is_empty(), "关闭应先排队恢复退役");
     assert!(cleanups.is_empty(), "未暂存资源时无清理任务");
-    assert!(state.session().document().is_none());
+    assert!(
+        state
+            .session()
+            .and_then(|session| session.document())
+            .is_none()
+    );
     assert!(state.arm_recovery(0).is_none());
     for job in recoveries {
         job.run();
@@ -2632,17 +2763,26 @@ fn close_refusal_does_not_cancel_recovery_or_cleanup() -> Result<(), Box<dyn Err
     window_type(&mut state, 1, "a")?;
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?
         .note_document_activity(0);
 
     assert!(state.close_document_with(false, |_| ()).is_err());
     assert_eq!(state.feedback_key(), Some("document.close_pending_changes"));
-    assert!(state.session().document().is_some(), "拒绝关闭必须保留文档");
+    assert!(
+        state
+            .session()
+            .and_then(|session| session.document())
+            .is_some(),
+        "拒绝关闭必须保留文档"
+    );
     let (recoveries, cleanups) = state.take_retired();
     assert!(recoveries.is_empty());
     assert!(cleanups.is_empty());
-    let document = state.session().document().ok_or("应存在可编辑文档")?;
+    let document = state
+        .session()
+        .and_then(|session| session.document())
+        .ok_or("应存在可编辑文档")?;
     assert_eq!(document.autosave_deadline(), Some(1_000));
     assert_eq!(document.recovery_deadline(), Some(10_000));
     let resource_path = locator_path(&root, &locator).ok_or("locator 应可解析")?;
@@ -2664,7 +2804,7 @@ fn open_while_composing_reports_pending_without_starting_request() -> Result<(),
     open_window_block(&mut state, SelectionSpec::new(0, 1))?;
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?
         .edit_core()?
         .composition_start("候", 0)?;
@@ -2683,7 +2823,7 @@ fn open_while_composing_reports_pending_without_starting_request() -> Result<(),
     );
     let document = state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?;
     assert!(
         document.core().composition().is_some(),
@@ -2732,7 +2872,13 @@ fn close_after_failed_save_reports_retry_guidance_and_keeps_document() -> Result
         Some("document.close_save_failed"),
         "拒绝原因必须指向保存失败及其解除方式"
     );
-    assert!(state.session().document().is_some(), "拒绝关闭必须保留文档");
+    assert!(
+        state
+            .session()
+            .and_then(|session| session.document())
+            .is_some(),
+        "拒绝关闭必须保留文档"
+    );
     Ok(())
 }
 
@@ -2754,7 +2900,7 @@ fn close_success_spawns_cleanup_only_after_retirement() -> Result<(), Box<dyn Er
     publish_active_recovery(&mut state)?;
     state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?
         .edit_core()?
         .undo()?;
@@ -2762,7 +2908,7 @@ fn close_success_spawns_cleanup_only_after_retirement() -> Result<(), Box<dyn Er
     // 才能验证“退役谱系后删除临时文件”。
     let reference = state
         .session_mut()
-        .document_mut()
+        .and_then(|session| session.document_mut())
         .ok_or("应存在可编辑文档")?
         .stage_temp_image("pic.png", b"png-bytes", 4096)
         .map_err(|error| format!("{error:?}"))?;
@@ -3122,7 +3268,13 @@ fn starting_open_invalidates_in_flight_restore_and_cleans_materialized_resources
         state.panel.restore_finished(completion),
         RecoveryPanelStep::Ignore
     ));
-    assert!(state.session().document().is_none(), "迟到完成不得重开文档");
+    assert!(
+        state
+            .session()
+            .and_then(|session| session.document())
+            .is_none(),
+        "迟到完成不得重开文档"
+    );
     assert_eq!(state.panel.entries().len(), 1);
     assert_eq!(
         state.panel.entries()[0].status,
@@ -3184,7 +3336,7 @@ fn in_flight_read_makes_recovered_open_busy_and_cleans_materialized_resources()
             .accept_dialog(&request, Ok(Some(vec![target])))
             .is_some()
     );
-    assert!(state.session().is_loading());
+    assert!(state.session().is_some_and(ReadonlySession::is_loading));
 
     let completion = job.run();
     let restored = match completion.result {
@@ -3194,9 +3346,15 @@ fn in_flight_read_makes_recovered_open_busy_and_cleans_materialized_resources()
     assert_eq!(regular_file_count(root.path())?, 1);
     let result = state
         .session_mut()
+        .ok_or("missing session")?
         .open_recovered_with(restored, |_| Ok::<(), ()>(()));
     assert!(matches!(result, Err(RecoveredOpenError::Busy)));
-    assert!(state.session().document().is_none());
+    assert!(
+        state
+            .session()
+            .and_then(|session| session.document())
+            .is_none()
+    );
     assert_eq!(
         regular_file_count(root.path())?,
         0,
@@ -3249,13 +3407,22 @@ fn adopted_recovered_resources_survive_restore() -> Result<(), Box<dyn Error>> {
         RecoveryPanelStep::Recovered(restored) => restored,
         _ => return Err("恢复完成应返回已恢复文档".into()),
     };
-    state.session_mut().configure_temp_root(Some(root.clone()));
+    state
+        .session_mut()
+        .ok_or("missing session")?
+        .configure_temp_root(Some(root.clone()));
     let (open, _) = state
         .session_mut()
+        .ok_or("missing session")?
         .open_recovered_with(restored, |_| Ok::<(), ()>(()))
         .map_err(|error| format!("恢复文档应采纳：{error:?}"))?;
     assert_eq!(open.resources, 1);
-    assert!(state.session().document().is_some());
+    assert!(
+        state
+            .session()
+            .and_then(|session| session.document())
+            .is_some()
+    );
     assert_eq!(regular_file_count(root.path())?, 1, "采纳后材料必须保留");
     Ok(())
 }
@@ -3619,9 +3786,19 @@ fn chooser_routes_supported_image_extensions_to_preview_without_opening_a_docume
     }
     assert!(state.take_focus_return());
     assert!(state.feedback_key().is_none());
-    assert!(!state.session().is_loading());
-    assert!(state.session().pending_phase().is_none());
-    assert!(state.session().document().is_none());
+    assert!(!state.session().is_some_and(ReadonlySession::is_loading));
+    assert!(
+        state
+            .session()
+            .and_then(ReadonlySession::pending_phase)
+            .is_none()
+    );
+    assert!(
+        state
+            .session()
+            .and_then(|session| session.document())
+            .is_none()
+    );
     Ok(())
 }
 
@@ -3642,7 +3819,11 @@ fn chooser_keeps_markdown_on_the_readonly_document_path() -> Result<(), Box<dyn 
     assert!(next.is_none());
     assert!(prepared.is_some());
     assert_eq!(
-        state.session().document().ok_or("missing doc")?.path(),
+        state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("missing doc")?
+            .path(),
         Path::new("notes.md")
     );
     Ok(())
@@ -3657,8 +3838,13 @@ fn chooser_reports_disabled_preview_and_cancels_the_pending_open() -> Result<(),
     assert!(matches!(outcome, super::DialogOutcome::Rejected));
     assert_eq!(state.feedback_key(), Some("open_error.preview_blocked"));
     assert!(state.take_focus_return());
-    assert!(!state.session().is_loading());
-    assert!(state.session().pending_phase().is_none());
+    assert!(!state.session().is_some_and(ReadonlySession::is_loading));
+    assert!(
+        state
+            .session()
+            .and_then(ReadonlySession::pending_phase)
+            .is_none()
+    );
     Ok(())
 }
 
@@ -3696,7 +3882,7 @@ fn chooser_multiple_image_selection_keeps_the_selection_count_error() -> Result<
     assert!(matches!(outcome, super::DialogOutcome::Rejected));
     assert_eq!(state.feedback_key(), Some("open_error.selection"));
     assert!(state.take_focus_return());
-    assert!(!state.session().is_loading());
+    assert!(!state.session().is_some_and(ReadonlySession::is_loading));
     Ok(())
 }
 
@@ -3708,5 +3894,21 @@ fn preview_scroll_maps_pixels_and_lines_to_pan_delta() -> Result<(), Box<dyn Err
     assert_eq!((x, y), (12.0, -34.0));
     let (x, y) = super::preview_scroll_delta(ScrollDelta::Lines(point(1.0, -2.0)));
     assert_eq!((x, y), (20.0, -40.0));
+    Ok(())
+}
+
+#[test]
+fn coordinator_addresses_its_session_by_owner_identity() -> Result<(), Box<dyn Error>> {
+    let state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let owner = state.owner();
+    // 单标签阶段也必须经身份寻址，而不是读协调器的单字段。
+    let session: Option<&crate::document::ReadonlySession> = state.session();
+    assert!(session.is_some(), "本标签应有可寻址会话");
+    assert!(state.session_at(owner).is_some());
+    let foreign = SessionOwner::new(owner.window(), TabId::from_value(owner.tab().value() + 1));
+    assert!(
+        state.session_at(foreign).is_none(),
+        "外来标签不得借到本窗口会话"
+    );
     Ok(())
 }

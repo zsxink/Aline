@@ -626,12 +626,12 @@ impl NativeDocumentWindow {
             probe.initial_mode = self
                 .state
                 .session()
-                .document()
+                .and_then(|session| session.document())
                 .map_or(EditorMode::Visual, |document| document.core().mode());
             probe.revision_before = self
                 .state
                 .session()
-                .document()
+                .and_then(|session| session.document())
                 .map(|document| document.core().version().revision().value())
                 .unwrap_or(0);
             probe.on_read_finished(background, reader_index, adopt, applied);
@@ -665,7 +665,7 @@ impl NativeDocumentWindow {
         let Some(case) = probe.cases.get(probe.index).cloned() else {
             return;
         };
-        let Some(document) = self.state.session().document() else {
+        let Some(document) = self.state.session().and_then(|session| session.document()) else {
             probe.error(format!("{}: 关闭前无文档", case.name));
             return;
         };

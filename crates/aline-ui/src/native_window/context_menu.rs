@@ -245,7 +245,11 @@ impl NativeDocumentWindow {
         if self.insert_dialog.is_some() || self.find_contains_focus(window, cx) {
             return;
         }
-        let Some(document) = self.state.session_mut().document_mut() else {
+        let Some(document) = self
+            .state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+        else {
             return;
         };
         if matches!(target, ContextTarget::Text) && !document.is_editable() {
@@ -298,10 +302,14 @@ impl NativeDocumentWindow {
         let Some(menu) = self.context_menu.as_ref() else {
             return false;
         };
-        let stale = self.state.session().document().is_none_or(|document| {
-            &menu.document != document.core().document_id()
-                || menu.version != document.core().version()
-        });
+        let stale = self
+            .state
+            .session()
+            .and_then(|session| session.document())
+            .is_none_or(|document| {
+                &menu.document != document.core().document_id()
+                    || menu.version != document.core().version()
+            });
         if stale {
             self.context_menu = None;
         }
@@ -323,7 +331,10 @@ impl NativeDocumentWindow {
 
     fn visible_context_menu(&self) -> Option<&ContextMenu> {
         let menu = self.context_menu.as_ref()?;
-        let document = self.state.session().document()?;
+        let document = self
+            .state
+            .session()
+            .and_then(|session| session.document())?;
         if &menu.document != document.core().document_id()
             || menu.version != document.core().version()
         {
@@ -508,10 +519,14 @@ impl NativeDocumentWindow {
             }
             ContextCommand::Diagram(command) => {
                 if let ContextTarget::Diagram(key) = menu.target
-                    && self.state.session().document().is_some_and(|document| {
-                        document.core().document_id() == &menu.document
-                            && document.core().version() == menu.version
-                    })
+                    && self
+                        .state
+                        .session()
+                        .and_then(|session| session.document())
+                        .is_some_and(|document| {
+                            document.core().document_id() == &menu.document
+                                && document.core().version() == menu.version
+                        })
                 {
                     self.run_diagram_command(command, Some(key), window, cx);
                 }
@@ -533,13 +548,18 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(directory) = self.state.session().document().map(|document| {
-            document
-                .path()
-                .parent()
-                .unwrap_or(Path::new(""))
-                .to_path_buf()
-        }) else {
+        let Some(directory) = self
+            .state
+            .session()
+            .and_then(|session| session.document())
+            .map(|document| {
+                document
+                    .path()
+                    .parent()
+                    .unwrap_or(Path::new(""))
+                    .to_path_buf()
+            })
+        else {
             return;
         };
         match action {

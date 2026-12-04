@@ -449,7 +449,7 @@ impl NativeDocumentWindow {
         }
         self.asset_preview.queued = None;
         let capability = capability(renderer);
-        let Some(document) = self.state.session().document() else {
+        let Some(document) = self.state.session().and_then(|session| session.document()) else {
             return;
         };
         let ticket = if capability == CapabilityId::MERMAID {
@@ -537,7 +537,10 @@ impl NativeDocumentWindow {
     }
 
     pub(super) fn current_asset_context(&self) -> Option<PreviewContext> {
-        let document = self.state.session().document()?;
+        let document = self
+            .state
+            .session()
+            .and_then(|session| session.document())?;
         PreviewContext::current(
             document,
             self.plugins.asset_generation(),
@@ -558,7 +561,7 @@ impl NativeDocumentWindow {
     }
 
     fn accept_asset_ticket(&self, expected: &PreviewContext, ticket: &PluginTaskKey) -> bool {
-        let Some(document) = self.state.session().document() else {
+        let Some(document) = self.state.session().and_then(|session| session.document()) else {
             return false;
         };
         let current = self.current_asset_context();

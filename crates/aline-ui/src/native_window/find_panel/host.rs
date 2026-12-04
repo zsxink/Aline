@@ -30,7 +30,7 @@ impl NativeDocumentWindow {
         let composing = self
             .state
             .session()
-            .document()
+            .and_then(|session| session.document())
             .is_some_and(|doc| doc.core().composition().is_some());
         if composing {
             self.state.feedback = Some("document.composition_pending");
@@ -127,7 +127,10 @@ impl NativeDocumentWindow {
         let Some((panel, _)) = &self.find_panel else {
             return;
         };
-        let document = self.state.session_mut().document_mut();
+        let document = self
+            .state
+            .session_mut()
+            .and_then(|session| session.document_mut());
         let editable = document
             .as_ref()
             .is_some_and(|document| document.is_editable());
@@ -146,7 +149,7 @@ impl NativeDocumentWindow {
         let document = self
             .state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or(DocError::ClosedTarget)?;
         if document.core().composition().is_some() {
             return Err(DocError::CompositionActive);
@@ -210,7 +213,7 @@ impl NativeDocumentWindow {
         let document = self
             .state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or(DocError::ClosedTarget)?;
         if !document.is_editable() {
             return Err(DocError::ReadOnly);
@@ -265,7 +268,7 @@ impl NativeDocumentWindow {
         let document = self
             .state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or(DocError::ClosedTarget)?;
         let latest = document.current_snapshot()?;
         work.validate(panel, document, &latest, cx)?;

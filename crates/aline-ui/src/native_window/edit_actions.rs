@@ -154,7 +154,7 @@ impl NativeDocumentWindow {
         self.protected_source_location = self
             .state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .and_then(|document| ProtectedSourceLocation::capture(document, &error));
         self.state.feedback = Some(edit_error_key(error));
     }
@@ -169,7 +169,7 @@ impl NativeDocumentWindow {
         let result = self
             .state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or(DocError::ClosedTarget)
             .and_then(|document| location.apply(document));
         match result {
@@ -179,7 +179,8 @@ impl NativeDocumentWindow {
                 self.source_input_site = None;
                 self.visual_input_restore = None;
                 self.update_menu(cx);
-                if let Some(document) = self.state.session().document() {
+                if let Some(document) = self.state.session().and_then(|session| session.document())
+                {
                     if let Some(evidence) = &self.evidence {
                         evidence
                             .borrow_mut()
@@ -222,23 +223,42 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let before = self.state.session().document().map(|doc| doc.core().mode());
+        let before = self
+            .state
+            .session()
+            .and_then(|session| session.document())
+            .map(|doc| doc.core().mode());
         self.switch_view(mode, cx);
         // 模式按钮会暂借焦点；只有真正切换成功后归还正文，不能在组合拒绝时抢焦点。
-        if self.state.session().document().is_some_and(|document| {
-            document.is_editable() && Some(document.core().mode()) != before
-        }) {
+        if self
+            .state
+            .session()
+            .and_then(|session| session.document())
+            .is_some_and(|document| {
+                document.is_editable() && Some(document.core().mode()) != before
+            })
+        {
             self.visual_input_restore = (mode == EditorMode::Visual)
-                .then(|| self.state.session().document().map(VisualInputRestore::new))
+                .then(|| {
+                    self.state
+                        .session()
+                        .and_then(|session| session.document())
+                        .map(VisualInputRestore::new)
+                })
                 .flatten();
             self.restore_visual_input();
             self.focus.focus(window, cx);
         }
-        if self.state.session().document().is_some_and(|document| {
-            document.is_editable()
-                && Some(document.core().mode()) != before
-                && !document.is_parse_current()
-        }) {
+        if self
+            .state
+            .session()
+            .and_then(|session| session.document())
+            .is_some_and(|document| {
+                document.is_editable()
+                    && Some(document.core().mode()) != before
+                    && !document.is_parse_current()
+            })
+        {
             self.refresh_after_edit(window, cx);
         }
     }
@@ -247,7 +267,11 @@ impl NativeDocumentWindow {
         let Some(restore) = self.visual_input_restore.take() else {
             return;
         };
-        let Some(document) = self.state.session_mut().document_mut() else {
+        let Some(document) = self
+            .state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+        else {
             return;
         };
         if !restore.matches(document) {
@@ -307,7 +331,11 @@ impl NativeDocumentWindow {
         if paths.is_empty() {
             return;
         }
-        let Some(document) = self.state.session_mut().document_mut() else {
+        let Some(document) = self
+            .state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+        else {
             return;
         };
         if let Some(notice) = drop_refusal(document) {
@@ -332,7 +360,11 @@ impl NativeDocumentWindow {
         cx.spawn_in(window, async move |weak, cx| {
             let batch = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                let Some(document) = this.state.session_mut().document_mut() else {
+                let Some(document) = this
+                    .state
+                    .session_mut()
+                    .and_then(|session| session.document_mut())
+                else {
                     return;
                 };
                 if !document
@@ -397,7 +429,8 @@ impl NativeDocumentWindow {
                 this.parse_task = None;
                 if let Some((reader, generation)) = prepared {
                     this.restore_visual_input();
-                    if let Some(document) = this.state.session().document()
+                    if let Some(document) =
+                        this.state.session().and_then(|session| session.document())
                         && let Err(error) = reader
                             .scroll_to_source(document, document.core().current_selection().head())
                     {
@@ -459,7 +492,10 @@ impl NativeOpenCoordinator {
         read_clipboard: impl FnOnce(TextBudget) -> Result<ClipboardPaste, DocError>,
         now_millis: u64,
     ) -> Result<EditEffect, DocError> {
-        let document = self.session.document_mut().ok_or(DocError::ClosedTarget)?;
+        let document = self
+            .session_mut()
+            .and_then(|session| session.document_mut())
+            .ok_or(DocError::ClosedTarget)?;
         let budget = document.text_budget();
         let mut clipboard = None;
         let mut image_notice = None;
@@ -546,7 +582,11 @@ impl NativeOpenCoordinator {
     }
 
     fn queue_refresh(&mut self) -> Result<Option<ParseRefreshJob>, DocError> {
-        self.queued_refresh = Some(self.session.begin_parse_refresh()?);
+        let job = self
+            .session_mut()
+            .ok_or(DocError::ClosedTarget)?
+            .begin_parse_refresh()?;
+        self.queued_refresh = Some(job);
         Ok(self.take_next_refresh())
     }
 
@@ -565,14 +605,17 @@ impl NativeOpenCoordinator {
         prepare: impl FnOnce(&ReadonlyDocument, &Parsed) -> Result<T, LayoutError>,
     ) -> (Option<ParseRefreshJob>, Option<T>) {
         self.refreshing = false;
-        let prepared = match self.session.accept_parse_refresh_with(completion, prepare) {
-            Ok((ParseRefreshDisposition::Applied, prepared)) => prepared,
-            Ok((ParseRefreshDisposition::Failed(_), _)) => {
+        let outcome = self
+            .session_mut()
+            .map(|session| session.accept_parse_refresh_with(completion, prepare));
+        let prepared = match outcome {
+            Some(Ok((ParseRefreshDisposition::Applied, prepared))) => prepared,
+            Some(Ok((ParseRefreshDisposition::Failed(_), _))) => {
                 self.feedback = Some("document.refresh_failed");
                 None
             }
-            Ok(_) => None,
-            Err(error) => {
+            Some(Ok(_)) | None => None,
+            Some(Err(error)) => {
                 self.feedback = Some(layout_error_key(error));
                 None
             }
@@ -882,7 +925,7 @@ mod tests {
         assert_eq!(applied, Some(()));
         state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or("missing document")?
             .switch_mode(EditorMode::Source)?;
         Ok(state)
@@ -932,13 +975,16 @@ mod tests {
         temp_root: crate::document::TempRoot,
     ) -> Result<NativeOpenCoordinator, Box<dyn Error>> {
         let mut state = NativeOpenCoordinator::for_test(open_limits());
-        state.session_mut().configure_temp_root(Some(temp_root));
+        state
+            .session_mut()
+            .ok_or("missing session")?
+            .configure_temp_root(Some(temp_root));
         let job = open_job(&mut state)?;
         let (_, applied) = state.read_finished(job.read_with(&Files(b"x\n")), false, |_| Ok(()));
         assert_eq!(applied, Some(()));
         state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or("missing document")?
             .switch_mode(EditorMode::Source)?;
         Ok(state)
@@ -975,7 +1021,10 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         const RAW: &str = "前\n\n[toc]\n\n尾";
         let mut state = open(RAW.as_bytes(), true)?;
-        let document = state.session_mut().document_mut().ok_or("应存在文档")?;
+        let document = state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+            .ok_or("应存在文档")?;
         document.switch_mode(EditorMode::Visual)?;
         let identity = document.input_identity()?;
         document.edit_core()?.select_all(&identity)?;
@@ -989,7 +1038,10 @@ mod tests {
             )
             .err()
             .ok_or("跨块粘贴应受保护")?;
-        let document = state.session_mut().document_mut().ok_or("应存在文档")?;
+        let document = state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+            .ok_or("应存在文档")?;
         let target = ProtectedSourceLocation::capture(document, &error).ok_or("应提供定位")?;
         assert_eq!(document.core().mode(), EditorMode::Visual);
         assert_eq!(document.core().current_selection(), selection);
@@ -1014,7 +1066,10 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         const RAW: &str = "前\n\n[toc]\n\n尾";
         let mut state = open(RAW.as_bytes(), true)?;
-        let document = state.session_mut().document_mut().ok_or("应存在文档")?;
+        let document = state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+            .ok_or("应存在文档")?;
         document.switch_mode(EditorMode::Visual)?;
         let identity = document.input_identity()?;
         let current = document.current_snapshot()?;
@@ -1034,7 +1089,10 @@ mod tests {
             )
             .err()
             .ok_or("跨块粘贴应受保护")?;
-        let document = state.session_mut().document_mut().ok_or("应存在文档")?;
+        let document = state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+            .ok_or("应存在文档")?;
         let target = ProtectedSourceLocation::capture(document, &error).ok_or("应提供定位")?;
         assert_eq!(document.core().current_selection(), selection);
         assert_eq!(document.core().buffer_text()?, RAW);
@@ -1060,8 +1118,14 @@ mod tests {
     {
         let mut original = open(b"[toc]\n\nword", true)?;
         let mut foreign = open(b"[toc]\n\nword", true)?;
-        let first = original.session.document_mut().ok_or("应存在文档")?;
-        let second = foreign.session.document_mut().ok_or("应存在另一文档")?;
+        let first = original
+            .session_mut()
+            .and_then(|session| session.document_mut())
+            .ok_or("应存在文档")?;
+        let second = foreign
+            .session_mut()
+            .and_then(|session| session.document_mut())
+            .ok_or("应存在另一文档")?;
         first.switch_mode(EditorMode::Visual)?;
         second.switch_mode(EditorMode::Visual)?;
         let error = DocError::Edit(aline_edit::EditRefusal::ProtectedRange {
@@ -1095,7 +1159,7 @@ mod tests {
         )?;
         let document = state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or("missing document")?;
         document.switch_mode(EditorMode::Visual)?;
         let version = document.core().version();
@@ -1114,7 +1178,7 @@ mod tests {
         assert_eq!(applied, Some(()));
         let document = state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or("missing document")?;
         restore.apply(document)?;
         assert!(document.core().has_open_block());
@@ -1139,7 +1203,7 @@ mod tests {
                 let mut state = open(source.as_bytes(), true)?;
                 let document = state
                     .session_mut()
-                    .document_mut()
+                    .and_then(|session| session.document_mut())
                     .ok_or("missing document")?;
                 document.switch_mode(EditorMode::Visual)?;
                 let identity = document.input_identity()?;
@@ -1172,7 +1236,7 @@ mod tests {
                 let reader = reader.ok_or("missing visual reader")?;
                 let document = state
                     .session_mut()
-                    .document_mut()
+                    .and_then(|session| session.document_mut())
                     .ok_or("missing document")?;
                 restore.apply(document)?;
                 let current = document.current_snapshot()?;
@@ -1232,7 +1296,7 @@ mod tests {
         let mut state = open(b"alpha\n\nbeta\n", true)?;
         let document = state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or("missing document")?;
         document.switch_mode(EditorMode::Visual)?;
         let selection_restore = VisualInputRestore::new(document);
@@ -1263,7 +1327,7 @@ mod tests {
         assert_eq!(applied, Some(()));
         let document = state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or("missing document")?;
         assert!(matches!(
             foreign_restore.apply(document),
@@ -1279,7 +1343,7 @@ mod tests {
         let mut state = open(b"---\nt: x\n---\n\nbody\n", true)?;
         let document = state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or("missing document")?;
         document.switch_mode(EditorMode::Visual)?;
         let version = document.core().version();
@@ -1300,7 +1364,7 @@ mod tests {
             let mut state = open(b"alpha\n\nbeta\n", true)?;
             let document = state
                 .session_mut()
-                .document_mut()
+                .and_then(|session| session.document_mut())
                 .ok_or("missing document")?;
             let identity = document.input_identity()?;
             let current = document.current_snapshot()?;
@@ -1331,7 +1395,7 @@ mod tests {
             let mut state = open(b"alpha\n\nbeta\n", true)?;
             let document = state
                 .session_mut()
-                .document_mut()
+                .and_then(|session| session.document_mut())
                 .ok_or("missing document")?;
             document.switch_mode(EditorMode::Visual)?;
             let restore = VisualInputRestore::new(document);
@@ -1355,7 +1419,7 @@ mod tests {
             }
             let document = state
                 .session_mut()
-                .document_mut()
+                .and_then(|session| session.document_mut())
                 .ok_or("missing document")?;
             let before = (
                 document.core().version(),
@@ -1491,7 +1555,10 @@ mod tests {
         assert_eq!(effect.notice, None);
         assert!(effect.clipboard.is_none(), "图片粘贴不回写剪贴板");
 
-        let document = state.session().document().ok_or("missing document")?;
+        let document = state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("missing document")?;
         let text = document.core().buffer_text()?;
         assert!(
             text.starts_with("![pasted](aline-temp:"),
@@ -1522,7 +1589,10 @@ mod tests {
         )?;
         assert!(!effect.refresh);
         assert_eq!(effect.notice, None);
-        let document = state.session().document().ok_or("missing document")?;
+        let document = state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("missing document")?;
         assert_eq!(document.core().buffer_text()?, "x\n");
         assert_eq!(document.core().history_node_count(), 0);
         assert_eq!(resource_file_count(root.path())?, 0, "纯文本粘贴不得落盘");
@@ -1549,7 +1619,10 @@ mod tests {
         )?;
         assert_eq!(effect.notice, Some("document.image_unsupported"));
         assert!(!effect.refresh, "拒绝路径不得触发刷新");
-        let document = state.session().document().ok_or("missing document")?;
+        let document = state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("missing document")?;
         assert_eq!(document.core().buffer_text()?, "x\n");
         assert_eq!(document.core().history_node_count(), 0);
         assert_eq!(resource_file_count(root.path())?, 0, "拒绝路径不得落盘");
@@ -1572,7 +1645,7 @@ mod tests {
 
         let document = state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or("missing document")?;
         let (inserted, notice) = insert_dropped_images(
             document,
@@ -1586,7 +1659,10 @@ mod tests {
             Some("document.image_unsupported"),
             "首个失败必须是文本文件，之后的缺失/目录不覆盖"
         );
-        let document = state.session().document().ok_or("missing document")?;
+        let document = state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("missing document")?;
         let text = document.core().buffer_text()?;
         assert!(
             text.starts_with("![dropped](aline-temp:"),
@@ -1598,7 +1674,7 @@ mod tests {
         let mut state = open_untitled(scratch.temp_root()?)?;
         let document = state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or("missing document")?;
         let (inserted, notice) =
             insert_dropped_images(document, &[scratch.0.join("missing.png")], u64::MAX, 2);
@@ -1608,7 +1684,7 @@ mod tests {
         // 超出调用方上限的文件在读入前被拒。
         let document = state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or("missing document")?;
         let (inserted, notice) = insert_dropped_images(document, &[png_path], 1, 3);
         assert!(!inserted);
@@ -1616,7 +1692,7 @@ mod tests {
         assert_eq!(
             state
                 .session()
-                .document()
+                .and_then(|session| session.document())
                 .ok_or("missing document")?
                 .core()
                 .buffer_text()?,
@@ -1636,7 +1712,7 @@ mod tests {
         std::fs::write(&png_path, sample_png()?)?;
         let document = state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or("missing document")?;
         let core = document.edit_core()?;
         let identity = core.current_input_identity()?;
@@ -1646,7 +1722,10 @@ mod tests {
         let (inserted, notice) = insert_dropped_images(document, &[png_path], u64::MAX, 3);
         assert!(!inserted);
         assert_eq!(notice, Some("document.composition_pending"));
-        let document = state.session().document().ok_or("missing document")?;
+        let document = state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("missing document")?;
         assert_eq!(document.core().buffer_text()?, "xx\n");
         assert!(document.core().composition().is_some());
         assert_eq!(resource_file_count(root.path())?, 0, "拒绝路径不得落盘");
@@ -1679,7 +1758,10 @@ mod tests {
             );
         }
         assert_eq!(reads, 0);
-        let doc = readonly.session.document().ok_or("missing document")?;
+        let doc = readonly
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("missing document")?;
         assert_eq!(doc.core().buffer_text()?, "readonly");
         assert_eq!(doc.core().history_node_count(), 0);
         Ok(())
@@ -1693,7 +1775,7 @@ mod tests {
         assert!(!collapsed.refresh);
         let core = state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or("missing doc")?
             .edit_core()?;
         let snapshot = core.current_snapshot(TextBudget::new(4096))?;
@@ -1714,7 +1796,10 @@ mod tests {
         let cut = state.edit(EditAction::Cut, |_| Ok(ClipboardPaste::None), 3)?;
         assert_eq!(cut.clipboard.as_deref(), Some("🙂"));
         assert!(cut.refresh);
-        let doc = state.session().document().ok_or("missing doc")?;
+        let doc = state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("missing doc")?;
         assert_eq!(doc.core().buffer_text()?, "甲乙");
         assert_eq!(doc.core().undo_depth(), 1);
         assert!(!state.close_document());
@@ -1729,7 +1814,10 @@ mod tests {
                 .edit(EditAction::Undo, |_| Ok(ClipboardPaste::None), 4)?
                 .refresh
         );
-        let doc = state.session().document().ok_or("missing doc")?;
+        let doc = state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("missing doc")?;
         assert_eq!(doc.core().buffer_text()?, "甲🙂乙");
         assert_eq!(doc.core().current_selection(), SelectionSpec::new(7, 3));
         assert!(
@@ -1737,7 +1825,10 @@ mod tests {
                 .edit(EditAction::Redo, |_| Ok(ClipboardPaste::None), 5)?
                 .refresh
         );
-        let doc = state.session().document().ok_or("missing doc")?;
+        let doc = state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("missing doc")?;
         assert_eq!(doc.core().buffer_text()?, "甲乙");
         assert_eq!(doc.core().current_selection(), SelectionSpec::new(3, 3));
         Ok(())
@@ -1748,7 +1839,7 @@ mod tests {
         let mut state = open(b"base", true)?;
         let core = state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or("missing doc")?
             .edit_core()?;
         let identity = core.current_input_identity()?;
@@ -1759,15 +1850,27 @@ mod tests {
         let cut = state.edit(EditAction::Cut, |_| Ok(ClipboardPaste::None), 3)?;
         assert_eq!(cut.clipboard.as_deref(), Some("甲base"));
         assert!(cut.refresh);
-        let core = state.session().document().ok_or("missing doc")?.core();
+        let core = state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("missing doc")?
+            .core();
         assert_eq!(core.buffer_text()?, "");
         assert_eq!(core.undo_depth(), 2);
         state.edit(EditAction::Undo, |_| Ok(ClipboardPaste::None), 4)?;
-        let core = state.session().document().ok_or("missing doc")?.core();
+        let core = state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("missing doc")?
+            .core();
         assert_eq!(core.buffer_text()?, "甲base");
         assert_eq!(core.current_selection(), SelectionSpec::new(0, 7));
         state.edit(EditAction::Undo, |_| Ok(ClipboardPaste::None), 5)?;
-        let core = state.session().document().ok_or("missing doc")?.core();
+        let core = state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("missing doc")?
+            .core();
         assert_eq!(core.buffer_text()?, "base");
         assert_eq!(core.current_selection(), SelectionSpec::new(0, 0));
         assert!(state.close_document());
@@ -1780,7 +1883,7 @@ mod tests {
         let mut state = open(b"before", true)?;
         let document = state
             .session_mut()
-            .document_mut()
+            .and_then(|session| session.document_mut())
             .ok_or("missing document")?;
         let core = document.edit_core()?;
         let identity = core.current_input_identity()?;
@@ -1812,7 +1915,11 @@ mod tests {
             ));
         }
         assert_eq!(reads, 0);
-        let core = state.session().document().ok_or("missing doc")?.core();
+        let core = state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("missing doc")?
+            .core();
         assert!(core.composition().is_some());
         assert_eq!(core.version(), version);
         assert_eq!(core.current_selection(), selection);
@@ -1826,7 +1933,7 @@ mod tests {
         let mut state = open(b"base", true)?;
         let original = state
             .session()
-            .document()
+            .and_then(|session| session.document())
             .ok_or("missing document")?
             .parsed()
             .snapshot()
@@ -1851,14 +1958,20 @@ mod tests {
         let (_, applied) =
             state.refresh_finished(latest.run(), |_, _| Err::<(), _>(LayoutError::Budget));
         assert_eq!(applied, None);
-        let doc = state.session().document().ok_or("missing document")?;
+        let doc = state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("missing document")?;
         assert_eq!(doc.parsed().snapshot().id(), &original);
         assert!(!doc.is_parse_current());
         assert_eq!(doc.core().buffer_text()?, "甲🙂base");
         let retry = state.queue_refresh()?.ok_or("missing retry")?;
         let (_, applied) = state.refresh_finished(retry.run(), |_, _| Ok(()));
         assert_eq!(applied, Some(()));
-        let doc = state.session().document().ok_or("missing document")?;
+        let doc = state
+            .session()
+            .and_then(|session| session.document())
+            .ok_or("missing document")?;
         assert!(doc.is_parse_current());
         assert_ne!(doc.parsed().snapshot().id(), &original);
         Ok(())
@@ -1879,7 +1992,12 @@ mod tests {
         assert!(next.is_none());
         assert!(applied.is_none());
         assert!(!prepared);
-        assert!(state.session().document().is_none());
+        assert!(
+            state
+                .session()
+                .and_then(|session| session.document())
+                .is_none()
+        );
         Ok(())
     }
 }

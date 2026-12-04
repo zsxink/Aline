@@ -168,7 +168,7 @@ impl NativeDocumentWindow {
             let document = self
                 .state
                 .session_mut()
-                .document_mut()
+                .and_then(|session| session.document_mut())
                 .ok_or(DocError::ClosedTarget)?;
             let core = document.edit_core()?;
             core.prepare_command(|parsed, selection, context, budget| {
@@ -205,7 +205,7 @@ impl NativeDocumentWindow {
             ("tab", true) => BlockCommand::OutdentList,
             _ => return false,
         };
-        let Some(document) = self.state.session().document() else {
+        let Some(document) = self.state.session().and_then(|session| session.document()) else {
             return false;
         };
         if !document.is_editable()
@@ -221,7 +221,7 @@ impl NativeDocumentWindow {
         if !self
             .state
             .session()
-            .document()
+            .and_then(|session| session.document())
             .is_some_and(may_have_list_command)
         {
             return false;
@@ -245,7 +245,7 @@ impl NativeDocumentWindow {
             let document = self
                 .state
                 .session_mut()
-                .document_mut()
+                .and_then(|session| session.document_mut())
                 .ok_or(DocError::ClosedTarget)?;
             let budget = document.text_budget();
             let command =
@@ -392,7 +392,7 @@ impl NativeDocumentWindow {
             let document = self
                 .state
                 .session_mut()
-                .document_mut()
+                .and_then(|session| session.document_mut())
                 .ok_or(DocError::ClosedTarget)?;
             if preview.command.document_id() != document.core().document_id() {
                 return Err(DocError::StaleResult);
@@ -431,7 +431,7 @@ impl NativeDocumentWindow {
                     self.visual_input_restore = self
                         .state
                         .session()
-                        .document()
+                        .and_then(|session| session.document())
                         .filter(|doc| doc.core().mode() == crate::EditorMode::Visual)
                         .map(super::edit_actions::VisualInputRestore::new);
                     self.refresh_after_edit(window, cx);

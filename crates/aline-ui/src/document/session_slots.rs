@@ -35,6 +35,13 @@ impl MarkdownSessions {
         Self { slots: Vec::new() }
     }
 
+    /// 用一个已建立的会话构造集合；身份唯一，不可能失败。
+    pub(crate) fn from_single(owner: SessionOwner, session: ReadonlySession) -> Self {
+        Self {
+            slots: vec![MarkdownSlot { owner, session }],
+        }
+    }
+
     /// 插入一个会话；同一身份已存在时拒绝且不改动现有会话。
     pub(crate) fn insert(
         &mut self,
@@ -418,6 +425,20 @@ mod tests {
             Some(RecoveryStart::Retire(_)) => Err("准备结果不应直接退役".into()),
             None => Err("准备结果应被当前会话采纳".into()),
         }
+    }
+
+    #[test]
+    fn single_session_construction_keeps_the_owner_addressable() -> Result<(), Box<dyn Error>> {
+        let address = owner(3, 7);
+        let sessions =
+            MarkdownSessions::from_single(address, ReadonlySession::new(editable_limits()));
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions.session(address).is_some());
+        assert!(
+            sessions.session(owner(3, 8)).is_none(),
+            "其它身份不得借到该会话"
+        );
+        Ok(())
     }
 
     #[test]

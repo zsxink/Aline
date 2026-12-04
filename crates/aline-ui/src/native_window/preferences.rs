@@ -238,7 +238,7 @@ impl NativeDocumentWindow {
             || self
                 .state
                 .session()
-                .document()
+                .and_then(|session| session.document())
                 .is_some_and(|document| document.core().composition().is_some())
             || self
                 .find_panel
@@ -1342,8 +1342,10 @@ impl NativeDocumentWindow {
         }
         let effective = self.preferences.settings.effective();
         if effective.images != previous.images {
-            if let Some(settings) = image_settings(&effective.images.directory) {
-                let _ = self.state.session_mut().configure_image_settings(settings);
+            if let Some(settings) = image_settings(&effective.images.directory)
+                && let Some(session) = self.state.session_mut()
+            {
+                let _ = session.configure_image_settings(settings);
             }
             self.refresh_image_directory_field(cx);
         }
@@ -1403,7 +1405,11 @@ impl NativeDocumentWindow {
                 self.note_document_activity(window, cx);
             } else {
                 self.autosave_task = None;
-                if let Some(document) = self.state.session_mut().document_mut() {
+                if let Some(document) = self
+                    .state
+                    .session_mut()
+                    .and_then(|session| session.document_mut())
+                {
                     document.cancel_autosave();
                 }
             }

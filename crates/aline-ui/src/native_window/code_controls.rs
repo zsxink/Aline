@@ -258,7 +258,7 @@ impl NativeDocumentWindow {
         if !self
             .state
             .session()
-            .document()
+            .and_then(|session| session.document())
             .is_some_and(|doc| target.matches(doc))
         {
             return;
@@ -301,7 +301,7 @@ impl NativeDocumentWindow {
             || !self
                 .state
                 .session()
-                .document()
+                .and_then(|session| session.document())
                 .is_some_and(|doc| target.matches(doc))
         {
             return;
@@ -390,7 +390,7 @@ impl NativeDocumentWindow {
             let doc = self
                 .state
                 .session_mut()
-                .document_mut()
+                .and_then(|session| session.document_mut())
                 .ok_or(DocError::ClosedTarget)?;
             if !menu.target.matches(doc) {
                 return Err(DocError::StaleResult);
@@ -419,7 +419,11 @@ impl NativeDocumentWindow {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let menu = self.code_language_menu.as_ref()?;
-        if !menu.target.matches(self.state.session().document()?) {
+        if !menu.target.matches(
+            self.state
+                .session()
+                .and_then(|session| session.document())?,
+        ) {
             return None;
         }
         let query = menu.search.read(cx).committed();
