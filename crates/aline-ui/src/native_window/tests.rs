@@ -44,6 +44,29 @@ impl<'a> ReadonlyFileAccess for Files<'a> {
 }
 
 #[test]
+fn appearance_mode_maps_to_the_native_window_appearance() {
+    use aline_app_core::AppearanceMode;
+    use gpui::WindowAppearance;
+
+    assert_eq!(
+        super::platform_appearance(AppearanceMode::FollowSystem),
+        None
+    );
+    assert_eq!(
+        super::platform_appearance(AppearanceMode::Light),
+        Some(WindowAppearance::Light)
+    );
+    assert_eq!(
+        super::platform_appearance(AppearanceMode::Sepia),
+        Some(WindowAppearance::Light)
+    );
+    assert_eq!(
+        super::platform_appearance(AppearanceMode::Dark),
+        Some(WindowAppearance::Dark)
+    );
+}
+
+#[test]
 fn follow_system_content_mode_resolves_only_light_and_dark() {
     use aline_app_core::AppearanceMode;
     use gpui::WindowAppearance;

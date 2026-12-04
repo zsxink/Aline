@@ -152,6 +152,23 @@ impl Preferences {
         fallback.into_iter().chain(notices)
     }
 
+    /// 采纳另一窗口已发布的新代次；相等或更旧的代次不覆盖本窗。
+    ///
+    /// 只推进代次与启动诊断，设置本体仍由 `publish_preferences` 写入，
+    /// 使其它窗口的发布与本窗发布走同一条差异应用路径。不触碰文档会话。
+    pub(super) fn adopt_published(
+        &mut self,
+        generation: u64,
+        startup_issues: Vec<SettingsIssue>,
+    ) -> bool {
+        if generation <= self.generation {
+            return false;
+        }
+        self.generation = generation;
+        self.startup_issues = startup_issues;
+        true
+    }
+
     pub(super) fn writing(&self) -> bool {
         self.task.is_some()
     }
@@ -1188,6 +1205,39 @@ impl NativeDocumentWindow {
             .update(cx, |field, cx| field.set_value(directory.into(), cx));
     }
 
+    /// 采纳应用级所有者已由其它窗口发布的设置；本窗没有更新时不动。
+    ///
+    /// 设置本体经 `publish_preferences`，与本窗保存成功后的应用路径一致。
+    /// 不触碰任何文档会话，因此输入、选区与撤销历史保持不变。
+    pub(super) fn adopt_published_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.preferences.writing() {
+            return false;
+        }
+        let (candidate, issues, generation) = cx.global::<SettingsGlobal>().with(|owner| {
+            (
+                owner.settings().clone(),
+                owner.issues().to_vec(),
+                owner.generation(),
+            )
+        });
+        if generation <= self.preferences.generation {
+            return false;
+        }
+        let Some(copy) = self.settings_copy_for(&candidate) else {
+            return false;
+        };
+        if !self.preferences.adopt_published(generation, issues) {
+            return false;
+        }
+        self.publish_preferences(candidate, copy, window, cx);
+        self.update_menu(cx);
+        true
+    }
+
     pub(super) fn save_preferences(
         &mut self,
         candidate: Settings,
@@ -1249,6 +1299,9 @@ impl NativeDocumentWindow {
                                 if is_settings_write_feedback(this.state.feedback) {
                                     this.state.feedback = None;
                                 }
+                                // 其它窗口在下一帧按代次采纳同一份设置；
+                                // 原本静止的窗口也由此拿到重绘机会。
+                                cx.refresh_windows();
                             }
                             other => {
                                 let key = settings_failure_key(&other);
@@ -1372,6 +1425,10 @@ impl NativeDocumentWindow {
             self.refresh_source_threshold_field(cx);
         }
         let effective = self.preferences.settings.effective();
+        if effective.appearance.mode != previous.appearance.mode {
+            // 原生外观是应用级的：任一窗口发布即影响本进程所有原生窗口。
+            cx.set_window_appearance(super::platform_appearance(effective.appearance.mode));
+        }
         if effective.images != previous.images {
             if let Some(settings) = image_settings(&effective.images.directory)
                 && let Some(session) = self.state.session_mut()
@@ -1622,11 +1679,45 @@ impl NativeDocumentWindow {
 
 #[cfg(test)]
 mod tests {
-    use aline_app_core::{HighlightModeChoice, HighlightThemeChoice};
+    use aline_app_core::{
+        HighlightModeChoice, HighlightThemeChoice, Locale, Settings, SettingsIssue,
+    };
 
     use super::{
-        DeferredChoice, DeferredChoices, SettingsSettle, SettingsStoreError, settings_failure_key,
+        DeferredChoice, DeferredChoices, Preferences, SettingsSettle, SettingsStoreError,
+        settings_failure_key,
     };
+
+    fn preferences(generation: u64, startup_issues: Vec<SettingsIssue>) -> Preferences {
+        Preferences::new(
+            Settings::default(),
+            startup_issues,
+            generation,
+            Locale::ZhCn,
+            false,
+        )
+    }
+
+    #[test]
+    fn a_newer_published_generation_is_adopted_with_its_issues() {
+        let loaded = Settings::load("[general]\nautosave = \"private\"\n");
+        assert_eq!(loaded.issues.len(), 1);
+        let mut preferences = preferences(0, loaded.issues);
+        assert!(preferences.adopt_published(2, Vec::new()));
+        assert_eq!(preferences.generation, 2);
+        assert!(preferences.startup_issues.is_empty());
+    }
+
+    #[test]
+    fn equal_or_older_published_generations_leave_the_window_copy_alone() {
+        let loaded = Settings::load("[general]\nautosave = \"private\"\n");
+        assert_eq!(loaded.issues.len(), 1);
+        let mut preferences = preferences(2, loaded.issues);
+        assert!(!preferences.adopt_published(2, Vec::new()));
+        assert!(!preferences.adopt_published(1, Vec::new()));
+        assert_eq!(preferences.generation, 2);
+        assert_eq!(preferences.startup_issues.len(), 1);
+    }
 
     #[test]
     fn deferred_choices_keep_latest_intent_for_each_field() {

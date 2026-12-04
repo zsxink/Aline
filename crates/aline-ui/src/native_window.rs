@@ -2845,6 +2845,18 @@ fn effective_content_mode(preference: AppearanceMode, native: WindowAppearance) 
     }
 }
 
+/// 已发布外观模式对应的原生窗口外观；随系统返回 `None`，交回平台跟踪。
+///
+/// 应用级设置只有一个所有者，因此原生外观也是应用级的：任一窗口发布
+/// 新值后，所有原生窗口在下一帧按同一外观绘制。
+pub(crate) fn platform_appearance(mode: AppearanceMode) -> Option<WindowAppearance> {
+    match mode {
+        AppearanceMode::FollowSystem => None,
+        AppearanceMode::Light | AppearanceMode::Sepia => Some(WindowAppearance::Light),
+        AppearanceMode::Dark => Some(WindowAppearance::Dark),
+    }
+}
+
 struct NativeDocumentWindow {
     copy: NativeWindowCopy,
     preferences: preferences::Preferences,
@@ -6096,6 +6108,8 @@ impl NativeDocumentWindow {
 
 impl Render for NativeDocumentWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 其它窗口发布设置后由应用级代次唤醒；在布局前应用，首帧即用新文案。
+        self.adopt_published_settings(window, cx);
         self.synchronize_appearance(window, cx);
         self.check_diagram_output();
         let colors = self.appearance.field_colors();

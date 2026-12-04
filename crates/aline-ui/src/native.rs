@@ -4,7 +4,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-use aline_app_core::{AppearanceMode, LanguagePreference, Locale, SettingsIssue, Translator};
+use aline_app_core::{LanguagePreference, Locale, SettingsIssue, Translator};
 use gpui::{App, Application, Platform, QuitMode};
 
 use crate::application::recovery_owner::{RecoveryGlobal, RecoveryOwner};
@@ -58,13 +58,11 @@ pub(super) fn run(
         .with_assets(media_assets.clone())
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
-            use gpui::WindowAppearance::{Dark, Light};
             cx.set_global(media_assets);
-            cx.set_window_appearance(match settings.appearance.mode {
-                AppearanceMode::FollowSystem => None,
-                AppearanceMode::Light | AppearanceMode::Sepia => Some(Light),
-                AppearanceMode::Dark => Some(Dark),
-            });
+            // 原生外观与内容模式同源：启动时按已发布设置，之后每次发布重设。
+            cx.set_window_appearance(crate::native_window::platform_appearance(
+                settings.appearance.mode,
+            ));
             // 设置发布由应用级所有者统一裁决；窗口只提交候选并展示结算结果。
             cx.set_global(SettingsGlobal::new(settings_owner));
             // 恢复扫描与认领同样跨窗口共享；首个窗口发起扫描，其余窗口采纳结果。
