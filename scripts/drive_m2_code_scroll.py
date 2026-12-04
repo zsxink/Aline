@@ -51,15 +51,16 @@ def code_regions(image, scale):
                        for x in range(left + round(20 * scale), content_right))]
     if not ink_rows:
         raise DriverError("代码区域内没有可见文字")
-    # 首个文字带是语言标签，不作为滚轮命中点；正文代码位于其下。
+    # 语言标签只在指针悬停时出现，未悬停时首个文字带就是首行代码；两种情形
+    # 都必须有至少两行代码，命中点统一取第二行（悬停时它是首行代码）。
     bands = []
     for y in ink_rows:
         if not bands or y - bands[-1][-1] > round(5 * scale):
             bands.append([y])
         else:
             bands[-1].append(y)
-    if len(bands) < 3:
-        raise DriverError("夹具必须提供语言标签与至少两行代码")
+    if len(bands) < 2:
+        raise DriverError("夹具必须提供至少两行代码")
     text_top, text_bottom = bands[1][0], bands[-1][-1] + 1
     return {
         "content": (content_left, text_top, content_right, text_bottom),

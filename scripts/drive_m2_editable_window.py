@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """M2 可编辑真实窗口取证驱动：打开→块编辑→直接文本插入/退格→中文 IME 组合
-（确认/取消）→撤销/重做→选区/复制/粘贴→代码块横向滚动→模式往返→查找→
+（确认/取消）→撤销/重做→选区/复制/粘贴→模式往返→查找→
 回到基线→关闭文档→关闭窗口。关闭后按采样表核对块内删除后块保持打开、后续
 按键进入待定输入（修复前同位置为 `open_block=false`）。
 
@@ -46,10 +46,6 @@ SHIFT_LEFT_KEY = "shift+Left"
 OPEN_BUTTON_LABEL = "打开 Markdown 文档…"
 CONTENT_TOP = 70.0
 CONTENT_BOTTOM = 630.0
-# 代码块滚动容器（两行代码的可滚动区）在 960×672 窗口中的命中点：
-# 容器上沿约在画面 y=493.5，高度 42，取中点保证指针落在容器内。
-CODE_BLOCK_X = 440.0
-CODE_BLOCK_Y = 514.0
 SCROLL_INJECTOR_SOURCE = ROOT / "scripts" / "inject_scroll_wheel.swift"
 KEY_INJECTOR_SOURCE = ROOT / "scripts" / "inject_key.swift"
 LIST_WINDOWS_SOURCE = ROOT / "scripts" / "list_windows.swift"
@@ -700,34 +696,9 @@ def run(driver, fixture):
     time.sleep(0.4)
     driver.snapshot()
 
-    # 段 E：代码块横向滚动。打开态按块源码折行渲染，没有横向位移；先按
-    # Escape 离开块让代码块回到可视渲染（nowrap + overflow_x_scroll），
-    # 再在代码块容器内向右、向左注入系统级像素滚轮事件，并跨截图做像素差对照。
-    driver.call(["click", "--x", str(CODE_BLOCK_X), "--y", str(CODE_BLOCK_Y)],
-                "点击代码块长行打开块")
-    time.sleep(0.6)
-    driver.call(["press-key", "--key", "Escape"], "离开块恢复代码块可视渲染")
-    time.sleep(0.8)
-    driver.snapshot()
-    before = f"step-{driver.serial:03d}.png"
-    driver.inject_scroll_wheel(CODE_BLOCK_X, CODE_BLOCK_Y, -300, 0, "代码块向右滚动")
-    time.sleep(0.8)
-    driver.snapshot()
-    scrolled = f"step-{driver.serial:03d}.png"
-    driver.inject_scroll_wheel(CODE_BLOCK_X, CODE_BLOCK_Y, 300, 0, "代码块向左滚动")
-    time.sleep(0.8)
-    driver.snapshot()
-    restored = f"step-{driver.serial:03d}.png"
-    write_json(driver.evidence / "scroll-proof.json", {
-        "before": before,
-        "after_right": scrolled,
-        "after_left": restored,
-        "diff_before_after_right": driver.pixel_diff(before, scrolled),
-        "diff_after_right_after_left": driver.pixel_diff(scrolled, restored),
-        "diff_before_after_left": driver.pixel_diff(before, restored),
-        "input_path": "scripts/inject_scroll_wheel.swift (系统事件流像素滚轮)",
-        "code_block_point": [CODE_BLOCK_X, CODE_BLOCK_Y],
-    })
+    # 代码块横向滚动不在此处取证：本流程在段 D 之后正文已滚离代码块，固定
+    # 画面坐标会落到别的元素上（历史记录的三张截图差恒为 0）。横向滚动、行号
+    # 固定与滚后命中由专用驱动 `drive_m2_code_scroll.py` 从像素定位后取证。
 
     # 段 F：两模式往返。
     snapshot = driver.snapshot()

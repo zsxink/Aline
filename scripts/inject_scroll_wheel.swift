@@ -21,6 +21,16 @@ guard args.count == 5,
 }
 CGWarpMouseCursorPosition(CGPoint(x: x, y: y))
 usleep(120_000)
+// gpui 按自己收到的鼠标移动事件维护指针位置并据此做命中测试；只移动硬件
+// 光标不产生 mouseMoved，滚轮会落到旧位置上（实测代码块因此完全不动）。
+// 先补一个被移事件，让命中点与随后滚轮的投递点一致。
+if let move = CGEvent(mouseEventSource: nil,
+                      mouseType: .mouseMoved,
+                      mouseCursorPosition: CGPoint(x: x, y: y),
+                      mouseButton: .left) {
+    move.post(tap: .cghidEventTap)
+}
+usleep(80_000)
 guard let event = CGEvent(scrollWheelEvent2Source: nil,
                           units: .pixel,
                           wheelCount: 2,
