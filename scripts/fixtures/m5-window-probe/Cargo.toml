@@ -1,0 +1,17 @@
+[package]
+name = "m5-window-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+# 只用于 M5 任务 1.2 的实窗能力核对：依赖与工作区锁定的 gpui-pre 0.3.9
+# 字节一致（经 [patch.crates-io] 指向同一 vendor 目录），不构成产品依赖。
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.9", default-features = false }
+gpui_macos = { package = "gpui-pre-macos", version = "=0.3.9", default-features = false, features = ["font-kit"] }
+
+[patch.crates-io]
+gpui-pre = { path = "../../../vendor/gpui-pre-0.3.9" }
+gpui-pre-apple = { path = "../../../vendor/gpui-pre-apple-0.3.9" }
