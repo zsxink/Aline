@@ -83,6 +83,7 @@ name = "aline"
 version = "0.1.0"
 dependencies = [
  "aline-app-core",
+ "aline-source",
  "aline-ui",
  "sys-locale",
 ]

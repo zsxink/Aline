@@ -10,4 +10,5 @@ workspace = true
 [dependencies]
 aline-ui.workspace = true
 aline-app-core.workspace = true
+aline-source.workspace = true
 sys_locale.workspace = true
