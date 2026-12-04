@@ -16,7 +16,6 @@ from __future__ import annotations
 import json
 import os
 import platform
-import re
 import shutil
 import signal
 import subprocess
@@ -250,17 +249,23 @@ class ProbeCase:
 
 
 def click_close_button(cua, case):
+    # 关闭按钮没有 label/description，按 `query` 过滤会把整棵树滤空；读完整
+    # 元素树并按 `AXCloseButton` 子角色匹配。
     state = cua.json(
         "get_window_state",
         {"pid": case.pid, "window_id": case.window_id, "session": SESSION,
-         "query": "close", "include_screenshot": False, "max_elements": 60},
+         "include_screenshot": False, "tree_format": "elements",
+         "max_elements": 200},
         "读取关闭按钮")
-    tree = state.get("tree_markdown") or ""
-    match = (re.search(r"\[(\d+)\][^\n]*close button", tree, re.IGNORECASE)
-             or re.search(r"\[(\d+)\][^\n]*AXCloseButton", tree, re.IGNORECASE))
-    if not match:
-        raise DriverError("未找到关闭按钮：" + tree[:600])
-    token = f"{state['snapshot_id']}:{match.group(1)}"
+    button = next(
+        (element for element in (state.get("elements") or [])
+         if element.get("subrole") == "AXCloseButton"),
+        None,
+    )
+    if button is None:
+        raise DriverError("未找到关闭按钮：" + json.dumps(
+            (state.get("elements") or [])[:6], ensure_ascii=False)[:600])
+    token = button["element_token"]
     case.note("click_close", token=token)
     cua.call("click", {"pid": case.pid, "window_id": case.window_id,
                        "session": SESSION, "element_token": token},
@@ -685,25 +690,25 @@ def find_finder_window(cua, folder):
 
 
 def element_center(state, needle):
-    """在结构化元素里找含 needle 的行，返回 token 与窗口内截图坐标。
+    """在结构化元素里找含 needle 的行，返回 token 与屏幕坐标中心（点）。
 
-    ``screenshot_frame`` 是窗口截图像素（窗口内坐标系），与 ``get_window_state``
-    返回的 PNG 同一空间；``frame`` 是屏幕坐标。这里取截图坐标，再由窗口
-    在桌面上的原点换算出 ``scope:"desktop"`` 需要的桌面像素。
+    ``frame`` 是屏幕坐标（点），与 ``list_windows`` 的窗口 bounds 同一空间；
+    ``screenshot_frame`` 只在请求窗口截图时出现，不能作为拖放的前提。
+    调用方按 ``scale_factor`` 换算成桌面像素。
     """
     elements = state.get("elements") or []
     for element in elements:
         if needle not in json.dumps(element, ensure_ascii=False):
             continue
-        frame = element.get("screenshot_frame") or {}
+        frame = element.get("frame") or {}
         x = frame.get("x")
         y = frame.get("y")
-        width = frame.get("width")
-        height = frame.get("height")
+        width = frame.get("w")
+        height = frame.get("h")
         if None in (x, y, width, height):
             continue
         return element.get("element_token"), (x + width / 2, y + height / 2)
-    raise DriverError(f"元素 {needle!r} 没有截图坐标："
+    raise DriverError(f"元素 {needle!r} 没有屏幕坐标："
                       f"{json.dumps(elements[:4], ensure_ascii=False)[:600]}")
 
 
@@ -712,20 +717,35 @@ def scenario_file_drop(cua, bundle, temp_root, fixtures, checks):
     facts = {}
     try:
         case.start(cua)
-        probe_window = main_window(cua, case.pid)
-        cua.call("set_window_frame",
-                 {"pid": case.pid, "window_id": probe_window["window_id"],
-                  "x": 900, "y": 160, "width": 520, "height": 352},
-                 "把探针窗口移到右侧")
         run(["open", str(fixtures["drag_folder"])], timeout=60)
         finder_pid, finder_window = find_finder_window(cua, fixtures["drag_folder"])
-        cua.call("set_window_frame",
-                 {"pid": finder_pid, "window_id": finder_window["window_id"],
-                  "x": 80, "y": 160, "width": 640, "height": 420},
-                 "把 Finder 窗口移到左侧")
+        # cua 的 AX 设框对访达窗口返回 unverifiable（实测窗口未移动），改用
+        # Finder 自身的 AppleScript bounds，再用窗口列表读回实际位置。
+        folder_name = fixtures["drag_folder"].name
+        expected = (80, 160, 720, 580)
+        script = (f'tell application "Finder" to set bounds of window '
+                  f'"{folder_name}" to '
+                  f'{{{expected[0]}, {expected[1]}, {expected[2]}, {expected[3]}}}')
+        result = run(["osascript", "-e", script], timeout=30)
+        if result.returncode != 0:
+            raise DriverError("无法摆放 Finder 窗口：" + result.stderr.strip()[:300])
         finder_window = next(
             window for window in app_windows(cua, finder_pid)
             if window.get("window_id") == finder_window["window_id"])
+        finder_bounds = finder_window.get("bounds") or {}
+        if (round(finder_bounds.get("x", 0)), round(finder_bounds.get("y", 0))) != (
+                expected[0], expected[1]):
+            raise DriverError(f"Finder 窗口未按预期摆放：{finder_bounds}")
+        probe_window = main_window(cua, case.pid)
+        probe_x = round(finder_bounds["x"] + finder_bounds["width"] + 40)
+        cua.call("set_window_frame",
+                 {"pid": case.pid, "window_id": probe_window["window_id"],
+                  "x": probe_x, "y": 160, "width": 520, "height": 352},
+                 "把探针窗口移到 Finder 右侧")
+        probe_bounds = main_window(cua, case.pid).get("bounds") or {}
+        if probe_bounds.get("x", 0) < finder_bounds["x"] + finder_bounds["width"]:
+            raise DriverError(
+                f"拖入场景窗口重叠：Finder {finder_bounds}，探针 {probe_bounds}")
         state = cua.json(
             "get_window_state",
             {"pid": finder_pid, "window_id": finder_window["window_id"],
@@ -733,28 +753,34 @@ def scenario_file_drop(cua, bundle, temp_root, fixtures, checks):
              "include_screenshot": False, "tree_format": "elements",
              "max_elements": 400},
             "读取 Finder 夹具图标")
-        token, (local_x, local_y) = element_center(state, fixtures["drag"].name)
+        token, (screen_x, screen_y) = element_center(state, fixtures["drag"].name)
         facts["finder"] = {"pid": finder_pid, "window_id": finder_window["window_id"],
-                           "token": token, "local_point": [local_x, local_y]}
+                           "token": token, "screen_point": [screen_x, screen_y]}
         desktop = cua.json(
             "get_desktop_state",
             {"screenshot_out_file": str(case.directory / "desktop.png"),
              "max_image_dimension": 200},
             "读取桌面坐标空间")
         scale = desktop.get("scale_factor") or 2.0
-        bounds = finder_window.get("bounds") or {}
-        probe_bounds = main_window(cua, case.pid).get("bounds") or {}
-        from_x = bounds["x"] * scale + local_x
-        from_y = bounds["y"] * scale + local_y
+        from_x = screen_x * scale
+        from_y = screen_y * scale
         to_x = (probe_bounds["x"] + probe_bounds["width"] / 2) * scale
         to_y = (probe_bounds["y"] + probe_bounds["height"] / 2) * scale
         facts["drag"] = {"scale": scale, "from": [from_x, from_y],
                          "to": [to_x, to_y]}
         before = len(case.events())
         case.note("drag", **facts["drag"])
-        cua.call("drag", {"scope": "desktop", "from_x": from_x, "from_y": from_y,
-                          "to_x": to_x, "to_y": to_y, "duration_ms": 1200},
-                 "从 Finder 拖入探针窗口")
+        drag_args = {"scope": "desktop", "from_x": from_x, "from_y": from_y,
+                     "to_x": to_x, "to_y": to_y, "duration_ms": 1200}
+        try:
+            cua.call("drag", {**drag_args, "delivery_mode": "background"},
+                     "从 Finder 拖入探针窗口")
+        except DriverError:
+            # 拖放起点位于后台的访达窗口，桌面通道拒绝以免移动用户指针；
+            # 与菜单/快捷键路径一致，改用前台通道重试。
+            case.note("drag_retry", **facts["drag"])
+            cua.call("drag", {**drag_args, "delivery_mode": "foreground"},
+                     "从 Finder 拖入探针窗口（前台重试）")
         drop = case.wait_event(lambda event: event.get("event") == "drop",
                                after=before, timeout=15)
         facts["drop"] = drop
