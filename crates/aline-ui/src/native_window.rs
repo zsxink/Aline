@@ -4206,7 +4206,7 @@ impl NativeDocumentWindow {
         if plugins.code_palette.is_some()
             && self.highlight_work.is_idle()
             && let Some(request) =
-                reader.request_highlight(document, row, plugins.highlight_generation)
+                reader.request_highlight(document, row, top, plugins.highlight_generation)
         {
             self.highlight_work.defer(request, cx);
         }

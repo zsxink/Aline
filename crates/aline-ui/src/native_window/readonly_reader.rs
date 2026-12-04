@@ -1240,9 +1240,16 @@ impl ReaderSurface {
     }
 
     fn top_source(&self, parsed: &Parsed) -> Option<SrcOffset> {
+        self.top_source_from(parsed, self.top_content_row())
+    }
+
+    /// 按已取得的阅读行定位顶部源码。列表项渲染期间 gpui 已持有 `ListState`
+    /// 的内部可变借用，此时不能再经 `top_content_row` 读滚动位置，必须把
+    /// 渲染前算好的行传进来。
+    fn top_source_from(&self, parsed: &Parsed, row: usize) -> Option<SrcOffset> {
         let start = self
             .index
-            .source_range(parsed, self.mode, self.top_content_row())
+            .source_range(parsed, self.mode, row)
             .ok()?
             .byte_range()
             .start;
@@ -1253,6 +1260,7 @@ impl ReaderSurface {
         &self,
         document: &ReadonlyDocument,
         row: usize,
+        top_row: usize,
         generation: u64,
     ) -> Option<HighlightRequest> {
         if !document.is_parse_current() {
@@ -1269,7 +1277,7 @@ impl ReaderSurface {
         let parsed = document.parsed();
         let block_start = parsed.snapshot().src_offset(content.source.start).ok()?;
         let top = self
-            .top_source(parsed)
+            .top_source_from(parsed, top_row)
             .unwrap_or_else(|| block_start.clone());
         if !self.highlights.wants(generation, &block_start, &top) {
             return None;
@@ -3119,6 +3127,42 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(rejected.len(), 2);
         assert!(rejected.iter().all(|(_, source)| source.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn highlight_request_takes_the_top_row_from_the_render_pass()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::editable_input::tests::session;
+        use aline_buffer::HistoryBudget;
+
+        let source = "前言\n\n```rust\nfn main() {}\n```\n";
+        let mut loaded = session(source, HistoryBudget::new(8, 4096), EditorMode::Visual)?;
+        let document = loaded.document_mut().ok_or("没有文档")?;
+        let reader = ReaderSurface::new(document, 1, None, None)?;
+        let count = reader.index.row_count(EditorMode::Visual);
+        let block_row = |wanted: fn(&Block) -> bool| {
+            (0..count).find(|row| {
+                reader
+                    .index
+                    .content_row(*row)
+                    .as_ref()
+                    .is_some_and(|content| wanted(&content.block))
+            })
+        };
+        let code_row =
+            block_row(|block| matches!(block, Block::Code { .. })).ok_or("找不到代码行")?;
+        let text_row =
+            block_row(|block| matches!(block, Block::Text { .. })).ok_or("找不到文字行")?;
+
+        // 顶部行由渲染前算好并显式传入；实现不得在行渲染期间再读列表滚动状态
+        // （gpui 已持有 ListState 内部 RefCell 的可变借用，读取会 panic）。
+        assert!(reader.request_highlight(document, code_row, 0, 1).is_some());
+        assert!(
+            reader
+                .request_highlight(document, text_row, text_row, 1)
+                .is_none()
+        );
         Ok(())
     }
 
