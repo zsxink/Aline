@@ -736,7 +736,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn publish_moves_the_planned_file_and_reports_the_observed_identity()
     -> Result<(), Box<dyn Error>> {
@@ -770,7 +770,40 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn publish_follows_a_symlinked_destination_parent_like_preflight() -> Result<(), Box<dyn Error>>
+    {
+        let workspace = TempWorkspace::create("publish-symlink")?;
+        let real = workspace.join("real");
+        fs::create_dir(&real)?;
+        let link = workspace.join("link");
+        std::os::unix::fs::symlink(&real, &link)?;
+        let source = workspace.join("note.md");
+        write(&source, b"note")?;
+        let destination = link.join("renamed.md");
+        let plan = plan_move(
+            &MoveRequest::new(source.clone(), destination.clone()),
+            workspace.path(),
+            CaseSensitivity::Sensitive,
+            &[],
+            &[],
+        )?;
+        let expected = plan.source_identity();
+
+        match plan.publish() {
+            ExclusiveMoveOutcome::Published(published) => {
+                assert_eq!(published.identity(), expected);
+                assert_eq!(published.destination(), destination.as_path());
+            }
+            other => return Err(format!("预期已发布，实际 {other:?}").into()),
+        }
+        assert_eq!(fs::read(real.join("renamed.md"))?, b"note");
+        assert_eq!(unix_identity(&real.join("renamed.md"))?, expected);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn publish_refuses_a_target_created_after_planning_and_replanning_reports_occupation()
     -> Result<(), Box<dyn Error>> {
@@ -809,7 +842,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn publish_refuses_a_replaced_source_and_replanning_captures_the_new_identity()
     -> Result<(), Box<dyn Error>> {
@@ -854,7 +887,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn publish_refuses_a_hard_link_alias_that_preflight_allows() -> Result<(), Box<dyn Error>> {
         let workspace = TempWorkspace::create("publish-alias")?;

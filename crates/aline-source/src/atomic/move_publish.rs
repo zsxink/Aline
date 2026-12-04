@@ -11,9 +11,11 @@
 //! 未确认时调用方必须暂停相关写入并重新观察磁盘身份，禁止盲目重试、删除源或
 //! 伪造回滚（M5 design「路径变更与故障边界」第 3 条）。
 //!
-//! 边界：父目录以打开句柄固定，避免发布瞬间的中间组件重定向；发布前源身份复核
-//! 与 `renameatx_np` 之间仍有一个不可消除的窗口。本模块不声称跨进程 CAS，也不
-//! 把父目录身份与预检时比较（预检未记录父目录身份，见 6.1 边界）。
+//! 边界：父目录解析符号链接后以打开句柄固定，`renameatx_np` 经该句柄执行，
+//! 不受发布瞬间的中间组件重定向影响；发布前后的身份读取仍按路径观察，若路径链
+//! 在打开后变化，只会得到失败关闭或未确认结果。发布前源身份复核与 `renameatx_np`
+//! 之间仍有一个不可消除的窗口。本模块不声称跨进程 CAS，也不把父目录身份与预检时
+//! 比较（预检未记录父目录身份，见 6.1 边界）。
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -265,7 +267,8 @@ fn publish_macos<F: FnOnce()>(
     }
 }
 
-/// 打开路径的父目录并取出末端组件；父目录句柄把发布固定在已核验的目录上。
+/// 打开路径的父目录并取出末端组件；符号链接父目录先解析成真实目录，
+/// 句柄把发布固定在已核验的目录上。
 #[cfg(target_os = "macos")]
 fn open_parent(path: &Path, is_source: bool) -> Result<(File, CString), ExclusiveMoveError> {
     use std::os::unix::ffi::OsStrExt;
@@ -280,7 +283,16 @@ fn open_parent(path: &Path, is_source: bool) -> Result<(File, CString), Exclusiv
         .and_then(|name| {
             CString::new(name.as_bytes()).map_err(|_| ExclusiveMoveError::InvalidPath)
         })?;
-    let before = match std::fs::symlink_metadata(parent) {
+    // 与预检的 `metadata`/`canonicalize` 跟随语义一致：父目录链上的符号链接先
+    // 解析成真实目录，否则预检接受的路径在发布时会被误判为无效。
+    let resolved = match std::fs::canonicalize(parent) {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && is_source => {
+            return Err(ExclusiveMoveError::SourceMissing);
+        }
+        Err(error) => return Err(classify_io(&error)),
+    };
+    let before = match std::fs::symlink_metadata(&resolved) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound && is_source => {
             return Err(ExclusiveMoveError::SourceMissing);
@@ -290,7 +302,7 @@ fn open_parent(path: &Path, is_source: bool) -> Result<(File, CString), Exclusiv
     if !before.is_dir() {
         return Err(ExclusiveMoveError::InvalidPath);
     }
-    let file = File::open(parent).map_err(|error| classify_io(&error))?;
+    let file = File::open(&resolved).map_err(|error| classify_io(&error))?;
     let after = file.metadata().map_err(|error| classify_io(&error))?;
     if !after.is_dir() || identity_of(&before) != identity_of(&after) {
         return Err(ExclusiveMoveError::InvalidPath);
@@ -543,6 +555,34 @@ mod tests {
             fs::symlink_metadata(&source),
             Err(error) if error.kind() == io::ErrorKind::NotFound
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn publishes_through_symlinked_parent_directories() -> Result<(), Box<dyn Error>> {
+        let root = TempDir::create("symlink-parent")?;
+        let real = root.join("real");
+        fs::create_dir(&real)?;
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link)?;
+        let first = real.join("a.md");
+        write(&first, b"note")?;
+        let before = identity(&first)?;
+
+        // 目标父目录是符号链接：与预检的跟随语义一致，发布进入真实目录。
+        let after = published_identity(publish_exclusive_move(&first, &link.join("b.md"), before))?;
+        assert_eq!(after, before);
+        assert_eq!(fs::read(real.join("b.md"))?, b"note");
+
+        // 源父目录是符号链接：同样解析后移动同一目录项。
+        let after = published_identity(publish_exclusive_move(
+            &link.join("b.md"),
+            &real.join("c.md"),
+            before,
+        ))?;
+        assert_eq!(after, before);
+        assert_eq!(fs::read(real.join("c.md"))?, b"note");
+        assert_eq!(identity(&real.join("c.md"))?, before);
         Ok(())
     }
 
