@@ -1534,3 +1534,13 @@ M5 任务 6.2 需要把用户文件的同卷移动做成受检无覆盖发布。
 **守卫计数：** §44 记录「当前 21 个 `unsafe` 块对应 21 条 SAFETY」是 2026-11-18 的准入时快照，原文不改写；本次新增 1 个 `unsafe` 块（`rename_exclusive`），现为 22 个块对应 22 条中文 SAFETY，`scripts/check_safety.py` 通过。
 
 **证据：** `crates/aline-source/src/atomic/move_publish.rs` 13 条真实文件模块用例与 `crates/aline-ui/src/workspace/move_plan.rs` 5 条发布集成用例；`cargo test --workspace` → 1653 passed / 0 failed / 4 ignored；fmt、clippy、`check_engineering.py`、`check_safety.py` 通过；`aline-source` 对 `x86_64-unknown-linux-gnu` 目标编译且本模块 0 警告。`check_public_api.py` 因登记的隔离 Cargo 缓存已被系统清理无法运行（与任务 8.4 同一阻塞，未绕过）。实窗移动入口与界面反馈属 6.4，未取证。
+
+## 50. 2026-12-04 M5 6.3 移动成功后的跨窗口路径更新
+
+M5 任务 6.3 要求移动含脏文档、已打开图片和另一窗根的目录后，跨窗口更新文档、树、预览与恢复关联，并能继续编辑、保存到正确位置。实现落在 `crates/aline-ui/src/workspace/path_update.rs`：`apply_published_move` 只消费已确认的 `PublishedMove`，以同一源/目标映射先对全部受影响文档做重绑预检，任一拒绝即整体返回错误且不改动任何状态；预检通过后再更新文档会话、图片预览与文件树。`PublishedUnverified` 不进入本入口：发布未确认时调用方必须先重新观察磁盘身份，禁止盲目重绑。
+
+**文档重绑：** 复用移动预检的 `rebase_path`，大小写语义由调用方按目标卷提供。`ReadonlyDocument::rebind_path_after_move` 只替换路径并递增 `PathGeneration`，保留文档身份、读盘基线、当前文本、历史、选区、草稿与保存基线，不写盘、不伪造保存。`PersistenceCoordinator::rebind_path` 保留 `SavedBaseline` 与保存状态，清除侧目标路径缓存；在途/排队/组合等待/关闭中拒绝，`PublishedUncertain` 拒绝（先解决不确定发布），首次保存/另存为的关联或资源迁移在途同样拒绝。未采用 `replace_association`：它要求提供的基线与当前文本等价且仅测试可用，脏文档无法满足，直接复用会逼迫伪造保存基线。
+
+**树、预览与恢复：** 树的根、展开项与选区按同一映射重绑，缓存记录与未完成扫描全部失效并返回新根扫描请求，迟到结果被丢弃；移动范围外的路径保持不变。预览就绪/失败/停用只换路径并保留视图，加载中换发新请求使旧读取结果失效。恢复记录不重写：在途准备因路径代次变化在 `accept_prepared` 被丢弃并静默结算；已成功发布且内容未变的记录由 `ReadonlyDocument::rebind_path_after_move` 调用 `RecoverySession::invalidate_published` 丢弃“最近成功发布身份”，否则下一次捕获会按 `RecoverySkip::Unchanged` 跳过，存储仍关联旧路径与旧代次；失效后下一次捕获以新路径与递增代次重新发布。`OpenRegistry` 以文件身份为键，同卷移动保留身份，无需改写；跨卷复制删除不在此路径内。相对资源路径与图片目录集合本就相对文档解析，随文档移动，无需改写。
+
+**证据：** `workspace/path_update.rs` 端到端用例（脏 Markdown、已打开图片、另一窗根、移动前恢复准备、继续编辑并保存）、已发布恢复记录按新路径重新发布用例与在途保存整体拒绝用例；`image_preview` 3 条、`workspace/tree.rs` 3 条、`document/persistence` 3 条组件用例。变异核对：去掉代次递增、加载中换发请求、不确定发布守卫、关联在途守卫，对应测试均先红后绿；恢复发布失效用例在实现前先红（返回 `Settled` 跳过）。门禁：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（1665 通过／0 失败／4 忽略）、`scripts/check_engineering.py` 与 `scripts/check_safety.py` 通过。`check_public_api.py` 仍因登记的隔离 Cargo 缓存缺失无法运行（与任务 8.4 同一阻塞，未绕过）。实窗拖动/键盘入口与界面反馈属 6.4，未取证；本决定不追认实窗通过。
