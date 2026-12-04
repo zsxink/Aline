@@ -13,6 +13,9 @@ mod plugins;
 mod quit_flow;
 pub mod render_worker;
 pub mod theme_import;
+/// 窗口标签与会话绑定；原生多窗接线（2.2/3.1）前只由 crate 内测试驱动。
+#[cfg_attr(not(test), allow(dead_code))]
+mod window_sessions;
 /// 窗口内标签顺序与活动项；原生多窗接线（3.1）前只由 crate 内测试驱动。
 #[cfg_attr(not(test), allow(dead_code))]
 mod window_tabs;
