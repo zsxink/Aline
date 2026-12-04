@@ -5,6 +5,8 @@
 
 #![allow(dead_code)]
 
+pub mod m5_fixture;
+
 use std::ops::Range;
 
 use aline_buffer::{DocumentRevision, HistoryBudget, LineIndexBudget, SelectionSpec, TextBudget};

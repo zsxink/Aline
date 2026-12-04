@@ -10,6 +10,7 @@ mod mode;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod native_input_coordinates;
 mod open_block;
+mod open_registry;
 mod persistence;
 mod publication;
 mod readonly_session;
@@ -90,6 +91,11 @@ pub(crate) use resources::{
 };
 
 pub use mode::{EditorMode, ModeSwitchOutcome};
+pub use open_registry::{
+    BindError, CaseSensitivity, ConfirmError, OpenRegistry, OpenTarget, RekeyError, ReservationId,
+    ReserveError, SessionOwner, TabId, TargetError, TargetKey, TargetState, WindowId,
+    resolve_target,
+};
 pub use readonly_session::{
     CloseDisposition, OpenDisposition, OpenError, OpenRequestId, ParseRefreshCompletion,
     ParseRefreshDisposition, ParseRefreshJob, ReadonlyDocument, ReadonlyFileAccess,

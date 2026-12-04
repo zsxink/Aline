@@ -1,28 +1,48 @@
 //! 文档状态、只读生命周期与原生单窗口装配边界。
 
 pub mod body_image;
+mod close_flow;
 mod document;
 pub mod image_actions;
 pub mod image_preview;
 pub mod media;
 mod plugins;
+mod quit_flow;
 pub mod render_worker;
 pub mod theme_import;
+mod workspace;
 
 pub use plugins::{
     BUILT_IN_CAPABILITIES, BUILT_IN_SETTINGS, PluginGate, PluginGateError, PluginTaskKey,
     capability_for_setting, enabled_capabilities, setting_for_capability,
 };
 
+pub use close_flow::{
+    CloseChoice, CloseFinished, CloseFlow, CloseScope, CloseStep, CloseStopped, CloseTab,
+    CloseTabKind, SaveOutcome, StopReason, TabCondition,
+};
+
+pub use quit_flow::{ClosedTab, QuitFinished, QuitFlow, QuitStopped, QuitWindow};
+
 pub use document::{
-    CloseDisposition, CommitOutcome, CompositionView, CurrentSnapshot, DerivedRequestId, DocCore,
-    DocError, DocLimits, DocumentId, DraftGeneration, EditorMode, IdentityError, InputIdentity,
-    ModeSwitchOutcome, OpenDisposition, OpenError, OpenRequestId, ParseConfigGeneration,
-    ParseRefreshCompletion, ParseRefreshDisposition, ParseRefreshJob, PublicationKind,
-    PublicationOutcome, PublicationResult, ReadonlyDocument, ReadonlyFileAccess, ReadonlyFileInput,
+    BindError, CaseSensitivity, CloseDisposition, CommitOutcome, CompositionView, ConfirmError,
+    CurrentSnapshot, DerivedRequestId, DocCore, DocError, DocLimits, DocumentId, DraftGeneration,
+    EditorMode, IdentityError, InputIdentity, ModeSwitchOutcome, OpenDisposition, OpenError,
+    OpenRegistry, OpenRequestId, OpenTarget, ParseConfigGeneration, ParseRefreshCompletion,
+    ParseRefreshDisposition, ParseRefreshJob, PublicationKind, PublicationOutcome,
+    PublicationResult, ReadonlyDocument, ReadonlyFileAccess, ReadonlyFileInput,
     ReadonlyOpenCompletion, ReadonlyOpenJob, ReadonlyOpenLimits, ReadonlyOpenPhase,
-    ReadonlySession, ResourceReference, WaitHandle, WaitStatus, WaitView, WeakResourceReference,
-    WorkingVersion,
+    ReadonlySession, RekeyError, ReservationId, ReserveError, ResourceReference, SessionOwner,
+    TabId, TargetError, TargetKey, TargetState, WaitHandle, WaitStatus, WaitView,
+    WeakResourceReference, WindowId, WorkingVersion, resolve_target,
+};
+
+pub use workspace::{
+    BulkAction, DirectoryState, FileActionError, ImpactKind, MoveError, MovePlan, MoveRequest,
+    OpenInputError, OpenInputs, PathImpact, RejectedOpenInput, ScanGeneration, ScanRequest,
+    TrackedPath, TreeEntry, TreeEntryKind, TreeScanError, WorkspaceTree, copy_path_text,
+    create_directory, create_file, duplicate_file, plan_move, resolve_open_inputs, reveal_request,
+    scan_directory,
 };
 
 use aline_app_core::{CatalogError, Locale, Translator};
