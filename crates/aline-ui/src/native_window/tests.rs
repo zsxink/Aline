@@ -17,7 +17,7 @@ use super::recovery_runtime::production_recovery_with;
 use crate::document::{
     RecoveredDocument, RecoveredPath, RecoveryDocumentId, RecoveryGenerationScan,
     RecoveryGenerationStatus, RecoveryLineageDisposition, RecoveryLineageScan, RecoveryScan,
-    RestoredRecovery, WriteKind,
+    RestoredRecovery, SessionOwner, TabId, WindowId, WriteKind,
 };
 #[cfg(target_os = "macos")]
 use crate::document::{
@@ -69,7 +69,7 @@ fn follow_system_content_mode_resolves_only_light_and_dark() {
 #[test]
 fn dialog_cancel_and_failure_restore_focus_without_creating_a_document()
 -> Result<(), Box<dyn Error>> {
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     let request = state.request_open()?;
     assert!(state.accept_dialog(&request, Ok(None)).is_none());
     assert!(state.take_focus_return());
@@ -87,7 +87,7 @@ fn dialog_cancel_and_failure_restore_focus_without_creating_a_document()
 #[test]
 fn chooser_extension_rejection_is_localized_and_never_starts_a_reader() -> Result<(), Box<dyn Error>>
 {
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     let request = state.request_open()?;
     assert!(
         state
@@ -103,7 +103,7 @@ fn chooser_extension_rejection_is_localized_and_never_starts_a_reader() -> Resul
 #[test]
 fn one_running_read_and_one_latest_queued_read_keep_replacements_bounded()
 -> Result<(), Box<dyn Error>> {
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     let a = state.request_open()?;
     let running = state
         .accept_dialog(&a, Ok(Some(vec![PathBuf::from("a.md")])))
@@ -135,7 +135,7 @@ fn one_running_read_and_one_latest_queued_read_keep_replacements_bounded()
 #[test]
 fn close_and_stale_dialog_never_restore_focus_or_revive_ready_state() -> Result<(), Box<dyn Error>>
 {
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     let old = state.request_open()?;
     let latest = state.request_open()?;
     assert!(state.accept_dialog(&old, Ok(None)).is_none());
@@ -168,7 +168,7 @@ fn newly_opened_large_document_defaults_source_with_specific_reason() -> Result<
 {
     let bytes = "中".repeat((4 * 1024 * 1024) / 3 + 1).into_bytes();
     assert!(bytes.len() > 4 * 1024 * 1024);
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     let request = state.request_open()?;
     let job = state
         .accept_dialog(&request, Ok(Some(vec![PathBuf::from("large.md")])))
@@ -188,7 +188,7 @@ fn configured_large_document_threshold_changes_initial_view_with_same_reason()
 -> Result<(), Box<dyn Error>> {
     let bytes = "中".repeat(1024).into_bytes();
     assert!(bytes.len() > 1024);
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     state.set_large_document_source_threshold(1024);
     let request = state.request_open()?;
     let job = state
@@ -200,7 +200,7 @@ fn configured_large_document_threshold_changes_initial_view_with_same_reason()
     assert_eq!(state.feedback_key(), Some("reading.large_source"));
     drop(state);
 
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     state.set_large_document_source_threshold(1024 * 1024);
     let request = state.request_open()?;
     let job = state
@@ -261,7 +261,7 @@ fn limits_with_parse_budget(parse: aline_markdown::ParseBudget) -> crate::Readon
 fn failed_reader_preparation_keeps_the_published_document_and_mode() -> Result<(), Box<dyn Error>> {
     use super::readonly_layout::LayoutError;
 
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     let first = state.request_open()?;
     let job = state
         .accept_dialog(&first, Ok(Some(vec![PathBuf::from("a.md")])))
@@ -306,7 +306,7 @@ fn first_open_preparation_failure_reports_without_publishing_a_document()
 -> Result<(), Box<dyn Error>> {
     use super::readonly_layout::LayoutError;
 
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     let request = state.request_open()?;
     let job = state
         .accept_dialog(&request, Ok(Some(vec![PathBuf::from("a.md")])))
@@ -329,7 +329,7 @@ fn first_open_preparation_failure_reports_without_publishing_a_document()
 fn stale_completion_never_runs_reader_preparation() -> Result<(), Box<dyn Error>> {
     use super::readonly_layout::LayoutError;
 
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     let first = state.request_open()?;
     let job = state
         .accept_dialog(&first, Ok(Some(vec![PathBuf::from("a.md")])))
@@ -350,7 +350,7 @@ fn stale_completion_never_runs_reader_preparation() -> Result<(), Box<dyn Error>
 #[test]
 fn parse_budget_fallback_opens_source_with_a_localized_reason() -> Result<(), Box<dyn Error>> {
     let limits = limits_with_parse_budget(aline_markdown::ParseBudget::m0().with_max_nodes(1));
-    let mut state = super::NativeOpenCoordinator::new(limits);
+    let mut state = super::NativeOpenCoordinator::for_test(limits);
     let request = state.request_open()?;
     let job = state
         .accept_dialog(&request, Ok(Some(vec![PathBuf::from("fallback.md")])))
@@ -739,7 +739,7 @@ fn window_save_publishes_and_reports_saved() -> Result<(), Box<dyn Error>> {
     let directory = WindowSaveDir::create("aline-window-save")?;
     let target = directory.0.join("notes.md");
     fs::write(&target, b"x\n")?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     open_window_document(&mut state, &target, b"x\n")?;
     open_window_block(&mut state, SelectionSpec::new(0, 0))?;
     window_type(&mut state, 1, "a")?;
@@ -749,7 +749,7 @@ fn window_save_publishes_and_reports_saved() -> Result<(), Box<dyn Error>> {
     assert_eq!(state.feedback_key(), None);
     let completion = job.run();
     assert_eq!(
-        state.settle_save(completion).feedback,
+        state.settle_save(state.owner(), completion).feedback,
         Some("document.save_saved")
     );
     assert_eq!(fs::read(&target)?, b"xa\n");
@@ -774,7 +774,7 @@ fn window_save_publishes_and_reports_saved() -> Result<(), Box<dyn Error>> {
     let job = state.request_save().ok_or("成功保存后队列应可复用")?;
     let completion = job.run();
     assert_eq!(
-        state.settle_save(completion).feedback,
+        state.settle_save(state.owner(), completion).feedback,
         Some("document.save_saved")
     );
     assert_eq!(fs::read(&target)?, b"xab\n");
@@ -791,7 +791,7 @@ fn window_html_raw_edit_saves_and_reopens_exact_disk_bytes() -> Result<(), Box<d
     let directory = WindowSaveDir::create("aline-html-roundtrip")?;
     let target = directory.0.join("html.md");
     fs::write(&target, original.as_bytes())?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     open_window_document(&mut state, &target, &fs::read(&target)?)?;
     let document = state.session.document_mut().ok_or("应存在文档")?;
     let snapshot = document.current_snapshot()?;
@@ -810,7 +810,7 @@ fn window_html_raw_edit_saves_and_reopens_exact_disk_bytes() -> Result<(), Box<d
     document.edit_core()?.type_selection(&identity, "丙", 1)?;
     let save = state.request_save().ok_or("应生成保存操作")?;
     assert_eq!(
-        state.settle_save(save.run()).feedback,
+        state.settle_save(state.owner(), save.run()).feedback,
         Some("document.save_saved")
     );
     let bytes = fs::read(&target)?;
@@ -837,7 +837,7 @@ fn window_save_while_composing_waits_and_cancel_preserves_input() -> Result<(), 
     let directory = WindowSaveDir::create("aline-window-waiting")?;
     let target = directory.0.join("notes.md");
     fs::write(&target, b"x\n")?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     open_window_document(&mut state, &target, b"x\n")?;
     open_window_block(&mut state, SelectionSpec::new(0, 1))?;
     state
@@ -897,7 +897,7 @@ fn window_natural_platform_finish_saves_latest_snapshot() -> Result<(), Box<dyn 
         let directory = WindowSaveDir::create("aline-window-natural")?;
         let target = directory.0.join("notes.md");
         fs::write(&target, b"x\n")?;
-        let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+        let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
         open_window_document(&mut state, &target, b"x\n")?;
         // 组合插入使用当前选区；选中首个字符后确认才能得到 `候y\n`。
         open_window_block(&mut state, SelectionSpec::new(0, 1))?;
@@ -932,7 +932,7 @@ fn window_natural_platform_finish_saves_latest_snapshot() -> Result<(), Box<dyn 
         };
         let completion = job.run();
         assert_eq!(
-            state.settle_save(completion).feedback,
+            state.settle_save(state.owner(), completion).feedback,
             Some("document.save_saved")
         );
         assert_eq!(fs::read(&target)?, expected);
@@ -963,7 +963,7 @@ fn window_composition_end_intent_settles_wait_and_saves_latest_snapshot()
         let directory = WindowSaveDir::create("aline-window-intent")?;
         let target = directory.0.join("notes.md");
         fs::write(&target, b"x\n")?;
-        let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+        let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
         open_window_document(&mut state, &target, b"x\n")?;
         // 组合插入使用当前选区；选中首个字符后确认才能得到 `候y\n`。
         open_window_block(&mut state, SelectionSpec::new(0, 1))?;
@@ -1000,7 +1000,7 @@ fn window_composition_end_intent_settles_wait_and_saves_latest_snapshot()
         assert_eq!(state.feedback_key(), None, "进入写盘应清除等待反馈");
         let completion = job.run();
         assert_eq!(
-            state.settle_save(completion).feedback,
+            state.settle_save(state.owner(), completion).feedback,
             Some("document.save_saved")
         );
         assert_eq!(fs::read(&target)?, expected);
@@ -1023,7 +1023,7 @@ fn window_finish_save_wait_intent_while_composing_is_rejected_not_saved()
     let directory = WindowSaveDir::create("aline-window-composing-reject")?;
     let target = directory.0.join("notes.md");
     fs::write(&target, b"x\n")?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     open_window_document(&mut state, &target, b"x\n")?;
     open_window_block(&mut state, SelectionSpec::new(0, 1))?;
     state
@@ -1055,7 +1055,7 @@ fn window_finish_save_wait_intent_while_composing_is_rejected_not_saved()
 #[test]
 fn window_composition_end_migrates_association_and_cancel_stays_available()
 -> Result<(), Box<dyn Error>> {
-    let mut state = super::NativeOpenCoordinator::new(coordinator_limits(true));
+    let mut state = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
     open_synthetic_recovered(&mut state, "x\n")?;
     {
         let document = state.session.document_mut().ok_or("应存在可编辑文档")?;
@@ -1144,7 +1144,7 @@ fn window_save_request_while_running_is_rejected_and_queue_recovers() -> Result<
     let directory = WindowSaveDir::create("aline-window-busy")?;
     let target = directory.0.join("notes.md");
     fs::write(&target, b"x\n")?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     open_window_document(&mut state, &target, b"x\n")?;
     open_window_block(&mut state, SelectionSpec::new(0, 0))?;
     window_type(&mut state, 1, "a")?;
@@ -1154,7 +1154,7 @@ fn window_save_request_while_running_is_rejected_and_queue_recovers() -> Result<
     assert_eq!(state.feedback_key(), Some("document.save_busy"));
     let completion = job1.run();
     assert_eq!(
-        state.settle_save(completion).feedback,
+        state.settle_save(state.owner(), completion).feedback,
         Some("document.save_saved")
     );
     assert_eq!(fs::read(&target)?, b"xa\n");
@@ -1162,10 +1162,78 @@ fn window_save_request_while_running_is_rejected_and_queue_recovers() -> Result<
     let job2 = state.request_save().ok_or("结算后队列应可复用")?;
     let completion = job2.run();
     assert_eq!(
-        state.settle_save(completion).feedback,
+        state.settle_save(state.owner(), completion).feedback,
         Some("document.save_saved")
     );
     assert_eq!(fs::read(&target)?, b"xa\n");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn window_foreign_owner_save_receipt_is_ignored() -> Result<(), Box<dyn Error>> {
+    use std::fs;
+
+    let directory = WindowSaveDir::create("aline-window-foreign-save")?;
+    let target = directory.0.join("notes.md");
+    fs::write(&target, b"x\n")?;
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    open_window_document(&mut state, &target, b"x\n")?;
+    open_window_block(&mut state, SelectionSpec::new(0, 0))?;
+    window_type(&mut state, 1, "a")?;
+
+    let job = state.request_save().ok_or("首次保存应返回后台工作")?;
+    let completion = job.run();
+    let foreign = SessionOwner::new(WindowId::from_value(999), TabId::from_value(1));
+    assert_eq!(
+        state.settle_save(foreign, completion),
+        super::SaveSettlement { feedback: None },
+        "外来标签的写盘回执不得产生反馈"
+    );
+    assert!(
+        matches!(
+            state.save_host,
+            super::SaveHost::Running { automatic: false }
+        ),
+        "外来标签的写盘回执不得结算运行态"
+    );
+    assert!(state.save_busy(), "本窗口的保存仍处于在途");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn window_foreign_owner_external_receipt_is_ignored() -> Result<(), Box<dyn Error>> {
+    use std::fs;
+
+    let directory = WindowSaveDir::create("aline-window-foreign-external")?;
+    let target = directory.0.join("notes.md");
+    fs::write(&target, b"x\n")?;
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    open_window_document(&mut state, &target, b"x\n")?;
+    rewrite_window_target_same_mtime(&target)?;
+
+    let job = state
+        .request_external_check(super::ExternalCheckIntent::Focus)
+        .ok_or("干净文档的 Focus 检查应生成后台工作")?;
+    let completion = job.run();
+    let foreign = SessionOwner::new(WindowId::from_value(999), TabId::from_value(1));
+    assert_eq!(
+        state.external_check_finished(foreign, completion, 10),
+        super::ExternalHostOutcome::default(),
+        "外来标签的外改回执不得产生副作用"
+    );
+    assert!(
+        state.external_checking,
+        "外来标签的回执不得结束本窗口的检查"
+    );
+    assert!(
+        state
+            .session()
+            .document()
+            .is_some_and(|document| document.external_view().is_none()),
+        "外来标签的回执不得在本窗口呈现冲突"
+    );
     Ok(())
 }
 
@@ -1177,7 +1245,7 @@ fn window_autosave_success_is_silent_but_manual_save_reports() -> Result<(), Box
     let directory = WindowSaveDir::create("aline-window-autosave")?;
     let target = directory.0.join("notes.md");
     fs::write(&target, b"x\n")?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     open_window_document(&mut state, &target, b"x\n")?;
     open_window_block(&mut state, SelectionSpec::new(0, 0))?;
     window_type(&mut state, 1, "a")?;
@@ -1186,7 +1254,7 @@ fn window_autosave_success_is_silent_but_manual_save_reports() -> Result<(), Box
     assert_eq!(state.feedback_key(), None, "自动保存进入执行时不得提示");
     let completion = job.run();
     assert_eq!(
-        state.settle_save(completion),
+        state.settle_save(state.owner(), completion),
         super::SaveSettlement { feedback: None },
         "自动保存成功必须静默"
     );
@@ -1194,7 +1262,7 @@ fn window_autosave_success_is_silent_but_manual_save_reports() -> Result<(), Box
 
     let job = state.request_save().ok_or("手工保存应生成后台工作")?;
     assert_eq!(
-        state.settle_save(job.run()),
+        state.settle_save(state.owner(), job.run()),
         super::SaveSettlement {
             feedback: Some("document.save_saved")
         },
@@ -1212,7 +1280,7 @@ fn formatting_preview_leaves_autosave_and_replacement_document_untouched()
     let directory = WindowSaveDir::create("aline-format-autosave")?;
     let target = directory.0.join("notes.md");
     fs::write(&target, b"##  title  ##\n")?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     open_window_document(&mut state, &target, &fs::read(&target)?)?;
     open_window_block(&mut state, SelectionSpec::new(0, 0))?;
     window_type(&mut state, 5, "X")?;
@@ -1238,7 +1306,7 @@ fn formatting_preview_leaves_autosave_and_replacement_document_untouched()
         .prepare_command(plan)?
         .ok_or("应有预览")?;
     let job = state.request_autosave().ok_or("应生成自动保存")?;
-    assert_eq!(state.settle_save(job.run()).feedback, None);
+    assert_eq!(state.settle_save(state.owner(), job.run()).feedback, None);
     assert_eq!(fs::read(&target)?, b"##  tXitle  ##\n");
     assert_eq!(
         state.session.close_document(),
@@ -1263,7 +1331,7 @@ fn formatting_preview_leaves_autosave_and_replacement_document_untouched()
 
 #[test]
 fn window_save_without_absolute_target_reports_unavailable() -> Result<(), Box<dyn Error>> {
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     let request = state.request_open()?;
     let job = state
         .accept_dialog(&request, Ok(Some(vec![PathBuf::from("fixture.md")])))
@@ -1291,7 +1359,7 @@ fn save_job_and_completion_are_send() {
 
 #[test]
 fn window_without_recovery_configuration_never_arms_recovery() -> Result<(), Box<dyn Error>> {
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     let request = state.request_open()?;
     let job = state
         .accept_dialog(&request, Ok(Some(vec![PathBuf::from("fixture.md")])))
@@ -1325,7 +1393,7 @@ fn window_close_cancels_recovery_and_queues_retire() -> Result<(), Box<dyn Error
     let root = RecoveryRoot::open(&root_path).map_err(|error| format!("{error:?}"))?;
     let store = RecoveryStore::open(root).map_err(|error| format!("{error:?}"))?;
 
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     state
         .configure_recovery(Some(crate::document::RecoveryConfig {
             store: store.clone(),
@@ -1348,7 +1416,7 @@ fn window_close_cancels_recovery_and_queues_retire() -> Result<(), Box<dyn Error
         other => return Err(format!("期望发布阶段，实际 {other:?}").into()),
     };
     let settlement = job.run();
-    assert_eq!(state.recovery_settled(settlement, 0), None);
+    assert_eq!(state.recovery_settled(state.owner(), settlement, 0), None);
 
     // 撤销后文档重新与保存基线等价，关闭才会获准。
     state
@@ -1373,7 +1441,7 @@ fn window_close_cancels_recovery_and_queues_retire() -> Result<(), Box<dyn Error
 
 #[test]
 fn window_recovery_feedback_is_silent_on_success_and_visible_on_failure() {
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     // 成功与正常跳过传 None：保持既有反馈不变。
     state.apply_recovery_feedback(None);
     assert!(state.feedback_key().is_none());
@@ -1407,7 +1475,7 @@ fn window_save_conflict_requests_and_presents_external_check() -> Result<(), Box
     let directory = WindowSaveDir::create("aline-window-external-conflict")?;
     let target = directory.0.join("notes.md");
     fs::write(&target, b"x\n")?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     open_window_document(&mut state, &target, b"x\n")?;
     open_window_block(&mut state, SelectionSpec::new(0, 0))?;
     window_type(&mut state, 1, "a")?;
@@ -1416,7 +1484,7 @@ fn window_save_conflict_requests_and_presents_external_check() -> Result<(), Box
     let job = state.request_save().ok_or("首次保存应返回后台工作")?;
     let completion = job.run();
     assert_eq!(
-        state.settle_save(completion).feedback,
+        state.settle_save(state.owner(), completion).feedback,
         Some("document.save_conflict")
     );
     assert!(
@@ -1428,7 +1496,7 @@ fn window_save_conflict_requests_and_presents_external_check() -> Result<(), Box
         .request_external_check(super::ExternalCheckIntent::Focus)
         .ok_or("冲突后的静默检查应生成后台工作")?;
     let completion = job.run();
-    let outcome = state.external_check_finished(completion, 10);
+    let outcome = state.external_check_finished(state.owner(), completion, 10);
     assert_eq!(outcome.feedback, None, "Focus 检查必须静默");
     assert!(!outcome.refresh);
     assert!(!outcome.start_save);
@@ -1453,7 +1521,7 @@ fn window_focus_auto_reload_still_reports_source() -> Result<(), Box<dyn Error>>
     let directory = WindowSaveDir::create("aline-window-focus-reload")?;
     let target = directory.0.join("notes.md");
     fs::write(&target, b"x\n")?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     open_window_document(&mut state, &target, b"x\n")?;
     rewrite_window_target_same_mtime(&target)?;
 
@@ -1461,7 +1529,7 @@ fn window_focus_auto_reload_still_reports_source() -> Result<(), Box<dyn Error>>
         .request_external_check(super::ExternalCheckIntent::Focus)
         .ok_or("干净文档的 Focus 检查应生成后台工作")?;
     let completion = job.run();
-    let outcome = state.external_check_finished(completion, 10);
+    let outcome = state.external_check_finished(state.owner(), completion, 10);
     assert_eq!(
         outcome.feedback,
         Some("document.external_reloaded"),
@@ -1477,7 +1545,7 @@ fn window_focus_auto_reload_still_reports_source() -> Result<(), Box<dyn Error>>
 #[cfg(target_os = "macos")]
 #[test]
 fn window_external_check_is_silent_without_a_document() -> Result<(), Box<dyn Error>> {
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     assert!(
         state
             .request_external_check(super::ExternalCheckIntent::Focus)
@@ -1505,7 +1573,7 @@ fn window_overwrite_ready_starts_save_and_publishes() -> Result<(), Box<dyn Erro
     let directory = WindowSaveDir::create("aline-window-external-overwrite")?;
     let target = directory.0.join("notes.md");
     fs::write(&target, b"x\n")?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     open_window_document(&mut state, &target, b"x\n")?;
     open_window_block(&mut state, SelectionSpec::new(0, 0))?;
     window_type(&mut state, 1, "a")?;
@@ -1513,24 +1581,24 @@ fn window_overwrite_ready_starts_save_and_publishes() -> Result<(), Box<dyn Erro
 
     let job = state.request_save().ok_or("首次保存应返回后台工作")?;
     assert_eq!(
-        state.settle_save(job.run()).feedback,
+        state.settle_save(state.owner(), job.run()).feedback,
         Some("document.save_conflict")
     );
     state.take_external_refresh();
     let job = state
         .request_external_check(super::ExternalCheckIntent::Focus)
         .ok_or("静默检查应生成后台工作")?;
-    state.external_check_finished(job.run(), 10);
+    state.external_check_finished(state.owner(), job.run(), 10);
 
     let job = state
         .request_external_check(super::ExternalCheckIntent::Overwrite)
         .ok_or("覆盖检查应生成后台工作")?;
-    let outcome = state.external_check_finished(job.run(), 11);
+    let outcome = state.external_check_finished(state.owner(), job.run(), 11);
     assert!(outcome.start_save, "OverwriteReady 应触发既有保存");
     assert_eq!(outcome.feedback, None);
     let job = state.request_save().ok_or("覆盖后应允许保存")?;
     assert_eq!(
-        state.settle_save(job.run()).feedback,
+        state.settle_save(state.owner(), job.run()).feedback,
         Some("document.save_saved")
     );
     assert_eq!(fs::read(&target)?, b"xa\n", "覆盖确认后应发布本地文本");
@@ -1712,7 +1780,7 @@ fn open_memory_document(
 
 #[test]
 fn unsettled_native_delete_blocks_document_and_window_close() -> Result<(), Box<dyn Error>> {
-    let mut state = super::NativeOpenCoordinator::new(coordinator_limits(true));
+    let mut state = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
     open_memory_document(&mut state, Path::new("fixture.md"), b"ab")?;
     let document = state.session.document_mut().ok_or("应存在文档")?;
     document
@@ -1764,7 +1832,7 @@ fn unsettled_native_delete_blocks_document_and_window_close() -> Result<(), Box<
 #[test]
 fn unsettled_native_delete_rejects_replacement_without_consuming_input()
 -> Result<(), Box<dyn Error>> {
-    let mut state = super::NativeOpenCoordinator::new(coordinator_limits(true));
+    let mut state = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
     open_memory_document(&mut state, Path::new("fixture.md"), b"ab")?;
     // 打开候选读取期间，旧文档仍允许接收正文输入。
     let request = state.request_open()?;
@@ -1849,12 +1917,12 @@ fn synthetic_scan(lineages: Vec<RecoveryLineageScan>) -> RecoveryScan {
 
 #[test]
 fn save_as_menu_enabled_only_for_editable_idle_document() -> Result<(), Box<dyn Error>> {
-    let mut readonly = super::NativeOpenCoordinator::new(coordinator_limits(false));
+    let mut readonly = super::NativeOpenCoordinator::for_test(coordinator_limits(false));
     assert!(!readonly.save_as_enabled(), "无文档时另存为不可用");
     open_memory_document(&mut readonly, Path::new("fixture.md"), b"x\n")?;
     assert!(!readonly.save_as_enabled(), "只读文档不得另存为");
 
-    let mut editable = super::NativeOpenCoordinator::new(coordinator_limits(true));
+    let mut editable = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
     open_synthetic_recovered(&mut editable, "x\n")?;
     assert!(editable.save_as_enabled(), "空闲可编辑恢复文档应可另存为");
     editable.save_host = super::SaveHost::Running { automatic: false };
@@ -1866,7 +1934,7 @@ fn save_as_menu_enabled_only_for_editable_idle_document() -> Result<(), Box<dyn 
 
 #[test]
 fn save_as_action_accepts_picked_path_and_rejects_cancel() -> Result<(), Box<dyn Error>> {
-    let mut state = super::NativeOpenCoordinator::new(coordinator_limits(true));
+    let mut state = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
     open_synthetic_recovered(&mut state, "x\n")?;
 
     let cancelled = state.accept_save_target(WriteKind::SaveAs, Ok(None), 0);
@@ -1910,7 +1978,7 @@ fn save_as_action_accepts_picked_path_and_rejects_cancel() -> Result<(), Box<dyn
 #[test]
 fn cancel_association_copy_returns_to_idle_and_ignores_late_completion()
 -> Result<(), Box<dyn Error>> {
-    let mut state = super::NativeOpenCoordinator::new(coordinator_limits(true));
+    let mut state = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
     open_synthetic_recovered(&mut state, "x\n")?;
     let target = std::env::temp_dir().join(format!(
         "aline-cancel-association-{}.md",
@@ -1982,7 +2050,7 @@ fn cancel_association_copy_returns_to_idle_and_ignores_late_completion()
 
 #[test]
 fn save_as_target_without_home_reports_unavailable() -> Result<(), Box<dyn Error>> {
-    let mut state = super::NativeOpenCoordinator::new(coordinator_limits(true));
+    let mut state = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
     open_synthetic_recovered(&mut state, "x\n")?;
     assert!(state.save_target_plan(None).is_none());
     assert_eq!(state.feedback_key(), Some("document.save_target_failed"));
@@ -1995,7 +2063,7 @@ fn save_as_target_without_home_reports_unavailable() -> Result<(), Box<dyn Error
 
 #[test]
 fn untitled_save_action_requests_target_instead_of_no_target() -> Result<(), Box<dyn Error>> {
-    let mut state = super::NativeOpenCoordinator::new(coordinator_limits(true));
+    let mut state = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
     open_synthetic_recovered(&mut state, "x\n")?;
     assert!(matches!(
         state.request_save_intent(),
@@ -2008,7 +2076,7 @@ fn untitled_save_action_requests_target_instead_of_no_target() -> Result<(), Box
 
 #[test]
 fn non_composing_save_entries_keep_their_target_selection() -> Result<(), Box<dyn Error>> {
-    let mut state = super::NativeOpenCoordinator::new(coordinator_limits(true));
+    let mut state = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
     open_synthetic_recovered(&mut state, "x\n")?;
     assert!(matches!(
         state.request_save_intent(),
@@ -2027,7 +2095,7 @@ fn non_composing_save_entries_keep_their_target_selection() -> Result<(), Box<dy
 
 #[cfg(target_os = "macos")]
 fn composing_target_state() -> Result<super::NativeOpenCoordinator, Box<dyn Error>> {
-    let mut state = super::NativeOpenCoordinator::new(coordinator_limits(true));
+    let mut state = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
     open_synthetic_recovered(&mut state, "x\n")?;
     let document = state.session.document_mut().ok_or("应存在可编辑文档")?;
     let len = document.baseline().source().len();
@@ -2109,7 +2177,7 @@ fn target_wait_selected_path_saves_latest_confirmed_text() -> Result<(), Box<dyn
         1,
         RecoveredPath::Unix(original.as_os_str().as_encoded_bytes().to_vec()),
     )?;
-    let mut state = super::NativeOpenCoordinator::new(coordinator_limits(true));
+    let mut state = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
     state
         .session_mut()
         .open_recovered(restored)
@@ -2153,7 +2221,7 @@ fn target_wait_selected_path_saves_latest_confirmed_text() -> Result<(), Box<dyn
     let Some(super::SaveIntent::Save(job)) = state.association_finished(job.run(), 5) else {
         return Err("迁移后应排入实际保存".into());
     };
-    state.settle_save(job.run());
+    state.settle_save(state.owner(), job.run());
     assert_eq!(std::fs::read(&target)?, "确认x\n".as_bytes());
     let document = state.session.document().ok_or("应存在文档")?;
     assert_eq!(document.path(), target);
@@ -2304,7 +2372,7 @@ fn composing_save_intent_with_target_still_waits_for_natural_end() -> Result<(),
     let directory = WindowSaveDir::create("aline-composing-save-target")?;
     let target = directory.0.join("notes.md");
     fs::write(&target, b"x\n")?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     open_window_document(&mut state, &target, b"x\n")?;
     open_window_block(&mut state, SelectionSpec::new(0, 1))?;
     state
@@ -2407,7 +2475,7 @@ fn publish_active_recovery(state: &mut super::NativeOpenCoordinator) -> Result<(
         other => return Err(format!("期望发布阶段，实际 {other:?}").into()),
     };
     let settlement = job.run();
-    state.recovery_settled(settlement, 0);
+    state.recovery_settled(state.owner(), settlement, 0);
     Ok(())
 }
 
@@ -2481,7 +2549,7 @@ fn close_cancels_autosave_and_recovery_before_release() -> Result<(), Box<dyn Er
     let target = fixture.path().join("notes.md");
     fs::write(&target, b"x\n")?;
     let root = fixture.temp_root()?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     configure_window_recovery(&mut state, &fixture.store, root)?;
     open_window_document(&mut state, &target, b"x\n")?;
     assert_eq!(state.arm_recovery(0), Some(10_000));
@@ -2531,7 +2599,7 @@ fn close_refusal_does_not_cancel_recovery_or_cleanup() -> Result<(), Box<dyn Err
     let target = fixture.path().join("notes.md");
     fs::write(&target, b"x\n")?;
     let root = fixture.temp_root()?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     configure_window_recovery(&mut state, &fixture.store, root.clone())?;
     open_window_document(&mut state, &target, b"x\n")?;
     assert_eq!(state.arm_recovery(0), Some(10_000));
@@ -2567,7 +2635,7 @@ fn open_while_composing_reports_pending_without_starting_request() -> Result<(),
     let directory = WindowSaveDir::create("aline-window-open-composing")?;
     let target = directory.0.join("notes.md");
     fs::write(&target, b"x\n")?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     open_window_document(&mut state, &target, b"x\n")?;
     open_window_block(&mut state, SelectionSpec::new(0, 1))?;
     state
@@ -2615,7 +2683,7 @@ fn close_after_failed_save_reports_retry_guidance_and_keeps_document() -> Result
     let directory = WindowSaveDir::create("aline-window-close-save-failed")?;
     let target = directory.0.join("notes.md");
     fs::write(&target, b"x\n")?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     open_window_document(&mut state, &target, b"x\n")?;
     open_window_block(&mut state, SelectionSpec::new(0, 0))?;
     window_type(&mut state, 1, "a")?;
@@ -2624,7 +2692,7 @@ fn close_after_failed_save_reports_retry_guidance_and_keeps_document() -> Result
     fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o555))?;
     let job = state.request_save().ok_or("首次保存应返回后台工作")?;
     let completion = job.run();
-    let settlement = state.settle_save(completion);
+    let settlement = state.settle_save(state.owner(), completion);
     fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o755))?;
     assert_eq!(settlement.feedback, Some("document.save_failed"));
 
@@ -2650,7 +2718,7 @@ fn close_success_spawns_cleanup_only_after_retirement() -> Result<(), Box<dyn Er
     let target = fixture.path().join("notes.md");
     fs::write(&target, b"x\n")?;
     let root = fixture.temp_root()?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     configure_window_recovery(&mut state, &fixture.store, root.clone())?;
     open_window_document(&mut state, &target, b"x\n")?;
     assert_eq!(state.arm_recovery(0), Some(10_000));
@@ -2730,7 +2798,7 @@ fn startup_creates_recovery_dirs_and_scans_once() -> Result<(), Box<dyn Error>> 
     let runtime = production_recovery_with(Some(&home), true);
     assert!(runtime.config.is_some(), "macOS 注入 HOME 时应启用恢复");
     assert!(runtime.feedback.is_none());
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     let store = state
         .install_recovery_runtime(runtime)
         .ok_or("启用后应安装存储")?;
@@ -2773,7 +2841,7 @@ fn startup_scan_failure_allows_retry_without_auto_rescan() -> Result<(), Box<dyn
     let home = directory.0.join("home");
     fs::create_dir_all(home.join("Library/Application Support"))?;
     let runtime = production_recovery_with(Some(&home), true);
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     state
         .install_recovery_runtime(runtime)
         .ok_or("启用后应安装存储")?;
@@ -2801,7 +2869,7 @@ fn startup_without_home_disables_recovery_and_keeps_editing_available() -> Resul
     assert!(runtime.config.is_none());
     assert!(runtime.temp_root.is_none());
     assert_eq!(runtime.feedback, Some("document.recovery_disabled"));
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     assert!(state.install_recovery_runtime(runtime).is_none());
     assert_eq!(state.feedback_key(), Some("document.recovery_disabled"));
     assert!(state.begin_startup_scan().is_none());
@@ -2815,7 +2883,7 @@ fn startup_without_home_disables_recovery_and_keeps_editing_available() -> Resul
     window_type(&mut state, 1, "a")?;
     let job = state.request_save().ok_or("应返回保存工作")?;
     assert_eq!(
-        state.settle_save(job.run()).feedback,
+        state.settle_save(state.owner(), job.run()).feedback,
         Some("document.save_saved")
     );
     assert_eq!(fs::read(&target)?, b"xa\n");
@@ -3000,7 +3068,7 @@ fn starting_open_invalidates_in_flight_restore_and_cleans_materialized_resources
         }],
     )?;
     let scan = ok(fixture.store.scan())?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     assert!(state.panel.install_scan(1, &scan));
     let job = match state.panel.request(
         RecoveryPanelAction::Restore { document },
@@ -3069,7 +3137,7 @@ fn in_flight_read_makes_recovered_open_busy_and_cleans_materialized_resources()
         }],
     )?;
     let scan = ok(fixture.store.scan())?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     assert!(state.panel.install_scan(1, &scan));
     let job = match state.panel.request(
         RecoveryPanelAction::Restore { document },
@@ -3139,7 +3207,7 @@ fn adopted_recovered_resources_survive_restore() -> Result<(), Box<dyn Error>> {
         }],
     )?;
     let scan = ok(fixture.store.scan())?;
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     assert!(state.panel.install_scan(1, &scan));
     let job = match state.panel.request(
         RecoveryPanelAction::Restore { document },
@@ -3512,7 +3580,7 @@ fn media_budget_env_parsing_is_explicit_and_fail_closed() -> Result<(), Box<dyn 
 #[test]
 fn chooser_routes_supported_image_extensions_to_preview_without_opening_a_document()
 -> Result<(), Box<dyn Error>> {
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     let request = state.request_open()?;
     let outcome =
         state.accept_dialog_routed(&request, Ok(Some(vec![PathBuf::from("photo.PNG")])), true);
@@ -3532,7 +3600,7 @@ fn chooser_routes_supported_image_extensions_to_preview_without_opening_a_docume
 
 #[test]
 fn chooser_keeps_markdown_on_the_readonly_document_path() -> Result<(), Box<dyn Error>> {
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     let request = state.request_open()?;
     let job =
         match state.accept_dialog_routed(&request, Ok(Some(vec![PathBuf::from("notes.md")])), true)
@@ -3555,7 +3623,7 @@ fn chooser_keeps_markdown_on_the_readonly_document_path() -> Result<(), Box<dyn 
 
 #[test]
 fn chooser_reports_disabled_preview_and_cancels_the_pending_open() -> Result<(), Box<dyn Error>> {
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     let request = state.request_open()?;
     let outcome =
         state.accept_dialog_routed(&request, Ok(Some(vec![PathBuf::from("photo.png")])), false);
@@ -3569,7 +3637,7 @@ fn chooser_reports_disabled_preview_and_cancels_the_pending_open() -> Result<(),
 
 #[test]
 fn chooser_stale_image_selection_does_not_start_a_preview() -> Result<(), Box<dyn Error>> {
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     let old = state.request_open()?;
     let latest = state.request_open()?;
     let outcome =
@@ -3591,7 +3659,7 @@ fn chooser_stale_image_selection_does_not_start_a_preview() -> Result<(), Box<dy
 #[test]
 fn chooser_multiple_image_selection_keeps_the_selection_count_error() -> Result<(), Box<dyn Error>>
 {
-    let mut state = super::NativeOpenCoordinator::new(super::open_limits());
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     let request = state.request_open()?;
     let outcome = state.accept_dialog_routed(
         &request,

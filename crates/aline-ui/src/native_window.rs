@@ -83,8 +83,8 @@ use crate::document::{
     RecoveryDocumentId, RecoveryPrepareJob, RecoveryPublishJob, RecoveryRestoreCompletion,
     RecoveryRestoreJob, RecoveryScan, RecoverySettlement, RecoveryStart, RecoveryStore,
     ResourceCleanupJob, ResourceMigrationJob, RestoredRecovery, SaveCommand, SaveJob,
-    SaveRejection, SaveResult, SaveTargetCommand, StageTimer, StageTiming, TempRoot,
-    WriteCompletion, WriteKind,
+    SaveRejection, SaveResult, SaveTargetCommand, SessionOwner, StageTimer, StageTiming, TabId,
+    TempRoot, WindowId, WriteCompletion, WriteKind,
 };
 use crate::fonts::{FontEnvironment, FontStatus};
 use crate::image_preview::{
@@ -258,6 +258,10 @@ impl TargetRequest {
 
 /// 无 GPUI 的窗口协调规则；会话继续独占文档与请求资格。
 pub(super) struct NativeOpenCoordinator {
+    /// 本窗口唯一 Markdown 标签的会话身份；写盘/外改/恢复回执按它判定归属。
+    ///
+    /// 单标签阶段由构造方给出且不再变化；多标签接线（3.1）后由标签宿主分配。
+    owner: SessionOwner,
     session: ReadonlySession,
     reading: bool,
     queued: Option<ReadonlyOpenJob>,
@@ -348,8 +352,10 @@ pub(super) enum DialogOutcome {
 }
 
 impl NativeOpenCoordinator {
-    pub(super) fn new(limits: ReadonlyOpenLimits) -> Self {
+    /// 建立窗口的唯一 Markdown 会话；身份由宿主分配并保持到窗口销毁。
+    pub(super) fn new(owner: SessionOwner, limits: ReadonlyOpenLimits) -> Self {
         Self {
+            owner,
             session: ReadonlySession::new(limits),
             reading: false,
             queued: None,
@@ -367,6 +373,20 @@ impl NativeOpenCoordinator {
             startup_scan_generation: 0,
             large_document_source_threshold: readonly_layout::default_source_threshold(),
         }
+    }
+
+    /// 测试用协调器：合成窗口身份，不参与宿主分配。
+    #[cfg(test)]
+    pub(super) fn for_test(limits: ReadonlyOpenLimits) -> Self {
+        Self::new(
+            SessionOwner::new(WindowId::from_value(0), TabId::from_value(1)),
+            limits,
+        )
+    }
+
+    /// 本窗口 Markdown 标签的会话身份。
+    pub(super) const fn owner(&self) -> SessionOwner {
+        self.owner
     }
 
     /// 设置发布方在有效配置变化时写入阈值；不改变已打开文档的当前视图。
@@ -602,8 +622,20 @@ impl NativeOpenCoordinator {
         }
     }
 
+    /// 回执是否属于本窗口当前标签；外来标签的迟到结果一律丢弃。
+    fn owns(&self, owner: SessionOwner) -> bool {
+        owner == self.owner
+    }
+
     /// 保存结算结果；反馈键已按手工/自动入口选定。
-    pub(super) fn settle_save(&mut self, completion: WriteCompletion) -> SaveSettlement {
+    pub(super) fn settle_save(
+        &mut self,
+        owner: SessionOwner,
+        completion: WriteCompletion,
+    ) -> SaveSettlement {
+        if !self.owns(owner) {
+            return SaveSettlement { feedback: None };
+        }
         let automatic = matches!(self.save_host, SaveHost::Running { automatic: true });
         if matches!(self.save_host, SaveHost::Running { .. }) {
             self.save_host = SaveHost::Idle;
@@ -1062,9 +1094,13 @@ impl NativeOpenCoordinator {
     /// 结算完成项；不改 save_host。
     pub(super) fn external_check_finished(
         &mut self,
+        owner: SessionOwner,
         completion: ExternalCheckCompletion,
         now_millis: u64,
     ) -> ExternalHostOutcome {
+        if !self.owns(owner) {
+            return ExternalHostOutcome::default();
+        }
         self.external_checking = false;
         let intent = completion.intent();
         let Some(document) = self.session.document_mut() else {
@@ -1214,9 +1250,13 @@ impl NativeOpenCoordinator {
     /// 结算后台发布；外来标签返回 None。
     pub(super) fn recovery_settled(
         &mut self,
+        owner: SessionOwner,
         settlement: RecoverySettlement,
         now: u64,
     ) -> Option<&'static str> {
+        if !self.owns(owner) {
+            return None;
+        }
         self.session
             .document_mut()
             .and_then(|document| document.recovery_settled(settlement, now))
@@ -1994,6 +2034,7 @@ pub(crate) fn open_initial_window(
     copy: NativeWindowCopy,
     preferences: preferences::Preferences,
     theme_root: Option<PathBuf>,
+    window_id: WindowId,
 ) -> Result<(), String> {
     cx.bind_keys([
         KeyBinding::new("cmd-n", NewDocument, Some("M1Window")),
@@ -2079,8 +2120,9 @@ pub(crate) fn open_initial_window(
         },
         move |window, cx| {
             window.set_window_title(copy.title.as_ref());
-            let entity =
-                cx.new(|cx| NativeDocumentWindow::new(copy, preferences, theme_root, window, cx));
+            let entity = cx.new(|cx| {
+                NativeDocumentWindow::new(copy, preferences, theme_root, window_id, window, cx)
+            });
             let weak = entity.downgrade();
             window.on_window_should_close(cx, move |_, cx| {
                 weak.update(cx, |this, cx| {
@@ -2211,6 +2253,7 @@ impl NativeDocumentWindow {
         copy: NativeWindowCopy,
         preferences: preferences::Preferences,
         theme_root: Option<PathBuf>,
+        window_id: WindowId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -2225,7 +2268,10 @@ impl NativeDocumentWindow {
         let settings = preferences.settings().effective();
         let mut fonts = FontEnvironment::new();
         fonts.activate_bundled(cx.text_system().as_ref(), BUNDLED_FONTS);
-        let mut state = NativeOpenCoordinator::new(open_limits());
+        // 首个 Markdown 标签使用 WindowTabs 的首个编号（从 1 开始）；
+        // 多标签接线（3.1）后改由标签宿主分配，身份仍由应用宿主给的窗口编号限定。
+        let owner = SessionOwner::new(window_id, TabId::from_value(1));
+        let mut state = NativeOpenCoordinator::new(owner, open_limits());
         state.set_large_document_source_threshold(
             settings.editor.large_document_source_threshold_bytes,
         );
@@ -3335,6 +3381,8 @@ impl NativeDocumentWindow {
             cx.notify();
             return;
         };
+        // 捕获派生时的标签身份；标签关闭后重开的迟到回执不得落到新文档。
+        let owner = self.state.owner();
         let work = cx.background_executor().spawn(async move { job.run() });
         self.external_task = Some(cx.spawn_in(window, async move |weak, cx| {
             let completion = work.await;
@@ -3342,7 +3390,9 @@ impl NativeDocumentWindow {
                 this.external_task = None;
                 let now_millis =
                     u64::try_from(this.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let outcome = this.state.external_check_finished(completion, now_millis);
+                let outcome = this
+                    .state
+                    .external_check_finished(owner, completion, now_millis);
                 if let Some(key) = outcome.feedback {
                     this.state.feedback = Some(key);
                 }
@@ -3560,6 +3610,8 @@ impl NativeDocumentWindow {
         let Some(task_id) = self.recovery_slot.begin_work() else {
             return;
         };
+        // 捕获派生时的标签身份；发布回执只结算原标签。
+        let owner = self.state.owner();
         let work = cx.background_executor().spawn(async move { job.run() });
         self.recovery_task = Some(cx.spawn_in(window, async move |weak, cx| {
             let settlement = work.await;
@@ -3570,7 +3622,7 @@ impl NativeDocumentWindow {
                 }
                 this.recovery_task = None;
                 let now = this.now_millis();
-                let feedback = this.state.recovery_settled(settlement, now);
+                let feedback = this.state.recovery_settled(owner, settlement, now);
                 this.state.apply_recovery_feedback(feedback);
                 this.arm_recovery(window, cx);
                 this.update_menu(cx);
@@ -3612,6 +3664,8 @@ impl NativeDocumentWindow {
 
     /// 后台执行真实写盘；完成后回到窗口结算并显示本地化反馈。
     fn start_save(&mut self, job: SaveJob, window: &Window, cx: &mut Context<Self>) {
+        // 捕获派生时的标签身份；写盘回执只结算原标签。
+        let owner = self.state.owner();
         let work = cx.background_executor().spawn(async move { job.run() });
         self.save_task =
             Some(cx.spawn_in(window, async move |weak, cx| {
@@ -3624,7 +3678,7 @@ impl NativeDocumentWindow {
                             .session()
                             .document()
                             .map(|document| document.core().version());
-                        let settlement = this.state.settle_save(completion);
+                        let settlement = this.state.settle_save(owner, completion);
                         // 图片迁移发布的引用补丁会使阅读投影和查找结果失效。
                         if this.state.session().document().is_some_and(|document| {
                             Some(document.core().version()) != version_before

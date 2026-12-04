@@ -876,7 +876,7 @@ mod tests {
         } else {
             read_only_limits()
         };
-        let mut state = NativeOpenCoordinator::new(limits);
+        let mut state = NativeOpenCoordinator::for_test(limits);
         let job = open_job(&mut state)?;
         let (_, applied) = state.read_finished(job.read_with(&Files(bytes)), false, |_| Ok(()));
         assert_eq!(applied, Some(()));
@@ -931,7 +931,7 @@ mod tests {
     fn open_untitled(
         temp_root: crate::document::TempRoot,
     ) -> Result<NativeOpenCoordinator, Box<dyn Error>> {
-        let mut state = NativeOpenCoordinator::new(open_limits());
+        let mut state = NativeOpenCoordinator::for_test(open_limits());
         state.session.configure_temp_root(Some(temp_root));
         let job = open_job(&mut state)?;
         let (_, applied) = state.read_finished(job.read_with(&Files(b"x\n")), false, |_| Ok(()));
@@ -1613,7 +1613,7 @@ mod tests {
 
     #[test]
     fn clipboard_never_reads_without_an_editable_document() -> Result<(), Box<dyn Error>> {
-        let mut empty = NativeOpenCoordinator::new(open_limits());
+        let mut empty = NativeOpenCoordinator::for_test(open_limits());
         let mut readonly = open(b"readonly", false)?;
         let mut reads = 0;
         for (state, expected) in [

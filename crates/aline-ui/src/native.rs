@@ -7,6 +7,7 @@ use std::time::Duration;
 use aline_app_core::{AppearanceMode, LanguagePreference, Locale, SettingsIssue, Translator};
 use gpui::{App, Application, Platform, QuitMode};
 
+use crate::application::window_identity::WindowIdentity;
 use crate::native_window::{
     NativeWindowCopy, media_assets::MediaAssets, open_initial_window, preferences, settings_store,
 };
@@ -60,7 +61,9 @@ pub(super) fn run(
             });
             // 后端诊断只用于判断成败，不拼进用户可见文案（铁律 7）。
             let preferences = preferences::Preferences::new(loaded, system_locale, fallback_used);
-            if open_initial_window(cx, copy, preferences, theme_root).is_err() {
+            // 窗口编号由应用宿主统一分配且只增，窗口关闭后的迟到回执按身份丢弃。
+            let window_id = cx.default_global::<WindowIdentity>().allocate();
+            if open_initial_window(cx, copy, preferences, theme_root, window_id).is_err() {
                 report_startup_failure(&window_failed);
             }
             cx.activate(true);
