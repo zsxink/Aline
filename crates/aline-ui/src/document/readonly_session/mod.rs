@@ -1465,6 +1465,30 @@ impl ReadonlyDocument {
             })
     }
 
+    /// 标签栏修改标识：当前文本与保存基线不同即为 `true`。
+    ///
+    /// 只回答“有没有未保存的差异”，不表达保存中、迁移等待或关闭决策；
+    /// 这些状态由标签栏的关闭入口另行处理。无法证明相等时保守判为有修改。
+    pub(crate) fn tab_modified(&mut self) -> bool {
+        if self.pending_migration.is_some() {
+            return true;
+        }
+        let Ok(snapshot) = self.current_snapshot() else {
+            return true;
+        };
+        match self.persistence.as_ref() {
+            Some(coordinator) => coordinator.is_dirty(&snapshot),
+            None => !snapshot
+                .full_text(self.limits.text())
+                .is_ok_and(|text| text == self.baseline.source()),
+        }
+    }
+
+    /// 关闭是否就绪；与关闭流程使用同一判定，供批量预检不碰文档。
+    pub(crate) fn close_ready(&mut self) -> bool {
+        self.close_status() == CloseStatus::Ready
+    }
+
     /// 捕获清理任务所需的恢复引用上下文；不移动资源目录，供替换在
     /// `prepare` 成功后再退役旧文档资源。
     pub(crate) fn recovery_cleanup_context(&self) -> Option<(RecoveryStore, RecoveryDocumentId)> {

@@ -34,6 +34,7 @@ mod recovery_runtime;
 mod recovery_slot;
 pub(super) mod settings_store;
 mod shell;
+mod tab_bar;
 mod table_commands;
 mod text_field;
 mod theme_assets;
@@ -75,8 +76,9 @@ use aline_plugin::CapabilityId;
 use aline_source::StorageBudget;
 use gpui::{
     App, Bounds, Context, Entity, ExternalPaths, FocusHandle, Image, KeyBinding, Menu, MenuItem,
-    MouseButton, ObjectFit, PathPromptOptions, Role, SharedString, Subscription, Task, Window,
-    WindowAppearance, WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, rgba, size,
+    MouseButton, ObjectFit, PathPromptOptions, Role, ScrollHandle, SharedString, Subscription,
+    Task, Window, WindowAppearance, WindowBounds, WindowOptions, div, img, prelude::*, px, rgb,
+    rgba, size,
 };
 
 use crate::document::{
@@ -95,7 +97,7 @@ use crate::image_preview::{
     FileVersion, ImageSize, PreviewEnable, PreviewFailure, PreviewPhase, PreviewSlot, PreviewView,
     PreviewViewport, failure_from_body_image, file_version,
 };
-use crate::window_tabs::{TabEntry, WindowTabs};
+use crate::window_tabs::{TabEntry, TabKind, WindowTabs};
 use crate::{
     DocLimits, DocumentId, EditorMode, ModeSwitchOutcome, OpenDisposition, OpenError,
     OpenRequestId, ParseRefreshJob, PluginGate, PublicationKind, PublicationOutcome,
@@ -268,6 +270,46 @@ impl TargetRequest {
     }
 }
 
+/// 标签栏单个标签的展示快照；不借用文档或会话。
+///
+/// 名称取文件名，未命名或无文档的 Markdown 标签为 `None`，由渲染层显示
+/// 本地化占位；完整路径用于同名区分与无障碍名称。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct TabView {
+    id: TabId,
+    name: Option<String>,
+    path: Option<PathBuf>,
+    modified: bool,
+    active: bool,
+}
+
+impl TabView {
+    /// 稳定标签 ID。
+    pub(super) const fn id(&self) -> TabId {
+        self.id
+    }
+
+    /// 文件名；无路径时为 `None`。
+    pub(super) fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// 完整路径；无路径时为 `None`。
+    pub(super) fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// 是否有未保存编辑。
+    pub(super) const fn modified(&self) -> bool {
+        self.modified
+    }
+
+    /// 是否为活动标签。
+    pub(super) const fn active(&self) -> bool {
+        self.active
+    }
+}
+
 /// 无 GPUI 的窗口协调规则；会话继续独占文档与请求资格。
 pub(super) struct NativeOpenCoordinator {
     /// 本窗口活动 Markdown 标签的会话身份；写盘/外改/恢复回执按它判定归属。
@@ -303,6 +345,10 @@ pub(super) struct NativeOpenCoordinator {
     recovery_temp_root: Option<TempRoot>,
     /// 生效的大文档阈值（字节）；由设置发布方写入，影响后续打开的初始视图。
     large_document_source_threshold: usize,
+    /// 非活动标签关闭后待退役的恢复谱系；由 `take_retired` 与活动会话一并交出。
+    retired_closed_recoveries: Vec<RecoveryCloseJob>,
+    /// 非活动标签关闭后待清理的资源目录。
+    retired_closed_cleanups: Vec<ResourceCleanupJob>,
 }
 
 /// 外改检查结算后窗口应执行的副作用；反馈键已选定。
@@ -399,6 +445,8 @@ impl NativeOpenCoordinator {
             recovery_store: None,
             recovery_temp_root: None,
             large_document_source_threshold: readonly_layout::default_source_threshold(),
+            retired_closed_recoveries: Vec::new(),
+            retired_closed_cleanups: Vec::new(),
         }
     }
 
@@ -417,6 +465,125 @@ impl NativeOpenCoordinator {
     /// 活动标签；空窗口为 `None`。
     pub(super) fn active_tab(&self) -> Option<TabId> {
         self.tabs.active()
+    }
+
+    /// 按界面顺序生成标签栏快照：名称、路径、修改标识与活动项。
+    ///
+    /// 名称取文件名；未命名、无文档或空标签的 Markdown 标签为 `None`，由
+    /// 渲染层显示占位。修改标识只读取该标签自己的会话，不落到活动文档。
+    pub(super) fn tab_views(&mut self) -> Vec<TabView> {
+        let active = self.tabs.active();
+        let entries: Vec<(TabId, Option<SessionOwner>, Option<PathBuf>)> = self
+            .tabs
+            .entries()
+            .map(|entry| {
+                (
+                    entry.id(),
+                    entry.owner(),
+                    entry.image_path().map(Path::to_path_buf),
+                )
+            })
+            .collect();
+        entries
+            .into_iter()
+            .map(|(id, owner, image_path)| {
+                let path = match (owner, image_path) {
+                    (_, Some(image)) => Some(image),
+                    (Some(owner), None) => self
+                        .sessions
+                        .session(owner)
+                        .and_then(|session| session.document())
+                        .map(|document| document.path().to_path_buf())
+                        .filter(|path| !path.as_os_str().is_empty()),
+                    (None, None) => None,
+                };
+                let name = path
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map(|name| name.to_string_lossy().into_owned());
+                let modified = owner.is_some_and(|owner| {
+                    self.sessions
+                        .session_mut(owner)
+                        .and_then(|session| session.document_mut())
+                        .is_some_and(ReadonlyDocument::tab_modified)
+                });
+                TabView {
+                    id,
+                    name,
+                    path,
+                    modified,
+                    active: active == Some(id),
+                }
+            })
+            .collect()
+    }
+
+    /// 关闭一个未激活的标签，仅当它已就绪（已保存，无在途保存或迁移）。
+    ///
+    /// 成功时不改变活动标签：文档标签移除其会话，图片标签没有会话只需
+    /// 移除条目。脏或在途的文档标签保持原样并给出阻塞原因，保护对话框与
+    /// 选择归 4.2。活动标签必须走常规关闭流程，这里返回 `false`。
+    pub(super) fn close_inactive_tab(&mut self, id: TabId) -> bool {
+        if self.tabs.active() == Some(id) {
+            return false;
+        }
+        let Some(entry) = self.tabs.entry(id) else {
+            return false;
+        };
+        let image = entry.kind() == TabKind::Image;
+        let Some(owner) = entry.owner() else {
+            if !image {
+                return false;
+            }
+            return self.finish_inactive_close(id);
+        };
+        let Some(mut session) = self.sessions.remove(owner) else {
+            return false;
+        };
+        if session.close_document_with(|_| ()).is_err() {
+            let key = session.close_blocked_key();
+            // 拒绝路径未改动会话；放回原槽，保持“标签必有会话”。
+            let _ = self.sessions.insert(owner, session);
+            self.feedback = Some(key);
+            return false;
+        }
+        self.retired_closed_recoveries
+            .extend(session.take_retired_recoveries());
+        self.retired_closed_cleanups
+            .extend(session.take_retired_cleanups());
+        self.finish_inactive_close(id)
+    }
+
+    /// 关闭未激活标签的最后一步；调用方已确认可以关闭。
+    fn finish_inactive_close(&mut self, id: TabId) -> bool {
+        if self.open_return_tab == Some(id) {
+            self.open_return_tab = None;
+        }
+        if self.tabs.close(id).is_none() {
+            return false;
+        }
+        self.feedback = None;
+        true
+    }
+
+    /// 批量关闭前的只读预检：返回首个阻塞原因，不关闭任何标签。
+    ///
+    /// 只看每个标签自己的文档：有未保存差异、在途保存/组合或需要迁移决策
+    /// 都算阻塞。图片标签没有文档，总是就绪。调用方据此避免部分关闭。
+    pub(super) fn close_all_blocker(&mut self) -> Option<&'static str> {
+        let owners: Vec<Option<SessionOwner>> = self.tabs.entries().map(TabEntry::owner).collect();
+        for owner in owners.into_iter().flatten() {
+            let Some(session) = self.sessions.session_mut(owner) else {
+                continue;
+            };
+            let blocked = session
+                .document_mut()
+                .is_some_and(|document| document.tab_modified() || !document.close_ready());
+            if blocked {
+                return Some(session.close_blocked_key());
+            }
+        }
+        None
     }
 
     /// 新建空 Markdown 标签并激活；在途打开或标签选择中拒绝。
@@ -449,10 +616,20 @@ impl NativeOpenCoordinator {
         Some(owner)
     }
 
-    /// 激活现存标签；未知 ID 或在途打开时返回 `false` 且不改活动项。
+    /// 激活现存标签；未知 ID、图片标签或在途打开时返回 `false` 且不改活动项。
+    ///
+    /// 图片标签的视口与预览切换归 3.4；在那之前拒绝激活，避免活动项与
+    /// `owner` 脱节。
     pub(super) fn activate_tab(&mut self, id: TabId) -> bool {
         if self.tabs.active() == Some(id) {
             return true;
+        }
+        if !self
+            .tabs
+            .entry(id)
+            .is_some_and(|entry| entry.kind() == TabKind::Document)
+        {
+            return false;
         }
         if let Some(key) = self.tab_change_blocker() {
             self.feedback = Some(key);
@@ -1054,12 +1231,15 @@ impl NativeOpenCoordinator {
 
     /// 取走关闭/替换后待执行的两类任务：恢复退役在前，资源清理在后。
     pub(super) fn take_retired(&mut self) -> (Vec<RecoveryCloseJob>, Vec<ResourceCleanupJob>) {
-        (
-            self.take_retired_recoveries(),
+        let mut recoveries = std::mem::take(&mut self.retired_closed_recoveries);
+        recoveries.extend(self.take_retired_recoveries());
+        let mut cleanups = std::mem::take(&mut self.retired_closed_cleanups);
+        cleanups.extend(
             self.session_mut()
                 .map(|session| session.take_retired_cleanups())
                 .unwrap_or_default(),
-        )
+        );
+        (recoveries, cleanups)
     }
 
     /// 装配生产恢复运行时；失败返回 None 并保留反馈键。
@@ -2133,6 +2313,10 @@ pub(super) struct NativeWindowCopy {
     new_tab: SharedString,
     next_tab: SharedString,
     previous_tab: SharedString,
+    close_all_tabs: SharedString,
+    tab_list: SharedString,
+    tab_modified: SharedString,
+    tab_list_empty: SharedString,
     open: SharedString,
     save: SharedString,
     save_as: SharedString,
@@ -2332,6 +2516,10 @@ impl NativeWindowCopy {
             new_tab: text("action.new_tab")?,
             next_tab: text("action.next_tab")?,
             previous_tab: text("action.previous_tab")?,
+            close_all_tabs: text("action.close_all_tabs")?,
+            tab_list: text("action.tab_list")?,
+            tab_modified: text("document.tab_modified")?,
+            tab_list_empty: text("document.tab_list_empty")?,
             open: text("action.open")?,
             save: text("action.save")?,
             save_as: text("action.save_as")?,
@@ -2741,6 +2929,12 @@ struct NativeDocumentWindow {
     preview_task: Option<(u64, Task<()>)>,
     /// 左键拖拽平移的上一个位置。
     preview_drag: Option<(f32, f32)>,
+    /// 标签栏横向滚动；滚轮按轴映射驱动，不显示滚动条。
+    tab_scroll: ScrollHandle,
+    /// 上一帧用于滚动揭示的活动标签；避免每帧重复滚动。
+    last_active_tab: Option<TabId>,
+    /// 标签列表面板是否打开。
+    tab_list_open: bool,
 }
 
 impl NativeDocumentWindow {
@@ -2879,6 +3073,9 @@ impl NativeDocumentWindow {
             preview_image: None,
             preview_task: None,
             preview_drag: None,
+            tab_scroll: ScrollHandle::new(),
+            last_active_tab: None,
+            tab_list_open: false,
         };
         if state.probe.is_some() {
             cx.spawn_in(window, async move |weak, cx| {
@@ -6293,6 +6490,10 @@ impl Render for NativeDocumentWindow {
                 })
                 .child(content_body),
         );
+        // 标签栏与列表共用同一帧快照：每个标签的修改标识每帧只读取一次。
+        let tab_views = self.state.tab_views();
+        let tab_labels = self.tab_labels(&tab_views);
+        self.reveal_active_tab(&tab_views);
         let root = div()
             .size_full()
             .bg(self.appearance.window_background())
@@ -6385,6 +6586,9 @@ impl Render for NativeDocumentWindow {
                 this.drop_images(paths.paths(), window, cx)
             }))
             .on_action(cx.listener(|this, _: &CancelNavigation, window, cx| {
+                if this.dismiss_tab_list(window, cx) {
+                    return;
+                }
                 if this.dismiss_pdf_margins(window, cx)
                     || this.dismiss_formula_color(window, cx)
                     || this.cancel_code_language_menu(window, cx)
@@ -6471,6 +6675,7 @@ impl Render for NativeDocumentWindow {
             .flex()
             .flex_col()
             .child(toolbar)
+            .child(self.render_tab_bar(&tab_views, &tab_labels, cx))
             // GPUI 0.3.9 采用最后注册的 handler，正文绘制时覆盖此组合借位。
             .children(self.offscreen_input(cx))
             .child(content)
@@ -6479,7 +6684,8 @@ impl Render for NativeDocumentWindow {
             .children(self.render_table_menu(window, cx))
             .children(self.render_code_language_menu(window, cx))
             .children(self.render_context_menu(window, cx))
-            .children(self.render_insert_dialog(cx));
+            .children(self.render_insert_dialog(cx))
+            .children(self.render_tab_list(&tab_views, &tab_labels, cx));
         #[cfg(debug_assertions)]
         let root = root.on_action(cx.listener(|this, _: &ReportLayout, _, _| {
             if let Some(reader) = &this.reader {

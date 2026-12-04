@@ -428,6 +428,37 @@ mod tests {
     }
 
     #[test]
+    fn tab_modified_tracks_only_this_sessions_unsaved_edits() -> Result<(), Box<dyn Error>> {
+        let directory = TempDir::create("aline-sessions-tab-modified")?;
+        let a_path = directory.0.join("a.md");
+        fs::write(&a_path, b"x\n")?;
+
+        let mut session = open_editable(&a_path)?;
+        let modified = |session: &mut ReadonlySession| -> Result<bool, Box<dyn Error>> {
+            Ok(session
+                .document_mut()
+                .ok_or("应存在可编辑文档")?
+                .tab_modified())
+        };
+        assert!(!modified(&mut session)?, "刚打开的文档不应显示修改标识");
+
+        open_block(&mut session)?;
+        type_text(&mut session, 1, "a")?;
+        assert!(modified(&mut session)?, "未保存编辑应显示修改标识");
+
+        let completion = run_save(&mut session)?;
+        assert_eq!(
+            session
+                .document_mut()
+                .ok_or("应存在可编辑文档")?
+                .settle_save_command(completion),
+            SaveResult::Saved
+        );
+        assert!(!modified(&mut session)?, "保存结算后应清除修改标识");
+        Ok(())
+    }
+
+    #[test]
     fn single_session_construction_keeps_the_owner_addressable() -> Result<(), Box<dyn Error>> {
         let address = owner(3, 7);
         let sessions =

@@ -12,6 +12,8 @@ pub mod media;
 mod plugins;
 mod quit_flow;
 pub mod render_worker;
+/// 标签栏展示模型：同名消歧与完整路径；不依赖 GPUI。
+mod tab_strip;
 pub mod theme_import;
 /// 窗口标签与会话绑定；原生多窗接线（2.2/3.1）前只由 crate 内测试驱动。
 #[cfg_attr(not(test), allow(dead_code))]

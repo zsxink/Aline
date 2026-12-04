@@ -4488,3 +4488,197 @@ fn locating_a_path_matches_its_canonical_form() -> Result<(), Box<dyn Error>> {
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn tab_views_report_name_path_and_modified_state_per_tab() -> Result<(), Box<dyn Error>> {
+    let directory = WindowSaveDir::create("aline-tab-views")?;
+    let a_path = directory.0.join("a.md");
+    let b_path = directory.0.join("b.md");
+    std::fs::write(&a_path, b"a\n")?;
+    std::fs::write(&b_path, b"b\n")?;
+
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    open_window_document(&mut state, &a_path, b"a\n")?;
+    let a_owner = state.owner();
+    assert!(state.prepare_open_target());
+    open_window_document(&mut state, &b_path, b"b\n")?;
+    let b_tab = state.active_tab().ok_or("缺少活动标签")?;
+
+    let views = state.tab_views();
+    assert_eq!(views.len(), 2);
+    assert_eq!(views[0].name(), Some("a.md"));
+    assert_eq!(views[0].path(), Some(a_path.as_path()));
+    assert!(!views[0].modified());
+    assert!(!views[0].active());
+    assert_eq!(views[1].name(), Some("b.md"));
+    assert_eq!(views[1].path(), Some(b_path.as_path()));
+    assert!(!views[1].modified());
+    assert!(views[1].active());
+    assert_eq!(views[1].id(), b_tab);
+
+    // 后台标签的编辑只改变该标签的修改标识。
+    {
+        let document = state
+            .session_mut_at(a_owner)
+            .and_then(|session| session.document_mut())
+            .ok_or("缺少 A 标签会话")?;
+        let len = document.baseline().source().len();
+        document
+            .edit_core()?
+            .open_block(0..len, SelectionSpec::new(0, 0))?;
+        document.edit_core()?.type_text(1, "x", 0)?;
+    }
+    let views = state.tab_views();
+    assert!(views[0].modified(), "A 标签应显示自己的未保存编辑");
+    assert!(!views[1].modified(), "B 标签不得继承 A 的修改标识");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn closing_an_inactive_tab_removes_only_its_own_tab() -> Result<(), Box<dyn Error>> {
+    let directory = WindowSaveDir::create("aline-tab-close")?;
+    let a_path = directory.0.join("a.md");
+    let b_path = directory.0.join("b.md");
+    std::fs::write(&a_path, b"a\n")?;
+    std::fs::write(&b_path, b"b\n")?;
+
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    open_window_document(&mut state, &a_path, b"a\n")?;
+    let a_tab = state.active_tab().ok_or("缺少首个标签")?;
+    assert!(state.prepare_open_target());
+    open_window_document(&mut state, &b_path, b"b\n")?;
+    let b_tab = state.active_tab().ok_or("缺少第二个标签")?;
+    assert!(state.activate_tab(a_tab));
+
+    assert!(
+        state.close_inactive_tab(b_tab),
+        "未激活的干净标签应可直接关闭"
+    );
+    assert_eq!(state.tab_count(), 1);
+    assert_eq!(
+        state.active_tab(),
+        Some(a_tab),
+        "关闭其它标签不得改变活动项"
+    );
+    let views = state.tab_views();
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].id(), a_tab);
+    assert_eq!(views[0].name(), Some("a.md"));
+
+    assert!(
+        !state.close_inactive_tab(a_tab),
+        "活动标签必须走常规关闭流程"
+    );
+
+    // 脏的非活动标签保持原样，并给出可执行的阻塞原因。
+    assert!(state.prepare_open_target());
+    open_window_document(&mut state, &b_path, b"b\n")?;
+    let dirty_tab = state.active_tab().ok_or("缺少脏标签")?;
+    let dirty_owner = state.owner();
+    {
+        let document = state
+            .session_mut_at(dirty_owner)
+            .and_then(|session| session.document_mut())
+            .ok_or("缺少脏标签会话")?;
+        let len = document.baseline().source().len();
+        document
+            .edit_core()?
+            .open_block(0..len, SelectionSpec::new(0, 0))?;
+        document.edit_core()?.type_text(1, "x", 0)?;
+    }
+    assert!(state.activate_tab(a_tab));
+    assert!(!state.close_inactive_tab(dirty_tab), "脏标签不得被静默关闭");
+    assert_eq!(state.tab_count(), 2);
+    assert_eq!(
+        state.feedback_key(),
+        Some("document.close_pending_changes"),
+        "应提示先结算未保存编辑"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn closing_an_inactive_image_tab_needs_no_session() -> Result<(), Box<dyn Error>> {
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let document_tab = state.active_tab().ok_or("缺少首个标签")?;
+    let image = state
+        .tabs
+        .open_image(PathBuf::from("/tmp/aline-picture.png"))
+        .map_err(|error| error.to_string())?;
+    assert_eq!(state.active_tab(), Some(image));
+    assert!(state.activate_tab(document_tab), "应可切回文档标签");
+
+    assert!(
+        state.close_inactive_tab(image),
+        "图片标签没有会话，应直接关闭"
+    );
+    assert_eq!(state.tab_count(), 1);
+    assert_eq!(state.active_tab(), Some(document_tab));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn activating_an_image_tab_is_refused_and_keeps_the_document_active() -> Result<(), Box<dyn Error>>
+{
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let document_tab = state.active_tab().ok_or("缺少首个标签")?;
+    let document_owner = state.owner();
+    let image = state
+        .tabs
+        .open_image(PathBuf::from("/tmp/aline-picture.png"))
+        .map_err(|error| error.to_string())?;
+    assert!(state.activate_tab(document_tab));
+
+    assert!(
+        !state.activate_tab(image),
+        "图片标签的激活由 3.4 接管，这里必须拒绝"
+    );
+    assert_eq!(state.active_tab(), Some(document_tab));
+    assert_eq!(state.owner(), document_owner);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn close_all_precheck_reports_the_first_blocked_tab_before_closing_anything()
+-> Result<(), Box<dyn Error>> {
+    let directory = WindowSaveDir::create("aline-tab-close-all")?;
+    let a_path = directory.0.join("a.md");
+    let b_path = directory.0.join("b.md");
+    std::fs::write(&a_path, b"a\n")?;
+    std::fs::write(&b_path, b"b\n")?;
+
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    open_window_document(&mut state, &a_path, b"a\n")?;
+    assert!(state.prepare_open_target());
+    open_window_document(&mut state, &b_path, b"b\n")?;
+    let b_owner = state.owner();
+    assert_eq!(
+        state.close_all_blocker(),
+        None,
+        "全部干净且就绪时应允许一键关闭"
+    );
+
+    {
+        let document = state
+            .session_mut_at(b_owner)
+            .and_then(|session| session.document_mut())
+            .ok_or("缺少 B 标签会话")?;
+        let len = document.baseline().source().len();
+        document
+            .edit_core()?
+            .open_block(0..len, SelectionSpec::new(0, 0))?;
+        document.edit_core()?.type_text(1, "x", 0)?;
+    }
+    assert_eq!(
+        state.close_all_blocker(),
+        Some("document.close_pending_changes"),
+        "任一标签有未保存编辑时不得部分关闭"
+    );
+    assert_eq!(state.tab_count(), 2, "预检不得移除任何标签");
+    Ok(())
+}

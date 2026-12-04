@@ -14,6 +14,9 @@
 /// 工具栏行高度（原型 44px）。
 pub(super) const TOOLBAR_HEIGHT: f32 = 44.0;
 
+/// 标签栏行高度（原型 36px，UI §4.1）。
+pub(super) const TAB_BAR_HEIGHT: f32 = 36.0;
+
 /// 状态栏行高度（原型 28px）。
 pub(super) const STATUSBAR_HEIGHT: f32 = 28.0;
 
@@ -95,14 +98,14 @@ pub(super) fn content_metrics(window_width: f32, area_width: f32) -> ContentMetr
     }
 }
 
-/// 图片预览视口：窗口逻辑尺寸减去工具栏与状态栏行高，下限 1。
+/// 图片预览视口：窗口逻辑尺寸减去工具栏、标签栏与状态栏行高，下限 1。
 ///
-/// 预览视口只按窗口与固定行高计算，不含标签栏（M4 无标签栏）与通知条；
-/// 通知条出现时实际可见区域更小，适应重算在下一帧按此值收敛。
+/// 预览视口只按窗口与固定行高计算，不含通知条；通知条出现时实际可见
+/// 区域更小，适应重算在下一帧按此值收敛。
 pub(super) fn preview_viewport(width: f32, height: f32) -> (f32, f32) {
     (
         width.max(1.0),
-        (height - TOOLBAR_HEIGHT - STATUSBAR_HEIGHT).max(1.0),
+        (height - TOOLBAR_HEIGHT - TAB_BAR_HEIGHT - STATUSBAR_HEIGHT).max(1.0),
     )
 }
 
@@ -184,10 +187,13 @@ mod tests {
     }
 
     #[test]
-    fn preview_viewport_is_the_content_area_between_toolbar_and_status() {
+    fn preview_viewport_is_the_content_area_between_tab_bar_and_status() {
         let (width, height) = preview_viewport(1200.0, 800.0);
         assert_eq!(width, 1200.0);
-        assert_eq!(height, 800.0 - TOOLBAR_HEIGHT - STATUSBAR_HEIGHT);
+        assert_eq!(
+            height,
+            800.0 - TOOLBAR_HEIGHT - TAB_BAR_HEIGHT - STATUSBAR_HEIGHT
+        );
 
         let (_, tiny) = preview_viewport(100.0, 10.0);
         assert_eq!(tiny, 1.0);
