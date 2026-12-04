@@ -357,6 +357,12 @@ save_busy = "Settings are being written. Please try again in a moment."
 unreadable = "The settings file could not be parsed; defaults are in use."
 invalid_value = "The value for “{field}” is invalid; the default is in use."
 
+[workspace.preference]
+unreadable = "The last workspace preferences could not be parsed; defaults are in use."
+invalid_value = "Some workspace preference fields are invalid; defaults are in use."
+unsupported_version = "The last workspace preferences use an unsupported version; defaults are in use."
+root_unavailable = "The last workspace folder is unavailable. An empty window has been kept."
+
 [diagram]
 menu = "Diagrams"
 follow = "Follow App Appearance"

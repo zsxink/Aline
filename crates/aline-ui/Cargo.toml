@@ -18,6 +18,7 @@ gpui.workspace = true
 usvg.workspace = true
 tiny_skia.workspace = true
 icu_normalizer.workspace = true
+toml.workspace = true
 unicase.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

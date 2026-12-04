@@ -6,6 +6,7 @@
 mod file_actions;
 mod move_plan;
 mod open_input;
+mod preferences;
 #[cfg(test)]
 mod test_support;
 mod tree;
@@ -17,6 +18,12 @@ pub use move_plan::{
     ImpactKind, MoveError, MovePlan, MoveRequest, PathImpact, TrackedPath, plan_move,
 };
 pub use open_input::{OpenInputError, OpenInputs, RejectedOpenInput, resolve_open_inputs};
+pub use preferences::{
+    SidebarPreferences, SidebarView, WORKSPACE_PREFERENCES_MAX_BYTES,
+    WORKSPACE_PREFERENCES_VERSION, WorkspacePreferenceError, WorkspacePreferenceField,
+    WorkspacePreferenceIssue, WorkspacePreferenceIssueReason, WorkspacePreferenceOwner,
+    WorkspacePreferenceStore, WorkspacePreferences, WorkspaceStartup, WorkspaceUseOrder,
+};
 pub use tree::{
     BulkAction, DirectoryState, ScanGeneration, ScanRequest, TreeEntry, TreeEntryKind,
     TreeScanError, WorkspaceTree, scan_directory,

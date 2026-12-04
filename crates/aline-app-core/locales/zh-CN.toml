@@ -357,6 +357,12 @@ save_busy = "设置正在写入，请稍候再改。"
 unreadable = "设置文件无法解析，已使用默认值。"
 invalid_value = "“{field}”的设置值无效，已使用默认值。"
 
+[workspace.preference]
+unreadable = "上次工作区偏好无法解析，已使用默认值。"
+invalid_value = "部分工作区偏好字段无效，已使用默认值。"
+unsupported_version = "上次工作区偏好的版本不受支持，已使用默认值。"
+root_unavailable = "上次使用的工作区文件夹不可用，已保留空窗口。"
+
 [diagram]
 menu = "图表"
 follow = "主题随应用明暗"

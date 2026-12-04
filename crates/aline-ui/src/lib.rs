@@ -40,9 +40,12 @@ pub use document::{
 pub use workspace::{
     BulkAction, DirectoryState, FileActionError, ImpactKind, MoveError, MovePlan, MoveRequest,
     OpenInputError, OpenInputs, PathImpact, RejectedOpenInput, ScanGeneration, ScanRequest,
-    TrackedPath, TreeEntry, TreeEntryKind, TreeScanError, WorkspaceTree, copy_path_text,
-    create_directory, create_file, duplicate_file, plan_move, resolve_open_inputs, reveal_request,
-    scan_directory,
+    SidebarPreferences, SidebarView, TrackedPath, TreeEntry, TreeEntryKind, TreeScanError,
+    WORKSPACE_PREFERENCES_MAX_BYTES, WORKSPACE_PREFERENCES_VERSION, WorkspacePreferenceError,
+    WorkspacePreferenceField, WorkspacePreferenceIssue, WorkspacePreferenceIssueReason,
+    WorkspacePreferenceOwner, WorkspacePreferenceStore, WorkspacePreferences, WorkspaceStartup,
+    WorkspaceTree, WorkspaceUseOrder, copy_path_text, create_directory, create_file,
+    duplicate_file, plan_move, resolve_open_inputs, reveal_request, scan_directory,
 };
 
 use aline_app_core::{CatalogError, Locale, Translator};
