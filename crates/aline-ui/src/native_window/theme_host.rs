@@ -805,7 +805,15 @@ fn source_unavailable() -> ThemeImportFailure {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::fs::symlink, sync::Arc, time::SystemTime};
+    use std::{
+        fs,
+        os::unix::fs::symlink,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
+        time::SystemTime,
+    };
 
     use super::*;
 
@@ -813,8 +821,10 @@ mod tests {
 
     impl TestDirectory {
         fn create() -> Result<Self, Box<dyn std::error::Error>> {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = fs::canonicalize(std::env::temp_dir())?.join(format!(
-                "aline-theme-host-{}-{}",
+                "aline-theme-host-{}-{}-{serial}",
                 std::process::id(),
                 SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)?
