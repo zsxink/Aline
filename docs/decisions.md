@@ -1520,3 +1520,17 @@ M5 交接依赖：共用标签栏、文件树与多窗路径回归（`plugin-ui-
 **仍在登记的缺口：** §47 的其余两项不变——侧栏与位置标题只随滚轮事件同步（拖动滚动条或惯性滚动时不同步）、设置持久化只在 macOS arm64 取证。`==mark==` 背景色按已知限制登记的处置不变，自带字体主题包本版仍不发布。§47 的出口依据、逐 AC 覆盖、V-01～V-09 均未整项通过的结论，以及 M5 入口解锁与交接依赖均不因本次补齐而改变。
 
 **文档同步：** 归档变更 `openspec/changes/archive/2026-12-03-m4-plugins-and-themes/tasks.md` 的 5.4 与 6.3 条目按追加方式补记本决定，未改写 2026-12-03 出口确认时的原始记录。
+
+## 49. 2026-12-04 M5 6.2 复用 `renameatx_np` 的 `RENAME_EXCL` 移动发布
+
+M5 任务 6.2 需要把用户文件的同卷移动做成受检无覆盖发布。任务 1.3 的探针已在本机证明 `renamex_np(RENAME_EXCL)` 的语义：同卷移动保留文件身份 `(dev, ino)`，既有目标返回 `EEXIST` 且双方字节与身份不变，检查后创建的目标同样被拒绝；大小写不敏感 APFS 上仅大小写重命名被接受（目标解析为同一 inode）；跨卷双向 `EXDEV`。Darwin 上 `renamex_np` 以 `AT_FDCWD` 调用同一 `renameatx_np`，后者已列入 §44 的 12 个 extern 函数。
+
+**决定：** 在 `crates/aline-source/src/atomic/move_publish.rs` 经已准入的 `renameatx_np` 传入 `RENAME_EXCL`（`0x0004`）发布同卷排他移动。不新增 extern 函数、不扩大文件与平台范围，§44 的准入条件与其原文不变；本决定只追加 6.2 对新标志的使用事实与证据。
+
+**边界：** 只发布同卷移动，`EXDEV` 明确失败关闭；跨卷移动的应用层策略固定为复制 → 校验 → 删除，不在本模块实现。发布结果区分未发布、已发布并确认、已发布但无法确认（目标缺失、身份变化、不可读、父目录同步失败）；未确认时调用方必须暂停相关写入并重新观察，禁止盲目重试、删源或伪造回滚。父目录解析符号链接后以打开句柄固定，`renameatx_np` 经该句柄执行；发布前后的身份读取仍按路径观察。本模块不声称跨进程 CAS，也不把父目录身份与预检时比较（6.1 预检未记录父目录身份）。
+
+**独立安全评审：** 2026-12-04 由独立只读代理评审提交 42bedae3，结论无 Critical；两条 Important 已修复并复跑门禁：四个发布集成用例收紧为 macOS 门控（非 macOS 实现返回 `UnsupportedPlatform`）；`open_parent` 改为先 `canonicalize` 父目录再打开，修复预检接受符号链接父目录而发布拒绝的契约断裂（模块与计划两层用例先红后绿）。其余为 Minor 覆盖与分类边界，已记入 M5 台账延后处理。评审确认 `renameatx_np` 的既有准入不因本用法扩大，`RENAME_EXCL` 取值、fd 生命周期与 SAFETY 注释成立。
+
+**守卫计数：** §44 记录「当前 21 个 `unsafe` 块对应 21 条 SAFETY」是 2026-11-18 的准入时快照，原文不改写；本次新增 1 个 `unsafe` 块（`rename_exclusive`），现为 22 个块对应 22 条中文 SAFETY，`scripts/check_safety.py` 通过。
+
+**证据：** `crates/aline-source/src/atomic/move_publish.rs` 13 条真实文件模块用例与 `crates/aline-ui/src/workspace/move_plan.rs` 5 条发布集成用例；`cargo test --workspace` → 1653 passed / 0 failed / 4 ignored；fmt、clippy、`check_engineering.py`、`check_safety.py` 通过；`aline-source` 对 `x86_64-unknown-linux-gnu` 目标编译且本模块 0 警告。`check_public_api.py` 因登记的隔离 Cargo 缓存已被系统清理无法运行（与任务 8.4 同一阻塞，未绕过）。实窗移动入口与界面反馈属 6.4，未取证。
