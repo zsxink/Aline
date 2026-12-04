@@ -192,7 +192,6 @@ pub(super) fn label(translator: &Translator, key: &str) -> SharedString {
 
 struct SettingsPage {
     focus: FocusHandle,
-    return_focus: FocusHandle,
     sections: ScrollHandle,
     active_section: PreferenceSection,
     image_directory: Entity<TextField>,
@@ -285,7 +284,6 @@ impl NativeDocumentWindow {
             cx.notify();
             return;
         }
-        let return_focus = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let focus = cx.focus_handle().tab_stop(true);
         focus.focus(window, cx);
         let initial = self
@@ -402,7 +400,6 @@ impl NativeDocumentWindow {
         );
         self.preferences.page = Some(SettingsPage {
             focus,
-            return_focus,
             sections: ScrollHandle::new(),
             active_section: PreferenceSection::General,
             image_directory,
@@ -424,8 +421,13 @@ impl NativeDocumentWindow {
     fn close_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_pdf_margins(window, cx);
         self.dismiss_formula_color(window, cx);
-        if let Some(page) = self.preferences.page.take() {
-            let focus = page.return_focus;
+        if self.preferences.page.take().is_some() {
+            // 设置页渲染期间编辑器整棵树不参与布局，随元素状态创建的自建
+            // 焦点句柄会在首帧释放；把它当作返回目标，恢复后引用归零会被
+            // 窗口立刻清除，菜单与键盘都失去分派路径。返回原编辑上下文以
+            // 窗口自有的根句柄为准：本实体常驻持有，编辑器根每次渲染重新
+            // 登记，承载文档命令。
+            let focus = self.focus.clone();
             window.defer(cx, move |window, cx| focus.focus(window, cx));
             cx.notify();
         }
