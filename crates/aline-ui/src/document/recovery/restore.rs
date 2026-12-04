@@ -38,12 +38,10 @@ impl RecoveryRestoreJob {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const fn operation(&self) -> u64 {
         self.operation
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const fn document(&self) -> RecoveryDocumentId {
         self.document
     }
@@ -129,9 +127,12 @@ impl RecoveryDiscardJob {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const fn operation(&self) -> u64 {
         self.operation
+    }
+
+    pub(crate) const fn document(&self) -> RecoveryDocumentId {
+        self.document
     }
 
     /// 后台执行逐文档退役；不删除临时根或原文件。

@@ -56,7 +56,8 @@ use readonly_hit::{HitError, HitTarget, PreparedLayout};
 use readonly_layout::LayoutError;
 use readonly_reader::{ContentCopy, ReaderSurface, SourceNavigationTarget};
 use recovery_panel::{
-    RecoveryPanelAction, RecoveryPanelEntryStatus, RecoveryPanelState, RecoveryPanelStep,
+    RecoveryClaims, RecoveryPanelAction, RecoveryPanelEntryStatus, RecoveryPanelState,
+    RecoveryPanelStep,
 };
 use recovery_runtime::{RecoveryRuntime, production_recovery};
 
@@ -3236,6 +3237,7 @@ impl NativeWindowCopy {
             "document.recovery_restore_failed",
             "document.recovery_discard_failed",
             "document.recovery_scan_failed",
+            "document.recovery_claimed",
             "document.recovery_restored",
             "find.failed",
             "find.refused",
@@ -3741,6 +3743,8 @@ struct NativeDocumentWindow {
     startup_scan_task: Option<Task<()>>,
     /// 启动恢复面板的恢复/丢弃任务；面板保证同时只有一个。
     recovery_panel_task: Option<Task<()>>,
+    /// 本窗持有的恢复记录认领；随面板活动条目取得与归还。
+    recovery_claims: RecoveryClaims,
     external_task: Option<Task<()>>,
     activation_subscription: Option<Subscription>,
     appearance_subscription: Option<Subscription>,
@@ -3832,6 +3836,8 @@ impl NativeDocumentWindow {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         cx.on_release(|this, cx| {
+            // 后台完成不会再送达本窗：先归还应用级恢复认领。
+            this.release_recovery_claims(cx);
             if this.state.closed {
                 return;
             }
@@ -3892,6 +3898,7 @@ impl NativeDocumentWindow {
             recovery_task: None,
             startup_scan_task: None,
             recovery_panel_task: None,
+            recovery_claims: RecoveryClaims::default(),
             external_task: None,
             activation_subscription: None,
             appearance_subscription: None,
@@ -6280,6 +6287,9 @@ impl NativeDocumentWindow {
     }
 
     /// 所有面板动作的入口；同一时刻只允许一个在途操作。
+    ///
+    /// 受理动作后立即向应用级所有者申请该记录的独占认领；另一窗口正在
+    /// 处理同一记录时撤销刚建立的面板状态并报告，绝不并发读取或退役。
     fn recovery_panel_action(
         &mut self,
         action: RecoveryPanelAction,
@@ -6294,14 +6304,71 @@ impl NativeDocumentWindow {
         };
         let temp_root = self.state.recovery_temp_root.clone();
         match self.state.panel.request(action, &store, temp_root) {
-            RecoveryPanelStep::Read(job) => self.start_recovery_restore(job, window, cx),
-            RecoveryPanelStep::Discard(job) => self.start_recovery_discard(job, window, cx),
-            RecoveryPanelStep::Ignore | RecoveryPanelStep::Recovered(_) => {
+            RecoveryPanelStep::Read(job) => {
+                if self.claim_recovery(job.document(), cx) {
+                    self.start_recovery_restore(job, window, cx);
+                } else {
+                    self.state.panel.abandon_pending(job.operation());
+                    self.recovery_claim_refused(cx);
+                }
+            }
+            RecoveryPanelStep::Discard(job) => {
+                if self.claim_recovery(job.document(), cx) {
+                    self.start_recovery_discard(job, window, cx);
+                } else {
+                    self.state.panel.abandon_pending(job.operation());
+                    self.recovery_claim_refused(cx);
+                }
+            }
+            RecoveryPanelStep::Ignore => {
+                // 进入丢弃确认态同样占用认领；被拒时退出确认并报告。
+                if let Some(document) = self.state.panel.confirming()
+                    && !self.claim_recovery(document, cx)
+                {
+                    self.state.panel.cancel_confirmation();
+                    self.recovery_claim_refused(cx);
+                } else {
+                    self.state.feedback = self.state.panel.feedback_key();
+                    self.sync_recovery_claims(cx);
+                    self.update_menu(cx);
+                    cx.notify();
+                }
+            }
+            RecoveryPanelStep::Recovered(_) => {
                 self.state.feedback = self.state.panel.feedback_key();
+                self.sync_recovery_claims(cx);
                 self.update_menu(cx);
                 cx.notify();
             }
         }
+    }
+
+    /// 认领被拒后的统一反馈：面板状态已回退，只报告并刷新界面。
+    fn recovery_claim_refused(&mut self, cx: &mut Context<Self>) {
+        self.sync_recovery_claims(cx);
+        self.state.feedback = Some("document.recovery_claimed");
+        self.update_menu(cx);
+        cx.notify();
+    }
+
+    /// 为本窗取得该恢复记录的独占认领；失败表示另一窗口正在处理。
+    fn claim_recovery(&mut self, document: RecoveryDocumentId, cx: &mut Context<Self>) -> bool {
+        cx.global_mut::<RecoveryGlobal>()
+            .with_mut(|owner| self.recovery_claims.hold(owner, document))
+            .is_ok()
+    }
+
+    /// 只保留与面板当前活动条目一致的认领；完成、取消或作废后归还。
+    fn sync_recovery_claims(&mut self, cx: &mut Context<Self>) {
+        let active = self.state.panel.active_document();
+        cx.global_mut::<RecoveryGlobal>()
+            .with_mut(|owner| self.recovery_claims.retain(owner, active));
+    }
+
+    /// 窗口释放时归还全部认领；后台任务完成不会再回到本窗。
+    fn release_recovery_claims(&mut self, cx: &mut App) {
+        cx.global_mut::<RecoveryGlobal>()
+            .with_mut(|owner| self.recovery_claims.release_all(owner));
     }
 
     /// 后台读取一代恢复记录；完成后构造内存文档或保留记录报告失败。
@@ -6317,7 +6384,9 @@ impl NativeDocumentWindow {
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.recovery_panel_task = None;
                 let document = completion.document;
-                match this.state.panel.restore_finished(completion) {
+                let step = this.state.panel.restore_finished(completion);
+                this.sync_recovery_claims(cx);
+                match step {
                     RecoveryPanelStep::Recovered(restored) => {
                         this.open_recovered_document(document, restored, window, cx);
                     }
@@ -6344,6 +6413,7 @@ impl NativeDocumentWindow {
             let _ = weak.update_in(cx, |this, _, cx| {
                 this.recovery_panel_task = None;
                 this.state.panel.discard_finished(completion);
+                this.sync_recovery_claims(cx);
                 this.state.feedback = this.state.panel.feedback_key();
                 this.update_menu(cx);
                 cx.notify();

@@ -1,8 +1,10 @@
 //! 启动恢复面板的纯状态机（W4-56）：逐文档恢复/丢弃、无批量入口、
 //! 不可恢复项只报告、丢弃必须二次确认。真实渲染/焦点/点击由窗口层负责。
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
+use crate::application::recovery_owner::{RecoveryClaimId, RecoveryClaimOutcome, RecoveryOwner};
 use crate::document::{
     RecoveryDiscardCompletion, RecoveryDiscardJob, RecoveryDocumentId, RecoveryGenerationStatus,
     RecoveryLineageDisposition, RecoveryRestoreCompletion, RecoveryRestoreJob, RecoveryScan,
@@ -117,6 +119,31 @@ impl RecoveryPanelState {
     /// 有可恢复条目或不可恢复计数时，面板在内容区显示。
     pub(super) fn is_visible(&self) -> bool {
         !self.entries.is_empty() || self.unrecoverable > 0
+    }
+
+    /// 当前占用独占认领的文档：在途操作优先，其次丢弃确认态。
+    pub(super) fn active_document(&self) -> Option<RecoveryDocumentId> {
+        self.pending
+            .map(|pending| pending.document)
+            .or(self.confirming)
+    }
+
+    /// 撤销尚未派发的在途操作（认领被拒时）；只有编号匹配才生效。
+    pub(super) fn abandon_pending(&mut self, operation: u64) -> bool {
+        if self
+            .pending
+            .is_some_and(|pending| pending.operation == operation)
+        {
+            self.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 撤销丢弃确认态并返回被取消的文档；窗口据此释放认领。
+    pub(super) fn cancel_confirmation(&mut self) -> Option<RecoveryDocumentId> {
+        self.confirming.take()
     }
 
     pub(super) fn entries(&self) -> &[RecoveryPanelEntry] {
@@ -305,6 +332,52 @@ impl RecoveryPanelState {
 
     fn has_entry(&self, document: RecoveryDocumentId) -> bool {
         self.entry(document).is_some()
+    }
+}
+
+/// 本窗持有的恢复记录认领；面板同一时间只有一个活动条目，
+/// 认领因此按文档记账，并在条目不再活动时归还应用级所有者。
+#[derive(Debug, Default)]
+pub(super) struct RecoveryClaims {
+    held: BTreeMap<RecoveryDocumentId, RecoveryClaimId>,
+}
+
+impl RecoveryClaims {
+    /// 取得该文档的独占认领；本窗已持有时直接复用。
+    pub(super) fn hold(
+        &mut self,
+        owner: &mut RecoveryOwner,
+        document: RecoveryDocumentId,
+    ) -> Result<(), RecoveryClaimOutcome> {
+        if self.held.contains_key(&document) {
+            return Ok(());
+        }
+        match owner.claim(document) {
+            RecoveryClaimOutcome::Claimed(claim) => {
+                self.held.insert(document, claim);
+                Ok(())
+            }
+            outcome => Err(outcome),
+        }
+    }
+
+    /// 只保留与面板活动条目一致的认领；完成、取消、作废或关窗后归还。
+    pub(super) fn retain(&mut self, owner: &mut RecoveryOwner, active: Option<RecoveryDocumentId>) {
+        self.held.retain(|&document, claim| {
+            if Some(document) == active {
+                true
+            } else {
+                owner.release(*claim);
+                false
+            }
+        });
+    }
+
+    /// 窗口释放时归还全部认领；后台完成不再送达，必须在此清理。
+    pub(super) fn release_all(&mut self, owner: &mut RecoveryOwner) {
+        for (_, claim) in std::mem::take(&mut self.held) {
+            owner.release(claim);
+        }
     }
 }
 

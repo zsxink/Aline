@@ -11,10 +11,11 @@ use crate::EditorMode;
 use crate::{ReadonlyFileAccess, ReadonlyFileInput};
 
 use super::recovery_panel::{
-    RecoveryPanelAction, RecoveryPanelEntryStatus, RecoveryPanelState, RecoveryPanelStep,
+    RecoveryClaims, RecoveryPanelAction, RecoveryPanelEntryStatus, RecoveryPanelState,
+    RecoveryPanelStep,
 };
 use super::recovery_runtime::production_recovery_with;
-use crate::application::recovery_owner::{RecoveryOwner, RecoveryScanSettle};
+use crate::application::recovery_owner::{RecoveryClaimOutcome, RecoveryOwner, RecoveryScanSettle};
 use crate::document::{
     ReadonlySession, RecoveredDocument, RecoveredPath, RecoveryDocumentId, RecoveryGenerationScan,
     RecoveryGenerationStatus, RecoveryLineageDisposition, RecoveryLineageScan, RecoveryScan,
@@ -3162,6 +3163,45 @@ fn startup_scan_failure_allows_retry_without_auto_rescan() -> Result<(), Box<dyn
     Ok(())
 }
 
+#[test]
+fn recovery_claims_arbitrate_between_windows() -> Result<(), Box<dyn Error>> {
+    let document = recovered_identity(1)?;
+    let scan = synthetic_scan(vec![scan_lineage(
+        1,
+        RecoveryLineageDisposition::Active,
+        vec![scan_generation(1, RecoveryGenerationStatus::Complete)?],
+    )?]);
+    let mut owner = RecoveryOwner::new();
+    owner.install_scan(scan);
+
+    let mut first = RecoveryClaims::default();
+    let mut second = RecoveryClaims::default();
+    assert!(first.hold(&mut owner, document).is_ok());
+    assert!(owner.holder(document).is_some());
+    assert!(
+        first.hold(&mut owner, document).is_ok(),
+        "本窗重复取得应复用既有认领"
+    );
+    first.retain(&mut owner, Some(document));
+    assert!(owner.holder(document).is_some(), "活动条目保持认领");
+    assert!(
+        matches!(
+            second.hold(&mut owner, document),
+            Err(RecoveryClaimOutcome::AlreadyClaimed(_))
+        ),
+        "另一窗口不得重复认领同一恢复记录"
+    );
+    first.retain(&mut owner, None);
+    assert!(owner.holder(document).is_none(), "非活动条目应释放认领");
+    assert!(
+        second.hold(&mut owner, document).is_ok(),
+        "释放后另一窗口可以认领"
+    );
+    second.release_all(&mut owner);
+    assert!(owner.holder(document).is_none(), "关窗必须归还全部认领");
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn startup_without_home_disables_recovery_and_keeps_editing_available() -> Result<(), Box<dyn Error>>
@@ -3644,6 +3684,54 @@ fn recovery_panel_discard_requires_confirmation() -> Result<(), Box<dyn Error>> 
     assert!(panel.confirming().is_none());
     assert_eq!(panel.entries().len(), 1);
     assert_eq!(ok(fixture.store.scan())?, scan);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn refused_recovery_claim_abandons_pending_and_cancel_releases_confirmation()
+-> Result<(), Box<dyn Error>> {
+    let fixture = RecoveryFixture::new("aline-panel-claim")?;
+    let document = fixture.lineage()?;
+    fixture.publish(document, "one\n", Vec::new())?;
+    let scan = ok(fixture.store.scan())?;
+    let mut panel = RecoveryPanelState::default();
+    assert!(panel.install_scan(1, &scan));
+
+    let job = match panel.request(
+        RecoveryPanelAction::Restore { document },
+        &fixture.store,
+        None,
+    ) {
+        RecoveryPanelStep::Read(job) => job,
+        _ => return Err("恢复请求应生成读取任务".into()),
+    };
+    assert_eq!(panel.active_document(), Some(document), "在途恢复占用认领");
+    assert!(
+        panel.abandon_pending(job.operation()),
+        "编号匹配应撤销在途操作"
+    );
+    assert!(!panel.is_busy(), "撤销后不得仍在途");
+    assert!(panel.active_document().is_none());
+    assert!(!panel.abandon_pending(job.operation()), "重复撤销无效");
+
+    assert!(matches!(
+        panel.request(
+            RecoveryPanelAction::RequestDiscard { document },
+            &fixture.store,
+            None,
+        ),
+        RecoveryPanelStep::Ignore
+    ));
+    assert_eq!(
+        panel.active_document(),
+        Some(document),
+        "丢弃确认态占用认领"
+    );
+    assert_eq!(panel.cancel_confirmation(), Some(document));
+    assert!(panel.confirming().is_none());
+    assert!(panel.active_document().is_none(), "取消后释放活动条目");
+    assert_eq!(panel.cancel_confirmation(), None);
     Ok(())
 }
 
