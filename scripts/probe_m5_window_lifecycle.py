@@ -300,29 +300,46 @@ def quit_via_cmd_q(cua, case):
                  "按 Cmd+Q（前台重试）")
 
 
-def dock_quit_via_system_events(app_name):
+def dock_quit_via_system_events(dock_name):
     """经 Dock 图标的右键菜单退出；返回 (是否已投递, 记录)。
 
-    走 System Events 的 AXShowMenu，与 M2 驱动同一无障碍通道；菜单项名按
-    中文系统「退出」与英文系统「Quit」两种写法匹配。
+    走 System Events 的 AXShowMenu，与 M2 驱动同一无障碍通道。Dock 项目的
+    ``description`` 是通用文案（如「应用程序的程序坞项目」），按 ``name``
+    （即 .app 包名去扩展名）匹配；菜单项名按中文「退出」与英文「Quit」匹配。
+    菜单不可用、点击失败等一律作为记录返回，不在这里静默改走别的通道。
     """
     script = f'''
 tell application "System Events"
     tell process "Dock"
-        set dockItems to UI elements of list 1
-        repeat with dockItem in dockItems
-            set itemDescription to ""
+        repeat with dockItem in (UI elements of list 1)
+            set itemName to ""
             try
-                set itemDescription to description of dockItem as text
+                set itemName to name of dockItem as text
             end try
-            if itemDescription contains "{app_name}" then
-                perform action "AXShowMenu" of dockItem
-                delay 0.6
-                repeat with menuItem in (menu items of menu 1 of dockItem)
-                    set itemName to name of menuItem as text
-                    if itemName is "退出" or itemName is "Quit" then
-                        click menuItem
-                        return "quit"
+            if itemName contains "{dock_name}" then
+                try
+                    perform action "AXShowMenu" of dockItem
+                on error errMsg
+                    return "show-menu-failed: " & errMsg
+                end try
+                delay 0.8
+                try
+                    set dockMenu to menu 1 of dockItem
+                on error errMsg
+                    return "menu-unavailable: " & errMsg
+                end try
+                repeat with menuItem in (menu items of dockMenu)
+                    set menuName to ""
+                    try
+                        set menuName to name of menuItem as text
+                    end try
+                    if menuName is "退出" or menuName is "Quit" then
+                        try
+                            click menuItem
+                            return "quit"
+                        on error errMsg
+                            return "click-failed: " & errMsg
+                        end try
                     end if
                 end repeat
                 return "no-quit-item"
@@ -609,28 +626,43 @@ def scenario_dock_quit(cua, bundle, temp_root, fixtures, checks):
     facts = {}
     try:
         case.start(cua, files=[fixtures["hot"]])
-        dock_facts = {}
-        used_dock_ui, dock_record = dock_quit_via_system_events(APP_NAME)
-        dock_facts["system_events"] = dock_record
-        facts["dock"] = dock_facts
+        # Dock 项目的 name 是包名去扩展名（如 AlineM5WindowProbe），不是显示名。
+        used_dock_ui, dock_record = dock_quit_via_system_events(bundle.stem)
+        facts["dock_ui"] = dock_record
+        app_quit = None
         if used_dock_ui:
-            app_quit = case.wait_event(lambda event: event.get("event") == "app_quit")
+            try:
+                app_quit = case.wait_event(
+                    lambda event: event.get("event") == "app_quit")
+            except DriverError:
+                app_quit = None
             facts["app_quit"] = app_quit
             facts["exited"] = wait_exit(case.pid)
             facts["exit_at_ms"] = now_ms()
-            sender = "Dock 菜单"
         else:
+            # Dock 菜单路由失败即 Dock 退出检查失败；这里只把同一
+            # kAEQuitApplication 通道的结果记为非必需诊断，不用它顶替结论。
             result = quit_via_apple_event(BUNDLE_ID)
             facts["apple_event"] = {"returncode": result.returncode,
                                     "stdout": result.stdout, "stderr": result.stderr}
-            app_quit = case.wait_event(lambda event: event.get("event") == "app_quit")
-            facts["app_quit"] = app_quit
-            facts["exited"] = wait_exit(case.pid)
-            facts["exit_at_ms"] = now_ms()
-            sender = "AppleEvent（与 Dock 退出同一 kAEQuitApplication 通道）"
+            try:
+                diagnostic_quit = case.wait_event(
+                    lambda event: event.get("event") == "app_quit", timeout=5)
+            except DriverError:
+                diagnostic_quit = None
+            diagnostic_exited = wait_exit(case.pid, 5)
+            facts["apple_event_app_quit"] = diagnostic_quit is not None
+            facts["apple_event_exited"] = diagnostic_exited
+            check(checks, "dock_quit_apple_event_diagnostic",
+                  diagnostic_quit is not None and diagnostic_exited,
+                  f"Dock 菜单路由未投递（{dock_record.get('stdout') or dock_record.get('stderr')}）；"
+                  f"同一 kAEQuitApplication 通道 app_quit="
+                  f"{diagnostic_quit is not None}，进程退出={diagnostic_exited}",
+                  required=False)
         check(checks, "dock_quit_notifies_and_exits",
-              app_quit is not None and facts["exited"],
-              f"{sender} 触发 app_quit，进程退出={facts['exited']}")
+              used_dock_ui and app_quit is not None and bool(facts.get("exited")),
+              f"Dock 菜单路由投递={used_dock_ui}，app_quit="
+              f"{app_quit is not None}，进程退出={facts.get('exited')}")
         return scenario_record(case, facts)
     finally:
         case.terminate(cua)
