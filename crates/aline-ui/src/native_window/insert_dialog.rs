@@ -79,6 +79,7 @@ pub(super) fn insert_edit(
 }
 
 /// 弹窗文案；两种弹窗共用确认/取消，标题与文字字段标签按种类取。
+#[derive(Clone)]
 pub(super) struct InsertCopy {
     link_title: SharedString,
     image_title: SharedString,

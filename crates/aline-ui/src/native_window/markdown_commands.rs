@@ -69,6 +69,7 @@ pub(super) struct FormatPreview {
     diff: SharedString,
 }
 
+#[derive(Clone)]
 pub(super) struct MarkdownCommandCopy {
     pub(super) menu: SharedString,
     pub(super) format: SharedString,

@@ -120,6 +120,23 @@ impl Preferences {
         &self.settings
     }
 
+    /// 为应用宿主新建窗口复制设置视图；采用应用级已发布设置与代次，
+    /// 不改写本窗的待提交选择。
+    pub(super) fn for_new_window(
+        &self,
+        settings: Settings,
+        issues: Vec<SettingsIssue>,
+        generation: u64,
+    ) -> Self {
+        Self::new(
+            settings,
+            issues,
+            generation,
+            self.system_locale,
+            self.language_fallback,
+        )
+    }
+
     pub(super) fn startup_notices<'a>(
         &'a self,
         translator: &'a Translator,

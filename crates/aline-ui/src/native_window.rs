@@ -59,6 +59,8 @@ use recovery_panel::{
 use recovery_runtime::{RecoveryRuntime, production_recovery};
 
 use crate::application::recovery_owner::{RecoveryGlobal, RecoveryScanSettle};
+use crate::application::settings_owner::SettingsGlobal;
+use crate::application::window_identity::WindowIdentity;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -93,6 +95,7 @@ use crate::image_preview::{
     FileVersion, ImageSize, PreviewEnable, PreviewFailure, PreviewPhase, PreviewSlot, PreviewView,
     PreviewViewport, failure_from_body_image, file_version,
 };
+use crate::window_tabs::{TabEntry, WindowTabs};
 use crate::{
     DocLimits, DocumentId, EditorMode, ModeSwitchOutcome, OpenDisposition, OpenError,
     OpenRequestId, ParseRefreshJob, PluginGate, PublicationKind, PublicationOutcome,
@@ -104,6 +107,10 @@ gpui::actions!(
     m1_window,
     [
         NewDocument,
+        NewWindow,
+        NewTab,
+        NextTab,
+        PreviousTab,
         OpenDocument,
         SaveDocument,
         SaveAs,
@@ -263,12 +270,21 @@ impl TargetRequest {
 
 /// 无 GPUI 的窗口协调规则；会话继续独占文档与请求资格。
 pub(super) struct NativeOpenCoordinator {
-    /// 本窗口 Markdown 标签的会话身份；写盘/外改/恢复回执按它判定归属。
+    /// 本窗口活动 Markdown 标签的会话身份；写盘/外改/恢复回执按它判定归属。
     ///
-    /// 单标签阶段由构造方给出且不再变化；多标签接线（3.1）后由标签宿主分配。
+    /// 只在标签切换、新建与关闭的同一方法内与 `tabs`/`sessions` 一起更新；
+    /// 空窗口保留最后一次身份，此时按身份找不到会话，所有入口都安全空转。
     owner: SessionOwner,
     /// 按身份寻址的正文与文档级任务槽；单标签阶段只含本窗口的会话。
     sessions: MarkdownSessions,
+    /// 本窗口的标签顺序与活动项；活动标签身份同时写入 `owner`。
+    tabs: WindowTabs,
+    /// “打开/新建”为避开已有文档而新建的空标签应回退到的原标签。
+    ///
+    /// 只在这些入口内被设置；打开被取消或失败时消费，成功采纳后清空。
+    open_return_tab: Option<TabId>,
+    /// 新建标签使用的打开预算；首标签与后续标签共用。
+    limits: ReadonlyOpenLimits,
     reading: bool,
     queued: Option<ReadonlyOpenJob>,
     refreshing: bool,
@@ -357,11 +373,18 @@ pub(super) enum DialogOutcome {
 }
 
 impl NativeOpenCoordinator {
-    /// 建立窗口的唯一 Markdown 会话；身份由宿主分配并保持到窗口销毁。
-    pub(super) fn new(owner: SessionOwner, limits: ReadonlyOpenLimits) -> Self {
+    /// 建立窗口的首个空 Markdown 标签；身份由窗口编号与首个标签编号组成。
+    pub(super) fn new(window: WindowId, limits: ReadonlyOpenLimits) -> Self {
+        let (tabs, _, owner) = WindowTabs::with_first_markdown(window);
+        let mut sessions = MarkdownSessions::new();
+        // 首标签身份唯一，插入不可能失败；若失败也不伪造会话，按空窗口运行。
+        let _ = sessions.insert(owner, ReadonlySession::new(limits));
         Self {
             owner,
-            sessions: MarkdownSessions::from_single(owner, ReadonlySession::new(limits)),
+            sessions,
+            tabs,
+            open_return_tab: None,
+            limits,
             reading: false,
             queued: None,
             refreshing: false,
@@ -382,10 +405,217 @@ impl NativeOpenCoordinator {
     /// 测试用协调器：合成窗口身份，不参与宿主分配。
     #[cfg(test)]
     pub(super) fn for_test(limits: ReadonlyOpenLimits) -> Self {
-        Self::new(
-            SessionOwner::new(WindowId::from_value(0), TabId::from_value(1)),
-            limits,
-        )
+        Self::new(WindowId::from_value(0), limits)
+    }
+
+    /// 标签数量；空窗口为 0。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    /// 活动标签；空窗口为 `None`。
+    pub(super) fn active_tab(&self) -> Option<TabId> {
+        self.tabs.active()
+    }
+
+    /// 新建空 Markdown 标签并激活；在途打开或标签选择中拒绝。
+    ///
+    /// 标签、会话与活动身份在同一方法内一起更新，避免回执投到未插会话的新标签。
+    pub(super) fn open_tab(&mut self) -> Option<SessionOwner> {
+        if let Some(key) = self.tab_change_blocker() {
+            self.feedback = Some(key);
+            return None;
+        }
+        let (tab, owner) = match self.tabs.open_markdown() {
+            Ok(opened) => opened,
+            Err(_) => {
+                self.feedback = Some("document.tab_busy");
+                return None;
+            }
+        };
+        if self
+            .sessions
+            .insert(owner, ReadonlySession::new(self.limits))
+            .is_err()
+        {
+            // 身份由标签宿主单调分配，正常路径不可达；仍回滚标签以保持“标签必有会话”。
+            let _ = self.tabs.close(tab);
+            self.feedback = Some("document.tab_busy");
+            return None;
+        }
+        self.owner = owner;
+        self.feedback = None;
+        Some(owner)
+    }
+
+    /// 激活现存标签；未知 ID 或在途打开时返回 `false` 且不改活动项。
+    pub(super) fn activate_tab(&mut self, id: TabId) -> bool {
+        if self.tabs.active() == Some(id) {
+            return true;
+        }
+        if let Some(key) = self.tab_change_blocker() {
+            self.feedback = Some(key);
+            return false;
+        }
+        if !self.tabs.activate(id) {
+            return false;
+        }
+        let Some(owner) = self.tabs.entry(id).and_then(TabEntry::owner) else {
+            return false;
+        };
+        self.owner = owner;
+        self.feedback = None;
+        true
+    }
+
+    /// 关闭活动标签；正文必须已由关闭流程结算，空标签直接移除。
+    ///
+    /// 关闭最后一个标签后窗口保留旧身份但不含会话，按空窗口渲染。
+    pub(super) fn close_tab(&mut self, id: TabId) -> bool {
+        if self.tabs.active() != Some(id) {
+            return false;
+        }
+        if self.session().and_then(ReadonlySession::document).is_some() {
+            return false;
+        }
+        let Some(owner) = self.tabs.entry(id).and_then(TabEntry::owner) else {
+            return false;
+        };
+        let Some(outcome) = self.tabs.close(id) else {
+            return false;
+        };
+        let removed = self.sessions.remove(owner);
+        debug_assert!(removed.is_some(), "已打开的 Markdown 标签必有会话");
+        if let Some(next) = outcome
+            .active()
+            .and_then(|tab| self.tabs.entry(tab))
+            .and_then(TabEntry::owner)
+        {
+            self.owner = next;
+        }
+        true
+    }
+
+    /// 活动文档的展示路径；无文档或未命名文档返回 `None`。
+    pub(super) fn active_document_path(&self) -> Option<&Path> {
+        self.session()
+            .and_then(|session| session.document())
+            .map(ReadonlyDocument::path)
+            .filter(|path| !path.as_os_str().is_empty())
+    }
+
+    /// 取消当前标签的打开请求；请求不属于本标签时返回 `false`。
+    pub(super) fn cancel_open(&mut self, request: &OpenRequestId) -> bool {
+        self.session_mut()
+            .is_some_and(|session| session.cancel_open(request))
+    }
+
+    /// 按展示路径定位本窗口已打开的文档；未打开或空路径返回 `None`。
+    ///
+    /// 同一文件的不同词法写法（相对别名、`.` 段、符号链接目录）按规范形式
+    /// 合并；无法读取文件系统时退回逐字比较。
+    pub(super) fn owner_for_path(&self, path: &Path) -> Option<SessionOwner> {
+        if path.as_os_str().is_empty() {
+            return None;
+        }
+        let resolved = std::fs::canonicalize(path).ok();
+        self.sessions.owners().find(|owner| {
+            self.sessions
+                .session(*owner)
+                .and_then(|session| session.document())
+                .is_some_and(|document| {
+                    document.path() == path
+                        || resolved.as_ref().is_some_and(|candidate| {
+                            std::fs::canonicalize(document.path())
+                                .is_ok_and(|stored| &stored == candidate)
+                        })
+                })
+        })
+    }
+
+    /// 持有该身份的标签；其它窗口或未知身份返回 `None`。
+    pub(super) fn tab_of_owner(&self, owner: SessionOwner) -> Option<TabId> {
+        self.tabs.tab_of_owner(owner)
+    }
+
+    /// 循环切换的目标标签；只有一个标签或空窗口返回 `None`。
+    pub(super) fn adjacent_tab(&self, forward: bool) -> Option<TabId> {
+        let ids: Vec<TabId> = self.tabs.entries().map(TabEntry::id).collect();
+        if ids.len() < 2 {
+            return None;
+        }
+        let active = self.tabs.active()?;
+        let index = ids.iter().position(|id| *id == active)?;
+        let next = if forward {
+            (index + 1) % ids.len()
+        } else {
+            (index + ids.len() - 1) % ids.len()
+        };
+        ids.get(next).copied()
+    }
+
+    /// 为“打开/新建”准备承接标签：空窗口重建首标签，活动标签已有文档时
+    /// 另建空标签并记录回退目标。
+    ///
+    /// 返回 `false` 表示标签变更被拒绝，反馈已选定，调用方不得开始选择。
+    pub(super) fn prepare_open_target(&mut self) -> bool {
+        let Some(previous) = self.tabs.active() else {
+            return self.open_tab().is_some();
+        };
+        if self.session().and_then(ReadonlySession::document).is_none() {
+            return true;
+        }
+        if self.open_tab().is_none() {
+            return false;
+        }
+        self.open_return_tab = Some(previous);
+        true
+    }
+
+    /// 本次打开是否落在专为它新建的标签中。
+    pub(super) const fn open_in_new_tab(&self) -> bool {
+        self.open_return_tab.is_some()
+    }
+
+    /// 打开未生效：移除专为它新建的空标签并返回原标签；返回恢复后的活动标签。
+    ///
+    /// 未记录回退目标或新标签已载入文档时不做任何改动。
+    pub(super) fn revert_open_target(&mut self) -> Option<TabId> {
+        let previous = self.open_return_tab.take()?;
+        let active = self.tabs.active()?;
+        if self.session().and_then(ReadonlySession::document).is_some() {
+            return None;
+        }
+        if !self.close_tab(active) || !self.activate_tab(previous) {
+            return None;
+        }
+        self.tabs.active()
+    }
+
+    /// 在途文档操作会按活动身份结算；此时禁止切换或新建标签。
+    fn tab_change_blocker(&self) -> Option<&'static str> {
+        let composing = self
+            .session()
+            .and_then(|session| session.document())
+            .is_some_and(|document| document.core().composition().is_some());
+        if composing {
+            return Some("document.composition_pending");
+        }
+        if self.reading || self.queued.is_some() || self.refreshing || self.queued_refresh.is_some()
+        {
+            return Some("document.tab_busy");
+        }
+        if matches!(
+            self.save_host,
+            SaveHost::Waiting(_)
+                | SaveHost::WaitingTarget { .. }
+                | SaveHost::ReadyTarget(_)
+                | SaveHost::ChoosingTarget(_)
+        ) {
+            return Some("document.tab_busy");
+        }
+        None
     }
 
     /// 本窗口 Markdown 标签的会话身份。
@@ -1598,6 +1828,10 @@ impl NativeOpenCoordinator {
             }
             Ok((_, None)) => None,
         };
+        // 打开已采纳：新标签不再是临时目标；失败时保留回退目标供宿主撤销。
+        if prepared.is_some() {
+            self.open_return_tab = None;
+        }
         (self.take_next_read(), prepared)
     }
 
@@ -1634,6 +1868,7 @@ impl NativeOpenCoordinator {
                 self.invalidate_target_selection();
                 self.queued = None;
                 self.queued_refresh = None;
+                self.open_return_tab = None;
                 self.feedback = None;
                 self.return_focus = false;
                 Ok(value)
@@ -1888,11 +2123,16 @@ fn statistics_source(document: &ReadonlyDocument) -> Option<String> {
         .map(|text| text.into_owned())
 }
 
+#[derive(Clone)]
 pub(super) struct NativeWindowCopy {
     translator: Rc<Translator>,
     title: SharedString,
     empty: SharedString,
     new_document: SharedString,
+    new_window: SharedString,
+    new_tab: SharedString,
+    next_tab: SharedString,
+    previous_tab: SharedString,
     open: SharedString,
     save: SharedString,
     save_as: SharedString,
@@ -1957,6 +2197,7 @@ impl NativeWindowCopy {
             "document.input_dropped",
             "document.input_applied_after_failure",
             "document.composition_pending",
+            "document.tab_busy",
             "document.refresh_failed",
             "document.save_saved",
             "document.save_failed",
@@ -2001,6 +2242,7 @@ impl NativeWindowCopy {
             "open_error.decode",
             "open_error.internal",
             "open_error.dialog",
+            "startup.window_failed",
             LARGE_SOURCE_REASON_KEY,
             "reading.parse_budget_fallback",
             "reading.parse_raw_fallback",
@@ -2086,6 +2328,10 @@ impl NativeWindowCopy {
             title: text("app.name")?,
             empty: text("window.empty")?,
             new_document: text("action.new_document")?,
+            new_window: text("action.new_window")?,
+            new_tab: text("action.new_tab")?,
+            next_tab: text("action.next_tab")?,
+            previous_tab: text("action.previous_tab")?,
             open: text("action.open")?,
             save: text("action.save")?,
             save_as: text("action.save_as")?,
@@ -2229,11 +2475,16 @@ impl NativeWindowCopy {
         let menus = [
             Menu::new(self.title.clone()).items(application),
             Menu::new(self.file_menu.clone()).items([
+                MenuItem::action(self.new_window.clone(), NewWindow),
                 MenuItem::action(self.new_document.clone(), NewDocument),
+                MenuItem::action(self.new_tab.clone(), NewTab),
                 MenuItem::action(self.open.clone(), OpenDocument),
                 MenuItem::action(self.save.clone(), SaveDocument).disabled(!can_edit),
                 MenuItem::action(self.save_as.clone(), SaveAs).disabled(!can_save_as),
                 MenuItem::action(self.close.clone(), CloseDocument).disabled(!can_close),
+                MenuItem::separator(),
+                MenuItem::action(self.previous_tab.clone(), PreviousTab),
+                MenuItem::action(self.next_tab.clone(), NextTab),
                 MenuItem::separator(),
                 MenuItem::action(self.cancel_save_wait.clone(), CancelSaveWait)
                     .disabled(!can_cancel_save),
@@ -2287,6 +2538,10 @@ pub(crate) fn open_initial_window(
 ) -> Result<(), String> {
     cx.bind_keys([
         KeyBinding::new("cmd-n", NewDocument, Some("M1Window")),
+        KeyBinding::new("cmd-shift-n", NewWindow, Some("M1Window")),
+        KeyBinding::new("cmd-t", NewTab, Some("M1Window")),
+        KeyBinding::new("cmd-shift-]", NextTab, Some("M1Window")),
+        KeyBinding::new("cmd-shift-[", PreviousTab, Some("M1Window")),
         KeyBinding::new("cmd-o", OpenDocument, Some("M1Window")),
         KeyBinding::new("cmd-,", preferences::OpenPreferences, Some("M1Window")),
         KeyBinding::new(
@@ -2405,6 +2660,8 @@ fn effective_content_mode(preference: AppearanceMode, native: WindowAppearance) 
 struct NativeDocumentWindow {
     copy: NativeWindowCopy,
     preferences: preferences::Preferences,
+    /// 设置目录派生的主题根；新建窗口沿用它。
+    theme_root: Option<PathBuf>,
     settings_button_focus: FocusHandle,
     state: NativeOpenCoordinator,
     focus: FocusHandle,
@@ -2517,10 +2774,8 @@ impl NativeDocumentWindow {
         let settings = preferences.settings().effective();
         let mut fonts = FontEnvironment::new();
         fonts.activate_bundled(cx.text_system().as_ref(), BUNDLED_FONTS);
-        // 首个 Markdown 标签使用 WindowTabs 的首个编号（从 1 开始）；
-        // 多标签接线（3.1）后改由标签宿主分配，身份仍由应用宿主给的窗口编号限定。
-        let owner = SessionOwner::new(window_id, TabId::from_value(1));
-        let mut state = NativeOpenCoordinator::new(owner, open_limits());
+        // 首个 Markdown 标签由协调器随窗口建立；后续标签由标签宿主分配。
+        let mut state = NativeOpenCoordinator::new(window_id, open_limits());
         state.set_large_document_source_threshold(
             settings.editor.large_document_source_threshold_bytes,
         );
@@ -2550,6 +2805,7 @@ impl NativeDocumentWindow {
         let mut state = Self {
             copy,
             preferences,
+            theme_root: theme_root.clone(),
             settings_button_focus: cx.focus_handle().tab_stop(true),
             state,
             focus,
@@ -2760,24 +3016,127 @@ impl NativeDocumentWindow {
         }
     }
 
+    /// 新建窗口：沿用应用级已发布设置与主题根，窗口编号由宿主统一分配。
+    fn new_window(&mut self, _: &NewWindow, _: &mut Window, cx: &mut Context<Self>) {
+        let window_id = cx.default_global::<WindowIdentity>().allocate();
+        let preferences = cx.global::<SettingsGlobal>().with(|owner| {
+            self.preferences.for_new_window(
+                owner.settings().clone(),
+                owner.issues().to_vec(),
+                owner.generation(),
+            )
+        });
+        if let Err(error) = open_initial_window(
+            cx,
+            self.copy.clone(),
+            preferences,
+            self.theme_root.clone(),
+            window_id,
+        ) {
+            eprintln!("m5-new-window open failed: {error}");
+            self.state.feedback = Some("startup.window_failed");
+            cx.notify();
+        }
+    }
+
+    /// 新建空标签；切换与新建共用未结算输入检查，避免切走时丢键。
+    fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_change_tab() {
+            cx.notify();
+            return;
+        }
+        if self.state.open_tab().is_some() {
+            self.show_active_tab(window, cx);
+        }
+        self.update_menu(cx);
+        cx.notify();
+    }
+
+    fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_tab(true, window, cx);
+    }
+
+    fn previous_tab(&mut self, _: &PreviousTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_tab(false, window, cx);
+    }
+
+    /// 循环切换相邻标签；单标签时没有目标，保持原状。
+    fn switch_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_change_tab() {
+            cx.notify();
+            return;
+        }
+        let Some(target) = self.state.adjacent_tab(forward) else {
+            return;
+        };
+        if self.state.activate_tab(target) {
+            self.show_active_tab(window, cx);
+        }
+        self.update_menu(cx);
+        cx.notify();
+    }
+
+    /// 标签切换前置检查：在途输入先落定，拒绝时给出统一反馈。
+    fn can_change_tab(&mut self) -> bool {
+        if self.has_unsettled_input() {
+            self.state.feedback = Some("document.tab_busy");
+            return false;
+        }
+        true
+    }
+
+    /// 打开/新建未生效：撤销专为它新建的空标签并恢复原文档视图。
+    fn abandon_open_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.revert_open_target().is_some() {
+            self.show_active_tab(window, cx);
+        }
+    }
+
     fn new_document(&mut self, _: &NewDocument, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.save_busy() {
             self.state.feedback = Some("document.save_busy");
             cx.notify();
             return;
         }
+        if !self.can_change_tab() {
+            cx.notify();
+            return;
+        }
+        // 活动标签已有文档时另建空标签，新建失败不得替换原文档。
+        if !self.state.prepare_open_target() {
+            self.update_menu(cx);
+            cx.notify();
+            return;
+        }
         let Some(request) = self.begin_document_selection(cx) else {
+            self.abandon_open_target(window, cx);
+            self.update_menu(cx);
+            cx.notify();
             return;
         };
         if let Some(job) = self.state.accept_untitled(&request) {
             self.start_read(job, window, cx);
+        } else {
+            self.abandon_open_target(window, cx);
         }
         self.update_menu(cx);
         cx.notify();
     }
 
     fn open_document(&mut self, _: &OpenDocument, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_change_tab() {
+            cx.notify();
+            return;
+        }
+        if !self.state.prepare_open_target() {
+            self.update_menu(cx);
+            cx.notify();
+            return;
+        }
         let Some(request) = self.begin_document_selection(cx) else {
+            self.abandon_open_target(window, cx);
+            self.update_menu(cx);
+            cx.notify();
             return;
         };
         let selection = cx.prompt_for_paths(PathPromptOptions {
@@ -2795,6 +3154,19 @@ impl NativeDocumentWindow {
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.dialog_task = None;
                 let preview_allowed = this.preview_enabled();
+                // 同窗已打开该文件：取消临时标签的打开意图并聚焦原标签。
+                if let Some(owner) = this.selection_already_open(&selection) {
+                    this.state.cancel_open(&request);
+                    this.abandon_open_target(window, cx);
+                    if let Some(tab) = this.state.tab_of_owner(owner)
+                        && this.state.activate_tab(tab)
+                    {
+                        this.show_active_tab(window, cx);
+                    }
+                    this.update_menu(cx);
+                    cx.notify();
+                    return;
+                }
                 let outcome = this
                     .state
                     .accept_dialog_routed(&request, selection, preview_allowed);
@@ -2807,12 +3179,109 @@ impl NativeDocumentWindow {
                 match outcome {
                     DialogOutcome::Read(job) => this.start_read(job, window, cx),
                     DialogOutcome::Preview(path) => this.open_preview(path, window, cx),
-                    DialogOutcome::Rejected => {}
+                    DialogOutcome::Rejected => this.abandon_open_target(window, cx),
                 }
                 this.update_menu(cx);
                 cx.notify();
             });
         }));
+        self.update_menu(cx);
+        cx.notify();
+    }
+
+    /// 选择结果指向本窗口已打开的 Markdown 文件时返回其会话身份。
+    ///
+    /// 图片选择走预览，不参与标签去重。
+    fn selection_already_open(
+        &self,
+        selection: &Result<Option<Vec<PathBuf>>, ()>,
+    ) -> Option<SessionOwner> {
+        let Ok(Some(paths)) = selection else {
+            return None;
+        };
+        if paths.len() != 1 || crate::image_preview::has_preview_extension(&paths[0]) {
+            return None;
+        }
+        self.state.owner_for_path(&paths[0])
+    }
+
+    /// 把活动标签的会话呈现到窗口：有文档时重建阅读面，空标签回到无文档态。
+    ///
+    /// 切换不重写自动保存/恢复的到期时刻：后台标签的计时继续有效，窗口只
+    /// 替换正文表面与焦点。
+    fn show_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_statistics();
+        self.clear_input_state();
+        self.invalidate_document_export();
+        self.invalidate_diagram_output();
+        self.asset_preview.synchronize(None, cx);
+        if self.preview.phase() != PreviewPhase::Closed {
+            self.close_preview(window, cx);
+        }
+        let Some(generation) = self.next_reader_generation.checked_add(1) else {
+            self.state.feedback = Some("open_error.internal");
+            cx.notify();
+            return;
+        };
+        let viewport_width = f32::from(window.viewport_size().width);
+        let metrics = content_metrics(viewport_width, viewport_width);
+        let prepared = self
+            .state
+            .session()
+            .and_then(ReadonlySession::document)
+            .map(|document| {
+                ReaderSurface::new(
+                    document,
+                    generation,
+                    self.evidence.clone(),
+                    self.media_budget,
+                )
+                .and_then(|mut reader| {
+                    reader.prepare(document, window, metrics, &self.appearance)?;
+                    Ok(reader)
+                })
+            });
+        match prepared {
+            Some(Ok(reader)) => {
+                reader.schedule_height_hint(window, cx);
+                self.reader = Some(reader);
+                self.next_reader_generation = generation;
+                let (name, untitled) =
+                    match self.state.session().and_then(ReadonlySession::document) {
+                        Some(document) => (
+                            self.state
+                                .active_document_path()
+                                .and_then(Path::file_name)
+                                .map(|name| SharedString::from(name.to_string_lossy().into_owned()))
+                                .unwrap_or_else(|| self.copy.recovery_unnamed.clone()),
+                            document.path().as_os_str().is_empty(),
+                        ),
+                        None => (self.copy.recovery_unnamed.clone(), true),
+                    };
+                window.set_window_title(name.as_ref());
+                self.loaded_name = Some(name);
+                if untitled {
+                    self.focus.focus(window, cx);
+                }
+                self.refresh_find(cx);
+                self.refresh_statistics(window, cx);
+            }
+            Some(Err(error)) => {
+                // 布局失败保留会话；提示错误而不是伪造空文档。
+                self.reader = None;
+                self.loaded_name = None;
+                self.state.feedback = Some(layout_error_key(error));
+                window.set_window_title(self.copy.title.as_ref());
+                self.refresh_find(cx);
+            }
+            None => {
+                self.reader = None;
+                self.loaded_name = None;
+                window.set_window_title(self.copy.title.as_ref());
+                self.refresh_find(cx);
+            }
+        }
+        self.focus.focus(window, cx);
         self.update_menu(cx);
         cx.notify();
     }
@@ -2909,7 +3378,13 @@ impl NativeDocumentWindow {
                 this.probe_read_finished(background, layout_timing, adopt_timing, applied);
                 match next {
                     Some(job) => this.start_read(job, window, cx),
-                    None => this.refresh_statistics(window, cx),
+                    None => {
+                        // 新标签的打开未生效：撤销临时标签并恢复原文档，不得替换活跃文档。
+                        if !applied && this.state.open_in_new_tab() {
+                            this.abandon_open_target(window, cx);
+                        }
+                        this.refresh_statistics(window, cx);
+                    }
                 }
                 this.update_menu(cx);
                 cx.notify();
@@ -2927,14 +3402,28 @@ impl NativeDocumentWindow {
             cx.notify();
             return;
         }
-        self.loaded_name = None;
-        self.reader = None;
-        self.invalidate_statistics();
-        self.refresh_find(cx);
-        window.set_window_title(self.copy.title.as_ref());
-        self.focus.focus(window, cx);
+        // 文档已结算：活动标签随之移除，焦点交给相邻标签；空窗口保留无文档态。
+        if let Some(tab) = self.state.active_tab() {
+            let _ = self.state.close_tab(tab);
+        }
+        self.show_active_tab(window, cx);
+        // 关闭流程作废了计时槽；按剩余会话的最早到期重排，不改写任何到期时刻。
+        self.reschedule_sessions(window, cx);
         self.update_menu(cx);
         cx.notify();
+    }
+
+    /// 按剩余会话重排自动保存与恢复计时；不改写任何文档的到期时刻。
+    fn reschedule_sessions(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.arm_autosave(window, cx);
+        if !self.recovery_slot.can_arm() {
+            return;
+        }
+        let now = self.now_millis();
+        let Some((_, deadline)) = self.state.recovery_next() else {
+            return;
+        };
+        self.spawn_recovery_timer(deadline.saturating_sub(now), window, cx);
     }
 
     /// 预览视口：窗口逻辑尺寸减去工具栏与状态栏。
@@ -5818,6 +6307,10 @@ impl Render for NativeDocumentWindow {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::document_key))
             .on_action(cx.listener(Self::new_document))
+            .on_action(cx.listener(Self::new_window))
+            .on_action(cx.listener(Self::new_tab))
+            .on_action(cx.listener(Self::next_tab))
+            .on_action(cx.listener(Self::previous_tab))
             .on_action(cx.listener(Self::open_document))
             .on_action(cx.listener(Self::select_diagram_theme))
             .on_action(cx.listener(Self::import_diagram_theme))

@@ -131,6 +131,22 @@ impl WindowTabs {
         }
     }
 
+    /// 创建恰好含一个空 Markdown 标签的窗口。
+    ///
+    /// 只用于窗口首标签：编号从 1 开始，后续标签仍由 `open_markdown` 单调分配。
+    pub(crate) fn with_first_markdown(window: WindowId) -> (Self, TabId, SessionOwner) {
+        let id = TabId::from_value(1);
+        let owner = SessionOwner::new(window, id);
+        let mut tabs = Self::new(window);
+        tabs.tabs.push(TabEntry {
+            id,
+            content: TabContent::Markdown(owner),
+        });
+        tabs.active = Some(id);
+        tabs.next = 1;
+        (tabs, id, owner)
+    }
+
     /// 所属窗口。
     pub(crate) const fn window(&self) -> WindowId {
         self.window

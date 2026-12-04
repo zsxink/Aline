@@ -4285,3 +4285,206 @@ fn background_external_check_and_undoable_reload_settle_on_their_own_document()
     assert_eq!(fs::read(&b_path)?, b"y\n", "载入磁盘不得改写 B 的文件");
     Ok(())
 }
+
+#[test]
+fn opening_a_tab_makes_it_active_and_keeps_previous_sessions_addressable()
+-> Result<(), Box<dyn Error>> {
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let first = state.owner();
+    assert_eq!(state.tab_count(), 1);
+    assert_eq!(state.active_tab(), Some(first.tab()));
+
+    let second = state.open_tab().ok_or("第二个标签应可建立")?;
+    assert_ne!(first, second);
+    assert_eq!(state.owner(), second);
+    assert_eq!(state.tab_count(), 2);
+    assert_eq!(state.active_tab(), Some(second.tab()));
+    assert!(state.session_at(first).is_some(), "旧标签会话仍可寻址");
+    assert!(state.session_at(second).is_some());
+
+    assert!(state.activate_tab(first.tab()));
+    assert_eq!(state.owner(), first);
+    assert_eq!(state.active_tab(), Some(first.tab()));
+    Ok(())
+}
+
+#[test]
+fn closing_the_only_tab_leaves_an_empty_window_and_the_next_tab_gets_a_fresh_id()
+-> Result<(), Box<dyn Error>> {
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let first = state.owner();
+    assert!(state.close_tab(first.tab()));
+    assert_eq!(state.tab_count(), 0);
+    assert_eq!(state.active_tab(), None);
+    assert!(
+        state.session_at(first).is_none(),
+        "关闭后迟到回执不得再命中"
+    );
+
+    let second = state.open_tab().ok_or("空窗口应可再建标签")?;
+    assert_ne!(second.tab(), first.tab(), "标签编号不复用");
+    assert_eq!(state.owner(), second);
+    assert_eq!(state.tab_count(), 1);
+    Ok(())
+}
+
+#[test]
+fn tab_changes_are_refused_with_feedback_while_an_open_is_in_flight() -> Result<(), Box<dyn Error>>
+{
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let first = state.owner();
+    let second = state.open_tab().ok_or("第二个标签应可建立")?;
+
+    // 打开任务尚在飞行：旧标签的回执必须仍能落回旧会话，切换与新建都被拒绝。
+    state.reading = true;
+    assert!(!state.activate_tab(first.tab()));
+    assert_eq!(state.owner(), second);
+    assert_eq!(state.feedback_key(), Some("document.tab_busy"));
+    assert!(state.open_tab().is_none());
+    assert_eq!(state.tab_count(), 2);
+    Ok(())
+}
+
+#[test]
+fn locating_an_open_document_returns_its_tab_owner() -> Result<(), Box<dyn Error>> {
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let first = state.owner();
+    let request = state.request_open()?;
+    let job = state
+        .accept_dialog(&request, Ok(Some(vec![PathBuf::from("a.md")])))
+        .ok_or("missing read job")?;
+    let (next, _) = state.read_finished(job.read_with(&Files(b"A")), false, |_| Ok(()));
+    assert!(next.is_none());
+    assert_eq!(state.owner_for_path(Path::new("a.md")), Some(first));
+
+    let other = state.open_tab().ok_or("第二个标签应可建立")?;
+    assert_ne!(other, first);
+    assert_eq!(
+        state.owner_for_path(Path::new("a.md")),
+        Some(first),
+        "定位不随活动标签变化"
+    );
+    assert_eq!(state.owner_for_path(Path::new("b.md")), None);
+    Ok(())
+}
+
+#[test]
+fn adjacent_tab_wraps_forward_and_backward_and_needs_two_tabs() -> Result<(), Box<dyn Error>> {
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let first = state.owner();
+    assert_eq!(state.adjacent_tab(true), None, "单标签不循环到自身");
+    assert_eq!(state.adjacent_tab(false), None);
+    let second = state.open_tab().ok_or("第二个标签应可建立")?;
+    let third = state.open_tab().ok_or("第三个标签应可建立")?;
+    assert_eq!(state.active_tab(), Some(third.tab()));
+    assert_eq!(state.adjacent_tab(true), Some(first.tab()));
+    assert_eq!(state.adjacent_tab(false), Some(second.tab()));
+    assert!(state.activate_tab(second.tab()));
+    assert_eq!(state.adjacent_tab(true), Some(third.tab()));
+    assert_eq!(state.adjacent_tab(false), Some(first.tab()));
+    Ok(())
+}
+
+#[test]
+fn an_open_target_reuses_an_empty_tab_and_creates_a_revertible_tab_for_a_document()
+-> Result<(), Box<dyn Error>> {
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let first = state.owner();
+    // 空标签直接复用，不需要回退目标。
+    assert!(state.prepare_open_target());
+    assert!(!state.open_in_new_tab());
+    assert_eq!(state.tab_count(), 1);
+
+    let request = state.request_open()?;
+    let job = state
+        .accept_dialog(&request, Ok(Some(vec![PathBuf::from("a.md")])))
+        .ok_or("missing read job")?;
+    state.read_finished(job.read_with(&Files(b"A")), false, |_| Ok(()));
+
+    // 活动标签已有文档：新标签承接打开，失败时回到原标签。
+    assert!(state.prepare_open_target());
+    assert!(state.open_in_new_tab());
+    assert_eq!(state.tab_count(), 2);
+    assert_ne!(state.owner(), first);
+    assert_eq!(state.revert_open_target(), Some(first.tab()));
+    assert_eq!(state.tab_count(), 1);
+    assert_eq!(state.owner(), first);
+    assert!(!state.open_in_new_tab());
+    Ok(())
+}
+
+#[test]
+fn a_successful_open_in_a_new_tab_keeps_both_documents_and_drops_the_revert_target()
+-> Result<(), Box<dyn Error>> {
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let first = state.owner();
+    let request = state.request_open()?;
+    let job = state
+        .accept_dialog(&request, Ok(Some(vec![PathBuf::from("a.md")])))
+        .ok_or("missing read job")?;
+    state.read_finished(job.read_with(&Files(b"A")), false, |_| Ok(()));
+
+    assert!(state.prepare_open_target());
+    let second = state.owner();
+    let request = state.request_open()?;
+    let job = state
+        .accept_dialog(&request, Ok(Some(vec![PathBuf::from("b.md")])))
+        .ok_or("missing read job")?;
+    let (_, prepared) = state.read_finished(job.read_with(&Files(b"B")), false, |_| Ok(()));
+    assert!(prepared.is_some(), "新标签的打开应被采纳");
+    assert!(!state.open_in_new_tab(), "成功后不再保留回退目标");
+    assert_eq!(state.tab_count(), 2);
+    assert_eq!(state.owner(), second);
+    assert_eq!(state.owner_for_path(Path::new("a.md")), Some(first));
+    assert_eq!(state.owner_for_path(Path::new("b.md")), Some(second));
+    assert_eq!(state.revert_open_target(), None);
+    Ok(())
+}
+
+#[test]
+fn an_open_target_rebuilds_the_first_tab_after_the_last_tab_closed() -> Result<(), Box<dyn Error>> {
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let first = state.owner();
+    assert!(state.close_tab(first.tab()));
+    assert_eq!(state.tab_count(), 0);
+
+    assert!(state.prepare_open_target());
+    assert_eq!(state.tab_count(), 1);
+    assert!(!state.open_in_new_tab());
+    assert!(
+        state
+            .active_tab()
+            .is_some_and(|tab| tab == state.owner().tab())
+    );
+    let request = state.request_open()?;
+    assert!(
+        state.accept_untitled(&request).is_some(),
+        "空窗口的新标签可发起新建"
+    );
+    Ok(())
+}
+
+#[test]
+fn locating_a_path_matches_its_canonical_form() -> Result<(), Box<dyn Error>> {
+    // macOS 的临时目录本身经由符号链接暴露；同一文件的不同词法写法按规范形式合并。
+    let dir = std::env::temp_dir().join(format!("aline-tab-locate-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let real = dir.join("a.md");
+    std::fs::write(&real, b"A")?;
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let owner = state.owner();
+    let request = state.request_open()?;
+    let job = state
+        .accept_dialog(&request, Ok(Some(vec![real.clone()])))
+        .ok_or("missing read job")?;
+    state.read_finished(job.read_with(&Files(b"A")), false, |_| Ok(()));
+
+    let alias = dir.join(".").join("a.md");
+    assert_eq!(
+        state.owner_for_path(&alias),
+        Some(owner),
+        "别名应定位到原标签"
+    );
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

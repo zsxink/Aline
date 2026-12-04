@@ -77,6 +77,7 @@ const MARKER_WIDTH: f32 = 24.0;
 const TOC_INDENT: f32 = 14.0;
 
 /// 内容区生成标签；不是源码文字，不参与映射。
+#[derive(Clone)]
 pub(super) struct ContentCopy {
     pub(super) front_matter: SharedString,
     pub(super) footnote: SharedString,
