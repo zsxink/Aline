@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aline::platform::single_instance::{
     AckOutcome, InstanceAck, InstanceAcquisition, InstanceError, InstancePaths, InstanceRequest,
-    InstanceService, InstanceTiming, acquire, send_request,
+    InstanceService, InstanceTiming, ProtocolError, acquire, next_request_id, send_request,
 };
 use aline_source::fs::try_lock_exclusive;
 
@@ -29,6 +29,7 @@ const LOG_ENV: &str = "ALINE_INSTANCE_TEST_LOG";
 const FILE_ENV: &str = "ALINE_INSTANCE_TEST_FILE";
 const DEADLINE_ENV: &str = "ALINE_INSTANCE_TEST_DEADLINE_MS";
 const IO_ENV: &str = "ALINE_INSTANCE_TEST_IO_MS";
+const ID_ENV: &str = "ALINE_INSTANCE_TEST_ID";
 const TEST_NAME: &str = "dual_process_election_handoff_and_takeover";
 
 /// 测试用临时目录；Drop 先恢复权限再删除。
@@ -81,9 +82,18 @@ impl RoleChild {
         log: Option<&Path>,
         file: Option<&Path>,
         deadline_ms: Option<u64>,
+        request_id: Option<u64>,
     ) -> Result<Self, Box<dyn Error>> {
         Ok(Self {
-            child: Some(spawn_role(role, directory, go, log, file, deadline_ms)?),
+            child: Some(spawn_role(
+                role,
+                directory,
+                go,
+                log,
+                file,
+                deadline_ms,
+                request_id,
+            )?),
         })
     }
 
@@ -146,6 +156,7 @@ fn cold_start_round(round: usize) -> Result<(), Box<dyn Error>> {
         Some(&log),
         Some(&file),
         None,
+        None,
     )?;
     let mut second = RoleChild::spawn(
         "launch",
@@ -153,6 +164,7 @@ fn cold_start_round(round: usize) -> Result<(), Box<dyn Error>> {
         Some(&go),
         Some(&log),
         Some(&file),
+        None,
         None,
     )?;
     fs::write(&go, b"go")?;
@@ -215,11 +227,27 @@ fn hot_handoff_to_running_instance() -> Result<(), Box<dyn Error>> {
     let file = dir.join("note.md");
     fs::write(&file, b"# note\n")?;
 
-    let mut primary = RoleChild::spawn("launch", dir.path(), None, Some(&log), Some(&file), None)?;
+    let mut primary = RoleChild::spawn(
+        "launch",
+        dir.path(),
+        None,
+        Some(&log),
+        Some(&file),
+        None,
+        None,
+    )?;
     primary.wait_for_line("PRIMARY")?;
     assert!(paths_for(dir.path())?.socket_path().exists());
 
-    let forwarder = RoleChild::spawn("launch", dir.path(), None, Some(&log), Some(&file), None)?;
+    let forwarder = RoleChild::spawn(
+        "launch",
+        dir.path(),
+        None,
+        Some(&log),
+        Some(&file),
+        None,
+        None,
+    )?;
     let output = forwarder.wait_with_output()?;
     assert!(
         output.status.success(),
@@ -235,6 +263,84 @@ fn hot_handoff_to_running_instance() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// 两个转发进程投递同一编号的同一请求时，主实例只执行一次并重放回执；
+/// 同一编号改投不同请求会被拒绝。
+#[test]
+fn duplicate_delivery_across_processes() -> Result<(), Box<dyn Error>> {
+    const RETRY_ID: u64 = 4242;
+    let dir = TestDir::new("dedupe")?;
+    let log = dir.join("handled.log");
+    let file = dir.join("note.md");
+    fs::write(&file, b"# note\n")?;
+    let paths = paths_for(dir.path())?;
+
+    let mut primary = RoleChild::spawn(
+        "launch",
+        dir.path(),
+        None,
+        Some(&log),
+        Some(&file),
+        None,
+        None,
+    )?;
+    primary.wait_for_line("PRIMARY")?;
+
+    // 首次投递与「确认丢失后的重试」由两个独立进程完成，编号相同。
+    let first = RoleChild::spawn(
+        "launch",
+        dir.path(),
+        None,
+        Some(&log),
+        Some(&file),
+        None,
+        Some(RETRY_ID),
+    )?;
+    let second = RoleChild::spawn(
+        "launch",
+        dir.path(),
+        None,
+        Some(&log),
+        Some(&file),
+        None,
+        Some(RETRY_ID),
+    )?;
+    for (label, forwarder) in [("首次", first), ("重试", second)] {
+        let output = forwarder.wait_with_output()?;
+        assert!(
+            output.status.success(),
+            "{label}投递失败: {:?}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout)?;
+        assert!(
+            stdout.contains("FORWARDED"),
+            "{label}投递未得到回执: {stdout}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&log)?.lines().count(),
+        1,
+        "同号同请求只应执行一次"
+    );
+
+    // 同一编号改投不同请求：拒绝且不再执行。
+    let mut stream = UnixStream::connect(paths.socket_path())?;
+    assert!(matches!(
+        send_request(
+            &mut stream,
+            RETRY_ID,
+            &InstanceRequest::Activate,
+            Duration::from_secs(5)
+        ),
+        Err(InstanceError::Protocol(ProtocolError::IdReuse))
+    ));
+    assert_eq!(fs::read_to_string(&log)?.lines().count(), 1);
+
+    primary.kill();
+    Ok(())
+}
+
 fn stale_endpoint_takeover_after_kill() -> Result<(), Box<dyn Error>> {
     let dir = TestDir::new("stale-takeover")?;
     let log = dir.join("handled.log");
@@ -242,7 +348,15 @@ fn stale_endpoint_takeover_after_kill() -> Result<(), Box<dyn Error>> {
     fs::write(&file, b"# note\n")?;
     let paths = paths_for(dir.path())?;
 
-    let mut primary = RoleChild::spawn("launch", dir.path(), None, Some(&log), Some(&file), None)?;
+    let mut primary = RoleChild::spawn(
+        "launch",
+        dir.path(),
+        None,
+        Some(&log),
+        Some(&file),
+        None,
+        None,
+    )?;
     primary.wait_for_line("PRIMARY")?;
     primary.kill();
     assert!(
@@ -250,13 +364,21 @@ fn stale_endpoint_takeover_after_kill() -> Result<(), Box<dyn Error>> {
         "SIGKILL 后应遗留套接字，供下一次接管清理"
     );
 
-    let mut takeover = RoleChild::spawn("launch", dir.path(), None, Some(&log), Some(&file), None)?;
+    let mut takeover = RoleChild::spawn(
+        "launch",
+        dir.path(),
+        None,
+        Some(&log),
+        Some(&file),
+        None,
+        None,
+    )?;
     takeover.wait_for_line("PRIMARY")?;
 
     let mut stream = UnixStream::connect(paths.socket_path())?;
     let ack = send_request(
         &mut stream,
-        77,
+        next_request_id(),
         &InstanceRequest::Open {
             paths: vec![file.clone()],
         },
@@ -275,10 +397,18 @@ fn unconfirmed_handoff_is_protected() -> Result<(), Box<dyn Error>> {
     fs::write(&file, b"# note\n")?;
     let paths = paths_for(dir.path())?;
 
-    let mut holder = RoleChild::spawn("hold", dir.path(), None, None, None, None)?;
+    let mut holder = RoleChild::spawn("hold", dir.path(), None, None, None, None, None)?;
     holder.wait_for_line("HELD")?;
 
-    let forwarder = RoleChild::spawn("launch", dir.path(), None, None, Some(&file), Some(200))?;
+    let forwarder = RoleChild::spawn(
+        "launch",
+        dir.path(),
+        None,
+        None,
+        Some(&file),
+        Some(200),
+        None,
+    )?;
     let output = forwarder.wait_with_output()?;
     assert!(output.status.success(), "无法确认时子进程应正常反馈后退出");
     let stdout = String::from_utf8(output.stdout)?;
@@ -293,7 +423,8 @@ fn unconfirmed_handoff_is_protected() -> Result<(), Box<dyn Error>> {
 
     holder.kill();
 
-    let mut recovered = RoleChild::spawn("launch", dir.path(), None, None, Some(&file), None)?;
+    let mut recovered =
+        RoleChild::spawn("launch", dir.path(), None, None, Some(&file), None, None)?;
     recovered.wait_for_line("PRIMARY")?;
     recovered.kill();
     Ok(())
@@ -363,7 +494,8 @@ fn run_role(role: &str) -> Result<(), Box<dyn Error>> {
                 },
                 None => InstanceRequest::Activate,
             };
-            match send_request(&mut stream, 1, &request, timing.io_timeout) {
+            let request_id = env_u64(ID_ENV).unwrap_or_else(next_request_id);
+            match send_request(&mut stream, request_id, &request, timing.io_timeout) {
                 Ok(ack) => {
                     println!("FORWARDED {:?} {}", ack.outcome(), ack.detail());
                     io::stdout().flush()?;
@@ -391,6 +523,7 @@ fn spawn_role(
     log: Option<&Path>,
     file: Option<&Path>,
     deadline_ms: Option<u64>,
+    request_id: Option<u64>,
 ) -> Result<Child, Box<dyn Error>> {
     let mut command = Command::new(env::current_exe()?);
     command
@@ -413,6 +546,9 @@ fn spawn_role(
     }
     if let Some(deadline_ms) = deadline_ms {
         command.env(DEADLINE_ENV, deadline_ms.to_string());
+    }
+    if let Some(request_id) = request_id {
+        command.env(ID_ENV, request_id.to_string());
     }
     Ok(command.spawn()?)
 }

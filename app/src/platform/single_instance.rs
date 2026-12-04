@@ -7,6 +7,13 @@
 //! 帧格式为定长头 + 有界正文；路径使用原始字节，不要求 UTF-8。每个请求带
 //! 调用方生成的编号，服务端对同一编号重放首次回执，因此确认丢失后的重复
 //! 投递不会重复执行。
+//!
+//! 端点只保证同一用户内可用：0700 目录与 0600 套接字挡住其他用户，但不做
+//! 对端凭据校验；同一用户的进程仍可连接、替换端点文件或删除锁。该边界由
+//! 设计接受，调用方不得把端点当作跨用户安全边界。
+//!
+//! 请求编号标识一次逻辑转交：新转交必须调用 [`next_request_id`]，失败重试
+//! 复用同一编号；同号不同请求会被拒绝（`IdReuse`）。
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
@@ -17,8 +24,8 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aline_source::fs::{FsError, try_lock_exclusive};
 
@@ -36,6 +43,8 @@ const ERROR_CODE_FRAME: u8 = 1;
 const ERROR_CODE_TOO_LARGE: u8 = 2;
 const ERROR_CODE_PATH: u8 = 3;
 const ERROR_CODE_ID_REUSE: u8 = 4;
+const ERROR_CODE_VERSION: u8 = 5;
+const ERROR_CODE_KIND: u8 = 6;
 const REQUEST_HEADER_BYTES: usize = 21;
 const ACK_HEADER_BYTES: usize = 30;
 const ERROR_HEADER_BYTES: usize = 13;
@@ -102,7 +111,7 @@ impl InstancePaths {
 pub struct InstanceTiming {
     /// 锁被占用时等待既有实例开始监听的总期限。
     pub connect_deadline: Duration,
-    /// 单次连接上的读写期限。
+    /// 单个连接上的总读写期限；慢速滴灌不能延长它。
     pub io_timeout: Duration,
     /// 连接重试间隔与服务轮询间隔。
     pub retry_interval: Duration,
@@ -259,9 +268,12 @@ pub enum InstanceAcquisition {
 }
 
 /// 主实例持有的锁与监听端点；丢弃即释放选主资格。
+///
+/// 字段顺序保证监听端点先于锁释放：新进程只有在本实例完全退出后才可能
+/// 取锁并清理端点。
 pub struct PrimaryInstance {
-    _lock: File,
     listener: UnixListener,
+    _lock: File,
     paths: InstancePaths,
 }
 
@@ -309,19 +321,45 @@ pub fn acquire(
 
 /// 在已连接的转交流上发送请求并读取回执。
 ///
-/// 读取超时或连接中断返回 [`InstanceError::Unconfirmed`]；调用方可用同一
-/// 请求编号重试，服务端会重放首次回执而不重复执行。
+/// 一个连接只处理一个请求；超时后重试必须重新 [`acquire`] 建立连接，并复用
+/// 同一请求编号。读取超时、连接中断或无法配置时限返回
+/// [`InstanceError::Unconfirmed`]；服务端会重放首次回执（包括 `Rejected`），
+/// 不重复执行。回执帧无法解析时返回 `Protocol(AckMalformed)`，此时请求可能
+/// 已执行，调用方应按「无法确认」处理。
 pub fn send_request(
     stream: &mut UnixStream,
     request_id: u64,
     request: &InstanceRequest,
     timeout: Duration,
 ) -> Result<InstanceAck, InstanceError> {
-    stream.set_write_timeout(Some(timeout)).map_err(map_io)?;
-    stream.set_read_timeout(Some(timeout)).map_err(map_io)?;
+    let deadline = Instant::now() + timeout;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|_| InstanceError::Unconfirmed)?;
     write_request(stream, request_id, request)?;
     stream.flush().map_err(map_write)?;
-    read_ack(stream)
+    read_ack(stream, deadline)
+}
+
+/// 为一次逻辑转交生成请求编号。
+///
+/// 每次新的转交都必须使用新编号；同一请求的失败重试必须复用原编号，
+/// 服务端据此重放首次回执而不重复执行。优先读取系统随机源，失败时退化为
+/// 时间、进程号与进程内序号混合，保证同一进程内不重复。
+pub fn next_request_id() -> u64 {
+    let mut bytes = [0_u8; 8];
+    if let Ok(mut source) = File::open("/dev/urandom")
+        && source.read_exact(&mut bytes).is_ok()
+    {
+        return u64::from_be_bytes(bytes);
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+        });
+    nanos ^ (u64::from(std::process::id()) << 32) ^ NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// 单线程转交服务；保存已处理请求编号以重放回执。
@@ -334,7 +372,9 @@ pub struct InstanceService {
 impl InstanceService {
     /// 轮询监听器直到 `stop` 置位；每个连接只处理一个请求。
     ///
-    /// 单个连接的协议或 I/O 错误不会终止服务。
+    /// 单个连接或 accept 的瞬时错误不会终止服务；只有监听器本身失效才
+    /// 返回错误。对端可能在 accept 前已关闭，Darwin 对这类连接设置超时会
+    /// 返回 `EINVAL`，因此连接级配置失败只丢弃该连接。
     pub fn serve_until<H>(
         &mut self,
         listener: &UnixListener,
@@ -349,19 +389,20 @@ impl InstanceService {
         while !stop.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    stream.set_nonblocking(false).map_err(map_io)?;
-                    stream
-                        .set_read_timeout(Some(timing.io_timeout))
-                        .map_err(map_io)?;
-                    stream
-                        .set_write_timeout(Some(timing.io_timeout))
-                        .map_err(map_io)?;
-                    let _ = self.handle_stream(stream, &mut handler);
+                    if configure_connection(&stream, timing.io_timeout).is_err() {
+                        continue;
+                    }
+                    let deadline = Instant::now() + timing.io_timeout;
+                    let _ = self.handle_stream(stream, deadline, &mut handler);
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(timing.retry_interval);
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                    ) => {}
                 Err(error) => return Err(map_io(error)),
             }
         }
@@ -369,15 +410,18 @@ impl InstanceService {
     }
 
     /// 处理单个已接受的连接；协议错误会尽量回写错误帧。
+    ///
+    /// `deadline` 是本次连接读取整个请求的总期限，慢速滴灌不能延长它。
     pub fn handle_stream<H>(
         &mut self,
         mut stream: UnixStream,
+        deadline: Instant,
         handler: &mut H,
     ) -> Result<(), InstanceError>
     where
         H: FnMut(&InstanceRequest) -> InstanceAck,
     {
-        let wire = match read_request(&mut stream) {
+        let wire = match read_request(&mut stream, deadline) {
             Ok(wire) => wire,
             Err(InstanceError::Protocol(protocol)) => {
                 let _ = write_error_ack(&mut stream, protocol);
@@ -466,12 +510,14 @@ fn connect_until(socket: &Path, timing: InstanceTiming) -> Result<UnixStream, In
     loop {
         match UnixStream::connect(socket) {
             Ok(stream) => {
+                // 对端可能在连接建立后立即关闭；Darwin 对这类连接设置时限
+                // 返回 `EINVAL`，此时锁仍被占用，按「无法确认」处理。
                 stream
                     .set_read_timeout(Some(timing.io_timeout))
-                    .map_err(map_io)?;
+                    .map_err(|_| InstanceError::Unconfirmed)?;
                 stream
                     .set_write_timeout(Some(timing.io_timeout))
-                    .map_err(map_io)?;
+                    .map_err(|_| InstanceError::Unconfirmed)?;
                 return Ok(stream);
             }
             Err(error) => match error.kind() {
@@ -489,6 +535,48 @@ fn connect_until(socket: &Path, timing: InstanceTiming) -> Result<UnixStream, In
             },
         }
     }
+}
+
+/// 为已接受的连接配置阻塞模式与写超时；读超时由 [`read_exact_until`] 按总
+/// 期限逐次设置。对端在 accept 前已关闭时 Darwin 返回 `EINVAL`，调用方应
+/// 丢弃该连接而不是终止服务。
+fn configure_connection(stream: &UnixStream, io_timeout: Duration) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_write_timeout(Some(io_timeout))
+}
+
+/// 在 `deadline` 前读满缓冲区；每次读取只获得剩余时间，慢速滴灌无法延长
+/// 总期限。EOF、超时或无法设置读时限时返回 `eof`（读超时统一为
+/// [`InstanceError::Unconfirmed`]）。
+///
+/// Darwin 在对端已关闭时拒绝设置读时限（`EINVAL`），即使接收缓冲仍有未读
+/// 数据；此时阻塞读会立即返回缓冲数据或 EOF，沿用既有设置继续读即可。
+fn read_exact_until(
+    stream: &mut UnixStream,
+    buffer: &mut [u8],
+    deadline: Instant,
+    eof: InstanceError,
+) -> Result<(), InstanceError> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(InstanceError::Unconfirmed);
+        }
+        // 零时长会被拒绝且等于无限等待，至少给 1 毫秒。
+        match stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1)))) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+            Err(_) => return Err(InstanceError::Unconfirmed),
+        }
+        match stream.read(&mut buffer[filled..]) {
+            Ok(0) => return Err(eof),
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(map_read(error)),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -514,9 +602,14 @@ fn write_request(
     stream.write_all(&frame).map_err(map_write)
 }
 
-fn read_request(stream: &mut UnixStream) -> Result<WireRequest, InstanceError> {
+fn read_request(stream: &mut UnixStream, deadline: Instant) -> Result<WireRequest, InstanceError> {
     let mut header = [0_u8; REQUEST_HEADER_BYTES];
-    stream.read_exact(&mut header).map_err(map_read)?;
+    read_exact_until(
+        stream,
+        &mut header,
+        deadline,
+        InstanceError::Protocol(ProtocolError::Frame),
+    )?;
     if &header[..8] != REQUEST_MAGIC {
         return Err(InstanceError::Protocol(ProtocolError::Version));
     }
@@ -537,7 +630,12 @@ fn read_request(stream: &mut UnixStream) -> Result<WireRequest, InstanceError> {
         return Err(InstanceError::Protocol(ProtocolError::TooLarge));
     }
     let mut body = vec![0_u8; length];
-    stream.read_exact(&mut body).map_err(map_read)?;
+    read_exact_until(
+        stream,
+        &mut body,
+        deadline,
+        InstanceError::Protocol(ProtocolError::Frame),
+    )?;
     let request = match kind {
         REQUEST_KIND_OPEN => InstanceRequest::Open {
             paths: decode_open_paths(&body).map_err(InstanceError::Protocol)?,
@@ -627,12 +725,12 @@ fn write_ack(stream: &mut UnixStream, ack: &InstanceAck) -> Result<(), InstanceE
     stream.write_all(&frame).map_err(map_write)
 }
 
-fn read_ack(stream: &mut UnixStream) -> Result<InstanceAck, InstanceError> {
+fn read_ack(stream: &mut UnixStream, deadline: Instant) -> Result<InstanceAck, InstanceError> {
     let mut magic = [0_u8; 8];
-    stream.read_exact(&mut magic).map_err(map_ack_read)?;
+    read_exact_until(stream, &mut magic, deadline, InstanceError::Unconfirmed)?;
     if magic == *ACK_MAGIC {
         let mut rest = [0_u8; ACK_HEADER_BYTES - 8];
-        stream.read_exact(&mut rest).map_err(map_ack_read)?;
+        read_exact_until(stream, &mut rest, deadline, InstanceError::Unconfirmed)?;
         let outcome = match rest[0] {
             ACK_OUTCOME_ROUTED => AckOutcome::Routed,
             ACK_OUTCOME_FOCUSED => AckOutcome::Focused,
@@ -661,7 +759,7 @@ fn read_ack(stream: &mut UnixStream) -> Result<InstanceAck, InstanceError> {
             return Err(InstanceError::Protocol(ProtocolError::TooLarge));
         }
         let mut detail = vec![0_u8; length];
-        stream.read_exact(&mut detail).map_err(map_ack_read)?;
+        read_exact_until(stream, &mut detail, deadline, InstanceError::Unconfirmed)?;
         let detail = String::from_utf8(detail)
             .map_err(|_| InstanceError::Protocol(ProtocolError::AckMalformed))?;
         return Ok(InstanceAck {
@@ -673,7 +771,7 @@ fn read_ack(stream: &mut UnixStream) -> Result<InstanceAck, InstanceError> {
     }
     if magic == *ERROR_MAGIC {
         let mut rest = [0_u8; ERROR_HEADER_BYTES - 8];
-        stream.read_exact(&mut rest).map_err(map_ack_read)?;
+        read_exact_until(stream, &mut rest, deadline, InstanceError::Unconfirmed)?;
         let code = rest[0];
         let length = u32::from_be_bytes(
             rest[1..5]
@@ -686,7 +784,7 @@ fn read_ack(stream: &mut UnixStream) -> Result<InstanceAck, InstanceError> {
             return Err(InstanceError::Protocol(ProtocolError::TooLarge));
         }
         let mut detail = vec![0_u8; length];
-        stream.read_exact(&mut detail).map_err(map_ack_read)?;
+        read_exact_until(stream, &mut detail, deadline, InstanceError::Unconfirmed)?;
         let _detail = String::from_utf8(detail)
             .map_err(|_| InstanceError::Protocol(ProtocolError::AckMalformed))?;
         return Err(InstanceError::Protocol(error_code(code)));
@@ -700,10 +798,9 @@ fn write_error_ack(stream: &mut UnixStream, error: ProtocolError) -> Result<(), 
         ProtocolError::TooLarge => ERROR_CODE_TOO_LARGE,
         ProtocolError::TooManyPaths | ProtocolError::PathInvalid => ERROR_CODE_PATH,
         ProtocolError::IdReuse => ERROR_CODE_ID_REUSE,
-        ProtocolError::Version
-        | ProtocolError::Kind
-        | ProtocolError::Length
-        | ProtocolError::AckMalformed => ERROR_CODE_FRAME,
+        ProtocolError::Version => ERROR_CODE_VERSION,
+        ProtocolError::Kind => ERROR_CODE_KIND,
+        ProtocolError::Length | ProtocolError::AckMalformed => ERROR_CODE_FRAME,
     };
     let detail = format!("{error:?}");
     let length = u32::try_from(detail.len())
@@ -722,6 +819,8 @@ fn error_code(code: u8) -> ProtocolError {
         ERROR_CODE_TOO_LARGE => ProtocolError::TooLarge,
         ERROR_CODE_PATH => ProtocolError::PathInvalid,
         ERROR_CODE_ID_REUSE => ProtocolError::IdReuse,
+        ERROR_CODE_VERSION => ProtocolError::Version,
+        ERROR_CODE_KIND => ProtocolError::Kind,
         _ => ProtocolError::AckMalformed,
     }
 }
@@ -749,16 +848,6 @@ fn map_read(error: io::Error) -> InstanceError {
         | io::ErrorKind::ConnectionReset
         | io::ErrorKind::BrokenPipe => InstanceError::Unconfirmed,
         kind => map_kind(kind),
-    }
-}
-
-/// 回执读取失败：对端在回执前关闭或中断时无法确认请求是否已执行，按
-/// 「无法确认」处理，允许调用方用同一编号重试。
-fn map_ack_read(error: io::Error) -> InstanceError {
-    if error.kind() == io::ErrorKind::UnexpectedEof {
-        InstanceError::Unconfirmed
-    } else {
-        map_read(error)
     }
 }
 
@@ -874,6 +963,15 @@ mod tests {
         }
     }
 
+    /// 测试守卫：断言失败或提前返回时也停止服务线程，避免整个测试进程挂起。
+    struct StopOnDrop<'a>(&'a AtomicBool);
+
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     fn request_frame(kind: u8, id: u64, body: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
         let mut frame = Vec::new();
         frame.extend_from_slice(REQUEST_MAGIC);
@@ -888,7 +986,7 @@ mod tests {
         let (mut sender, mut receiver) = UnixStream::pair()?;
         sender.write_all(&frame)?;
         drop(sender);
-        match read_request(&mut receiver) {
+        match read_request(&mut receiver, Instant::now() + Duration::from_secs(1)) {
             Err(InstanceError::Protocol(error)) => Ok(error),
             other => Err(format!("期望协议错误，实际得到 {other:?}").into()),
         }
@@ -921,7 +1019,7 @@ mod tests {
             ],
         };
         write_request(&mut sender, 7, &request)?;
-        let wire = read_request(&mut receiver)?;
+        let wire = read_request(&mut receiver, Instant::now() + Duration::from_secs(1))?;
         assert_eq!(wire.id, 7);
         assert_eq!(wire.request, request);
         Ok(())
@@ -980,7 +1078,7 @@ mod tests {
         sender.write_all(&request_frame(REQUEST_KIND_OPEN, 1, b"/a")?[..10])?;
         drop(sender);
         assert!(matches!(
-            read_request(&mut receiver),
+            read_request(&mut receiver, Instant::now() + Duration::from_secs(1)),
             Err(InstanceError::Protocol(ProtocolError::Frame))
         ));
         Ok(())
@@ -1000,6 +1098,7 @@ mod tests {
         let handled = Mutex::new(Vec::new());
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+            let _stop_guard = StopOnDrop(&stop);
             let service = scope.spawn(|| {
                 let mut service = InstanceService::default();
                 service.serve_until(first.listener(), &stop, timing(), |request| {
@@ -1150,6 +1249,7 @@ mod tests {
         let calls = Mutex::new(0_u32);
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+            let _stop_guard = StopOnDrop(&stop);
             let service = scope.spawn(|| {
                 let mut service = InstanceService::default();
                 service.serve_until(primary.listener(), &stop, timing(), |_| {
@@ -1183,6 +1283,7 @@ mod tests {
         let calls = Mutex::new(0_u32);
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+            let _stop_guard = StopOnDrop(&stop);
             let service = scope.spawn(|| {
                 let mut service = InstanceService::default();
                 service.serve_until(primary.listener(), &stop, timing(), |_| {
@@ -1229,6 +1330,7 @@ mod tests {
         let timing = short_timing(Duration::from_millis(120));
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+            let _stop_guard = StopOnDrop(&stop);
             let service = scope.spawn(|| {
                 let mut service = InstanceService::default();
                 service.serve_until(primary.listener(), &stop, timing, |_| {
@@ -1255,6 +1357,152 @@ mod tests {
     }
 
     #[test]
+    fn service_survives_connection_closed_before_accept() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new("closed-before-accept")?;
+        let paths = dir.paths()?;
+        // 先连接并关闭，让对端已关闭的连接进入 backlog；服务随后才 accept。
+        let listener = UnixListener::bind(paths.socket_path())?;
+        let closed = UnixStream::connect(paths.socket_path())?;
+        drop(closed);
+        std::thread::sleep(Duration::from_millis(50));
+
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+            let _stop_guard = StopOnDrop(&stop);
+            let service = scope.spawn(|| {
+                let mut service = InstanceService::default();
+                service.serve_until(&listener, &stop, timing(), |_| InstanceAck::routed(1, 1))
+            });
+            let mut stream = UnixStream::connect(paths.socket_path())?;
+            let ack = send_request(
+                &mut stream,
+                31,
+                &InstanceRequest::Activate,
+                Duration::from_secs(2),
+            )?;
+            assert_eq!(ack, InstanceAck::routed(1, 1));
+            stop.store(true, Ordering::Release);
+            service.join().map_err(|_| "服务线程 panic")??;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn slow_drip_client_is_cut_off_at_the_total_deadline() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new("drip")?;
+        let paths = dir.paths()?;
+        let primary = primary(acquire(&paths, timing())?)?;
+        let timing = short_timing(Duration::from_millis(150));
+        let body = format!("/tmp/{}.md", "x".repeat(80));
+        let frame = request_frame(REQUEST_KIND_OPEN, 33, body.as_bytes())?;
+        let drip_paths = paths.clone();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+            let _stop_guard = StopOnDrop(&stop);
+            let service = scope.spawn(|| {
+                let mut service = InstanceService::default();
+                service.serve_until(primary.listener(), &stop, timing, |_| {
+                    InstanceAck::routed(6, 6)
+                })
+            });
+            let drip = scope.spawn(move || -> Result<(), String> {
+                let mut stream = UnixStream::connect(drip_paths.socket_path())
+                    .map_err(|error| error.to_string())?;
+                for byte in frame {
+                    // 总期限切断后对端关闭，后续写入失败是预期结果。
+                    if stream.write_all(&[byte]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                Ok(())
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            let mut stream = UnixStream::connect(paths.socket_path())?;
+            let started = Instant::now();
+            let ack = send_request(
+                &mut stream,
+                34,
+                &InstanceRequest::Activate,
+                Duration::from_secs(1),
+            )?;
+            assert_eq!(ack, InstanceAck::routed(6, 6));
+            assert!(
+                started.elapsed() < Duration::from_millis(800),
+                "滴灌连接未被总期限切断，正常请求被阻塞 {:?}",
+                started.elapsed()
+            );
+            drip.join()
+                .map_err(|_| "滴灌线程 panic")?
+                .map_err(|error| -> Box<dyn Error> { error.into() })?;
+            stop.store(true, Ordering::Release);
+            service.join().map_err(|_| "服务线程 panic")??;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn closed_peer_before_timeout_setup_is_unconfirmed() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new("closed-before-timeout")?;
+        let paths = dir.paths()?;
+        let listener = UnixListener::bind(paths.socket_path())?;
+        let mut stream = UnixStream::connect(paths.socket_path())?;
+        let (server, _) = listener.accept()?;
+        drop(server);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(matches!(
+            send_request(
+                &mut stream,
+                41,
+                &InstanceRequest::Activate,
+                Duration::from_secs(1)
+            ),
+            Err(InstanceError::Unconfirmed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn request_ids_are_unique_per_transfer() {
+        let ids = (0..1024)
+            .map(|_| next_request_id())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(ids.len(), 1024);
+    }
+
+    #[test]
+    fn live_endpoint_is_not_removed_while_lock_is_held() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new("live-endpoint")?;
+        let paths = dir.paths()?;
+        prepare_directory(paths.directory())?;
+        let lock = open_lock(paths.lock_path())?;
+        try_lock_exclusive(&lock).map_err(|error| format!("{error:?}"))?;
+        let listener = UnixListener::bind(paths.socket_path())?;
+        match acquire(&paths, timing())? {
+            InstanceAcquisition::Contender(_) => {}
+            InstanceAcquisition::Primary(_) => return Err("锁被占用时不得选主".into()),
+        }
+        assert!(
+            fs::symlink_metadata(paths.socket_path())?
+                .file_type()
+                .is_socket()
+        );
+        drop(listener);
+        Ok(())
+    }
+
+    #[test]
+    fn detail_truncation_stops_on_a_character_boundary() {
+        let prefix = "a".repeat(INSTANCE_MAX_DETAIL_BYTES - 1);
+        let detail = format!("{prefix}中");
+        let truncated = truncate_detail(&detail);
+        assert_eq!(truncated.len(), INSTANCE_MAX_DETAIL_BYTES - 1);
+        assert!(detail.starts_with(truncated));
+    }
+
+    #[test]
     fn connection_closed_without_ack_is_unconfirmed() -> Result<(), Box<dyn Error>> {
         let dir = TestDir::new("closed-ack")?;
         let paths = dir.paths()?;
@@ -1262,7 +1510,8 @@ mod tests {
         std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
             let server = scope.spawn(|| -> Result<(), String> {
                 let (mut stream, _) = listener.accept().map_err(|error| error.to_string())?;
-                read_request(&mut stream).map_err(|error| format!("{error:?}"))?;
+                read_request(&mut stream, Instant::now() + Duration::from_secs(1))
+                    .map_err(|error| format!("{error:?}"))?;
                 drop(stream);
                 Ok(())
             });
@@ -1293,6 +1542,7 @@ mod tests {
         let calls = Mutex::new(0_u32);
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+            let _stop_guard = StopOnDrop(&stop);
             let service = scope.spawn(|| {
                 let mut service = InstanceService::default();
                 service.serve_until(primary.listener(), &stop, timing(), |_| {
@@ -1329,6 +1579,7 @@ mod tests {
         let primary = primary(acquire(&paths, timing())?)?;
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+            let _stop_guard = StopOnDrop(&stop);
             let service = scope.spawn(|| {
                 let mut service = InstanceService::default();
                 service.serve_until(primary.listener(), &stop, timing(), |_| {
