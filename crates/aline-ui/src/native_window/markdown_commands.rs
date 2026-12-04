@@ -167,7 +167,7 @@ impl NativeDocumentWindow {
         let outcome = (|| {
             let document = self
                 .state
-                .session
+                .session_mut()
                 .document_mut()
                 .ok_or(DocError::ClosedTarget)?;
             let core = document.edit_core()?;
@@ -205,7 +205,7 @@ impl NativeDocumentWindow {
             ("tab", true) => BlockCommand::OutdentList,
             _ => return false,
         };
-        let Some(document) = self.state.session.document() else {
+        let Some(document) = self.state.session().document() else {
             return false;
         };
         if !document.is_editable()
@@ -220,7 +220,7 @@ impl NativeDocumentWindow {
         }
         if !self
             .state
-            .session
+            .session()
             .document()
             .is_some_and(may_have_list_command)
         {
@@ -244,7 +244,7 @@ impl NativeDocumentWindow {
         let prepared = (|| {
             let document = self
                 .state
-                .session
+                .session_mut()
                 .document_mut()
                 .ok_or(DocError::ClosedTarget)?;
             let budget = document.text_budget();
@@ -391,7 +391,7 @@ impl NativeDocumentWindow {
         let outcome = (|| {
             let document = self
                 .state
-                .session
+                .session_mut()
                 .document_mut()
                 .ok_or(DocError::ClosedTarget)?;
             if preview.command.document_id() != document.core().document_id() {
@@ -430,7 +430,7 @@ impl NativeDocumentWindow {
                     self.source_input_site = None;
                     self.visual_input_restore = self
                         .state
-                        .session
+                        .session()
                         .document()
                         .filter(|doc| doc.core().mode() == crate::EditorMode::Visual)
                         .map(super::edit_actions::VisualInputRestore::new);

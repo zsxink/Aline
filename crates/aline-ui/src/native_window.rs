@@ -2276,7 +2276,7 @@ impl NativeDocumentWindow {
             settings.editor.large_document_source_threshold_bytes,
         );
         if let Some(image_settings) = preferences::image_settings(&settings.images.directory) {
-            let _ = state.session.configure_image_settings(image_settings);
+            let _ = state.session_mut().configure_image_settings(image_settings);
         }
         state.feedback = match fonts.status() {
             FontStatus::RegisterFailed | FontStatus::Rejected => Some("font.register_failed"),
@@ -3422,7 +3422,7 @@ impl NativeDocumentWindow {
             return;
         }
         let now = self.now_millis();
-        if let Some(document) = self.state.session.document_mut() {
+        if let Some(document) = self.state.session_mut().document_mut() {
             document.note_document_activity(now);
         } else {
             return;
@@ -3466,7 +3466,7 @@ impl NativeDocumentWindow {
             return;
         }
         let now = self.now_millis();
-        let action = match self.state.session.document_mut() {
+        let action = match self.state.session_mut().document_mut() {
             Some(document) => document.autosave_poll(now),
             None => return,
         };
@@ -4052,7 +4052,7 @@ impl NativeDocumentWindow {
     }
 
     fn switch_view(&mut self, mode: EditorMode, cx: &mut Context<Self>) {
-        if let Some(document) = self.state.session.document_mut() {
+        if let Some(document) = self.state.session_mut().document_mut() {
             let before = document.core().mode();
             match document.switch_mode(mode) {
                 Err(error) => self.state.feedback = Some(edit_error_key(error)),
@@ -4150,7 +4150,7 @@ impl NativeDocumentWindow {
         let Some(reader) = &self.reader else {
             return div().into_any_element();
         };
-        let Some(document) = self.state.session.document_mut() else {
+        let Some(document) = self.state.session_mut().document_mut() else {
             return div().into_any_element();
         };
         // 组合活动时解析身份必然失效，行级 `HitTarget` 创建失败，reader 不会挂
@@ -4408,7 +4408,7 @@ impl NativeDocumentWindow {
         let Some(reader) = &self.reader else {
             return;
         };
-        let Some(document) = self.state.session.document_mut() else {
+        let Some(document) = self.state.session_mut().document_mut() else {
             return;
         };
         if !document.is_parse_current()
@@ -4455,7 +4455,7 @@ impl NativeDocumentWindow {
         let Some(reader) = &self.reader else {
             return;
         };
-        let Some(document) = self.state.session.document_mut() else {
+        let Some(document) = self.state.session_mut().document_mut() else {
             return;
         };
         // 设计决定 3：组合活动时先等平台自然结束。组合态主要由行容器守卫；
@@ -5097,7 +5097,7 @@ impl Render for NativeDocumentWindow {
         self.input_frame = None;
         let container_input = self.reader.as_mut().and_then(|reader| {
             reader.prepare_container_input(
-                self.state.session.document_mut()?,
+                self.state.session_mut().document_mut()?,
                 self.source_input_site.as_ref(),
             )
         });

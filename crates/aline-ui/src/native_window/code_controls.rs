@@ -389,7 +389,7 @@ impl NativeDocumentWindow {
             }
             let doc = self
                 .state
-                .session
+                .session_mut()
                 .document_mut()
                 .ok_or(DocError::ClosedTarget)?;
             if !menu.target.matches(doc) {

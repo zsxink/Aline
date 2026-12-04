@@ -277,7 +277,7 @@ fn failed_reader_preparation_keeps_the_published_document_and_mode() -> Result<(
         .document_id()
         .clone();
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("A")?
         .switch_mode(EditorMode::Source)?;
@@ -683,7 +683,10 @@ fn open_window_block(
     state: &mut super::NativeOpenCoordinator,
     selection: SelectionSpec,
 ) -> Result<(), Box<dyn Error>> {
-    let document = state.session.document_mut().ok_or("应存在可编辑文档")?;
+    let document = state
+        .session_mut()
+        .document_mut()
+        .ok_or("应存在可编辑文档")?;
     let len = document.baseline().source().len();
     document.edit_core()?.open_block(0..len, selection)?;
     Ok(())
@@ -697,7 +700,7 @@ fn window_type(
     text: &str,
 ) -> Result<(), Box<dyn Error>> {
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在可编辑文档")?
         .edit_core()?
@@ -720,7 +723,10 @@ struct WindowSaveView {
 fn window_save_view(
     state: &mut super::NativeOpenCoordinator,
 ) -> Result<WindowSaveView, Box<dyn Error>> {
-    let document = state.session.document_mut().ok_or("应存在可编辑文档")?;
+    let document = state
+        .session_mut()
+        .document_mut()
+        .ok_or("应存在可编辑文档")?;
     let snapshot = document.current_snapshot()?;
     Ok(WindowSaveView {
         text: snapshot.full_text(aline_buffer::TextBudget::new(super::MAX_DOCUMENT_BYTES))?,
@@ -763,7 +769,7 @@ fn window_save_publishes_and_reports_saved() -> Result<(), Box<dyn Error>> {
     );
     assert!(!state.take_focus_return(), "保存不得设置回焦标记");
     assert_eq!(
-        state.session.close_document(),
+        state.session_mut().close_document(),
         crate::CloseDisposition::Closed
     );
 
@@ -793,7 +799,7 @@ fn window_html_raw_edit_saves_and_reopens_exact_disk_bytes() -> Result<(), Box<d
     fs::write(&target, original.as_bytes())?;
     let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     open_window_document(&mut state, &target, &fs::read(&target)?)?;
-    let document = state.session.document_mut().ok_or("应存在文档")?;
+    let document = state.session_mut().document_mut().ok_or("应存在文档")?;
     let snapshot = document.current_snapshot()?;
     let start = document
         .baseline()
@@ -816,12 +822,12 @@ fn window_html_raw_edit_saves_and_reopens_exact_disk_bytes() -> Result<(), Box<d
     let bytes = fs::read(&target)?;
     assert_eq!(bytes, expected.as_bytes());
     assert_eq!(
-        state.session.close_document(),
+        state.session_mut().close_document(),
         crate::CloseDisposition::Closed
     );
 
     open_window_document(&mut state, &target, &bytes)?;
-    let document = state.session.document().ok_or("应存在重开的文档")?;
+    let document = state.session().document().ok_or("应存在重开的文档")?;
     let drawn = document.parsed().projection().drawn_text();
     assert!(drawn.contains("甲 & 丙"));
     assert!(!drawn.contains("保留"));
@@ -841,7 +847,7 @@ fn window_save_while_composing_waits_and_cancel_preserves_input() -> Result<(), 
     open_window_document(&mut state, &target, b"x\n")?;
     open_window_block(&mut state, SelectionSpec::new(0, 1))?;
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在可编辑文档")?
         .edit_core()?
@@ -856,7 +862,10 @@ fn window_save_while_composing_waits_and_cancel_preserves_input() -> Result<(), 
     assert!(!state.save_waiting());
     assert_eq!(state.feedback_key(), Some("document.save_cancelled"));
 
-    let document = state.session.document_mut().ok_or("应存在可编辑文档")?;
+    let document = state
+        .session_mut()
+        .document_mut()
+        .ok_or("应存在可编辑文档")?;
     assert!(
         document.core().composition().is_some(),
         "取消等待不得结束组合"
@@ -871,7 +880,7 @@ fn window_save_while_composing_waits_and_cancel_preserves_input() -> Result<(), 
         "取消等待不得改变输入状态"
     );
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在可编辑文档")?
         .edit_core()?
@@ -903,7 +912,7 @@ fn window_natural_platform_finish_saves_latest_snapshot() -> Result<(), Box<dyn 
         open_window_block(&mut state, SelectionSpec::new(0, 1))?;
         {
             let core = state
-                .session
+                .session_mut()
                 .document_mut()
                 .ok_or("应存在可编辑文档")?
                 .edit_core()?;
@@ -914,7 +923,7 @@ fn window_natural_platform_finish_saves_latest_snapshot() -> Result<(), Box<dyn 
         assert!(state.save_waiting());
         {
             let core = state
-                .session
+                .session_mut()
                 .document_mut()
                 .ok_or("应存在可编辑文档")?
                 .edit_core()?;
@@ -969,7 +978,7 @@ fn window_composition_end_intent_settles_wait_and_saves_latest_snapshot()
         open_window_block(&mut state, SelectionSpec::new(0, 1))?;
         {
             let core = state
-                .session
+                .session_mut()
                 .document_mut()
                 .ok_or("应存在可编辑文档")?
                 .edit_core()?;
@@ -980,7 +989,7 @@ fn window_composition_end_intent_settles_wait_and_saves_latest_snapshot()
         assert!(state.save_waiting());
         {
             let core = state
-                .session
+                .session_mut()
                 .document_mut()
                 .ok_or("应存在可编辑文档")?
                 .edit_core()?;
@@ -1027,7 +1036,7 @@ fn window_finish_save_wait_intent_while_composing_is_rejected_not_saved()
     open_window_document(&mut state, &target, b"x\n")?;
     open_window_block(&mut state, SelectionSpec::new(0, 1))?;
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在可编辑文档")?
         .edit_core()?
@@ -1044,7 +1053,10 @@ fn window_finish_save_wait_intent_while_composing_is_rejected_not_saved()
     assert!(!state.save_waiting(), "拒绝后协调器必须退出等待");
     assert_eq!(state.feedback_key(), Some("document.save_failed"));
     assert_eq!(fs::read(&target)?, b"x\n", "组合活动时不得写盘");
-    let document = state.session.document_mut().ok_or("应存在可编辑文档")?;
+    let document = state
+        .session_mut()
+        .document_mut()
+        .ok_or("应存在可编辑文档")?;
     assert!(document.core().composition().is_some(), "拒绝不得结束组合");
     Ok(())
 }
@@ -1058,7 +1070,10 @@ fn window_composition_end_migrates_association_and_cancel_stays_available()
     let mut state = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
     open_synthetic_recovered(&mut state, "x\n")?;
     {
-        let document = state.session.document_mut().ok_or("应存在可编辑文档")?;
+        let document = state
+            .session_mut()
+            .document_mut()
+            .ok_or("应存在可编辑文档")?;
         let len = document.baseline().source().len();
         document
             .edit_core()?
@@ -1076,7 +1091,7 @@ fn window_composition_end_migrates_association_and_cancel_stays_available()
     assert!(state.save_waiting());
     assert_eq!(state.feedback_key(), Some("document.save_waiting"));
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在可编辑文档")?
         .edit_core()?
@@ -1122,7 +1137,7 @@ fn window_composition_end_migrates_association_and_cancel_stays_available()
     assert!(!state.save_cancel_enabled());
     assert!(!state.save_busy());
     {
-        let document = state.session.document().ok_or("应存在恢复文档")?;
+        let document = state.session().document().ok_or("应存在恢复文档")?;
         assert!(!document.association_active(), "取消后关联必须结束");
         assert_eq!(document.path(), Path::new("recovered.md"));
     }
@@ -1285,7 +1300,7 @@ fn formatting_preview_leaves_autosave_and_replacement_document_untouched()
     open_window_block(&mut state, SelectionSpec::new(0, 0))?;
     window_type(&mut state, 5, "X")?;
     let before = window_save_view(&mut state)?;
-    let document = state.session.document_mut().ok_or("应存在文档")?;
+    let document = state.session_mut().document_mut().ok_or("应存在文档")?;
     let plan = |parsed: &aline_markdown::Parsed,
                 selection: &aline_buffer::SrcSelection,
                 context: &aline_edit::EditContext,
@@ -1300,7 +1315,7 @@ fn formatting_preview_leaves_autosave_and_replacement_document_untouched()
     drop(preview);
     assert_eq!(window_save_view(&mut state)?, before);
 
-    let document = state.session.document_mut().ok_or("应存在文档")?;
+    let document = state.session_mut().document_mut().ok_or("应存在文档")?;
     let preview = document
         .edit_core()?
         .prepare_command(plan)?
@@ -1309,14 +1324,14 @@ fn formatting_preview_leaves_autosave_and_replacement_document_untouched()
     assert_eq!(state.settle_save(state.owner(), job.run()).feedback, None);
     assert_eq!(fs::read(&target)?, b"##  tXitle  ##\n");
     assert_eq!(
-        state.session.close_document(),
+        state.session_mut().close_document(),
         crate::CloseDisposition::Closed
     );
 
     let next = directory.0.join("next.md");
     fs::write(&next, b"# clean\n")?;
     open_window_document(&mut state, &next, b"# clean\n")?;
-    let document = state.session.document_mut().ok_or("应存在新文档")?;
+    let document = state.session_mut().document_mut().ok_or("应存在新文档")?;
     let core = document.edit_core()?;
     assert!(core.prepare_command(plan)?.is_none());
     assert!(matches!(
@@ -1339,7 +1354,7 @@ fn window_save_without_absolute_target_reports_unavailable() -> Result<(), Box<d
     state.read_finished(job.read_with(&Files(b"x\n")), false, |_| Ok(()));
     assert!(
         state
-            .session
+            .session()
             .document()
             .is_some_and(crate::ReadonlyDocument::is_editable),
         "相对路径仍需以可编辑文档打开"
@@ -1420,7 +1435,7 @@ fn window_close_cancels_recovery_and_queues_retire() -> Result<(), Box<dyn Error
 
     // 撤销后文档重新与保存基线等价，关闭才会获准。
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在可编辑文档")?
         .edit_core()?
@@ -1782,7 +1797,7 @@ fn open_memory_document(
 fn unsettled_native_delete_blocks_document_and_window_close() -> Result<(), Box<dyn Error>> {
     let mut state = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
     open_memory_document(&mut state, Path::new("fixture.md"), b"ab")?;
-    let document = state.session.document_mut().ok_or("应存在文档")?;
+    let document = state.session_mut().document_mut().ok_or("应存在文档")?;
     document
         .edit_core()?
         .open_block(0..2, SelectionSpec::new(0, 0))?;
@@ -1805,7 +1820,10 @@ fn unsettled_native_delete_blocks_document_and_window_close() -> Result<(), Box<
     assert!(!state.close_window(true));
     assert!(!state.closed);
     assert_eq!(state.feedback_key(), Some("document.close_pending_changes"));
-    let document = state.session.document_mut().ok_or("拒绝后应保留文档")?;
+    let document = state
+        .session_mut()
+        .document_mut()
+        .ok_or("拒绝后应保留文档")?;
     assert_eq!(document.core().document_id(), &document_id);
     document.edit_core()?.publish_native_input(job.run()?)?;
     assert_eq!(
@@ -1817,7 +1835,7 @@ fn unsettled_native_delete_blocks_document_and_window_close() -> Result<(), Box<
         state.close_document_with(false, |_| ()).is_err(),
         "已发布的脏编辑继续阻止关闭"
     );
-    let document = state.session.document_mut().ok_or("脏文档应保留")?;
+    let document = state.session_mut().document_mut().ok_or("脏文档应保留")?;
     document.checked_undo()?;
     assert_eq!(document.core().buffer_text()?, "ab");
     assert!(
@@ -1825,7 +1843,7 @@ fn unsettled_native_delete_blocks_document_and_window_close() -> Result<(), Box<
         "输入结算且撤销回基线后可正常关闭"
     );
     assert!(state.closed);
-    assert!(state.session.document().is_none());
+    assert!(state.session().document().is_none());
     Ok(())
 }
 
@@ -1839,7 +1857,7 @@ fn unsettled_native_delete_rejects_replacement_without_consuming_input()
     let replacement = state
         .accept_dialog(&request, Ok(Some(vec![PathBuf::from("replacement.md")])))
         .ok_or("应生成替换读取任务")?;
-    let document = state.session.document_mut().ok_or("应存在文档")?;
+    let document = state.session_mut().document_mut().ok_or("应存在文档")?;
     document
         .edit_core()?
         .open_block(0..2, SelectionSpec::new(0, 0))?;
@@ -1860,10 +1878,13 @@ fn unsettled_native_delete_rejects_replacement_without_consuming_input()
     assert!(next.is_none());
     assert!(candidate.is_none());
     assert!(!prepared.get(), "未结算输入不得准备替换视图");
-    assert!(!state.session.is_loading(), "拒绝须结算已完成的打开请求");
+    assert!(!state.session().is_loading(), "拒绝须结算已完成的打开请求");
     assert!(!state.reading);
     assert_eq!(state.feedback_key(), Some("document.close_pending_changes"));
-    let document = state.session.document_mut().ok_or("拒绝后应保留文档")?;
+    let document = state
+        .session_mut()
+        .document_mut()
+        .ok_or("拒绝后应保留文档")?;
     assert_eq!(document.core().document_id(), &document_id);
     document.edit_core()?.publish_native_input(job.run()?)?;
     assert_eq!(document.core().buffer_text()?, "b");
@@ -1871,7 +1892,7 @@ fn unsettled_native_delete_rejects_replacement_without_consuming_input()
     open_memory_document(&mut state, Path::new("replacement.md"), b"replacement")?;
     assert_eq!(
         state
-            .session
+            .session()
             .document()
             .ok_or("应成功重试替换")?
             .core()
@@ -2097,7 +2118,10 @@ fn non_composing_save_entries_keep_their_target_selection() -> Result<(), Box<dy
 fn composing_target_state() -> Result<super::NativeOpenCoordinator, Box<dyn Error>> {
     let mut state = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
     open_synthetic_recovered(&mut state, "x\n")?;
-    let document = state.session.document_mut().ok_or("应存在可编辑文档")?;
+    let document = state
+        .session_mut()
+        .document_mut()
+        .ok_or("应存在可编辑文档")?;
     let len = document.baseline().source().len();
     let core = document.edit_core()?;
     core.open_block(0..len, SelectionSpec::new(0, 0))?;
@@ -2112,7 +2136,7 @@ fn composing_target_entries_wait_then_choose_after_natural_end() -> Result<(), B
         for cancelled in [false, true] {
             let mut state = composing_target_state()?;
             let before = state
-                .session
+                .session()
                 .document()
                 .ok_or("应存在文档")?
                 .core()
@@ -2125,7 +2149,7 @@ fn composing_target_entries_wait_then_choose_after_natural_end() -> Result<(), B
             assert!(intent.is_none(), "组合期不得立即打开选择器");
             assert_eq!(state.feedback_key(), Some("document.save_waiting"));
             assert!(state.save_waiting() && state.save_cancel_enabled() && state.save_busy());
-            let document = state.session.document_mut().ok_or("应存在文档")?;
+            let document = state.session_mut().document_mut().ok_or("应存在文档")?;
             assert_eq!(document.core().version(), before);
             assert!(!document.association_active());
             document.edit_core()?.composition_update("候选", 1)?;
@@ -2157,7 +2181,7 @@ fn composing_target_entries_wait_then_choose_after_natural_end() -> Result<(), B
                     .is_none()
             );
             assert!(!state.save_busy());
-            let document = state.session.document().ok_or("应存在文档")?;
+            let document = state.session().document().ok_or("应存在文档")?;
             assert_eq!(document.core().version(), version, "等待和选择取消不改版本");
             assert_eq!(document.core().undo_depth(), usize::from(!cancelled));
             assert_eq!(document.path(), Path::new("recovered.md"));
@@ -2188,20 +2212,20 @@ fn target_wait_selected_path_saves_latest_confirmed_text() -> Result<(), Box<dyn
     );
     open_window_block(&mut state, SelectionSpec::new(0, 0))?;
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在文档")?
         .edit_core()?
         .composition_start("候", 0)?;
     assert!(state.request_save_intent().is_none());
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在文档")?
         .edit_core()?
         .composition_update("确认", 1)?;
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在文档")?
         .edit_core()?
@@ -2223,7 +2247,7 @@ fn target_wait_selected_path_saves_latest_confirmed_text() -> Result<(), Box<dyn
     };
     state.settle_save(state.owner(), job.run());
     assert_eq!(std::fs::read(&target)?, "确认x\n".as_bytes());
-    let document = state.session.document().ok_or("应存在文档")?;
+    let document = state.session().document().ok_or("应存在文档")?;
     assert_eq!(document.path(), target);
     assert_eq!(
         document.core().undo_depth(),
@@ -2248,7 +2272,7 @@ fn target_wait_cancel_preserves_composition_and_blocks_late_picker() -> Result<(
     assert_eq!(state.feedback_key(), Some("document.save_busy"));
     assert!(state.request_autosave().is_none());
     assert!(state.cancel_save_wait());
-    let document = state.session.document_mut().ok_or("应存在文档")?;
+    let document = state.session_mut().document_mut().ok_or("应存在文档")?;
     assert!(document.core().composition().is_some());
     assert_eq!(document.core().undo_depth(), 0);
     document.edit_core()?.composition_update("继续", 1)?;
@@ -2271,7 +2295,7 @@ fn target_ready_cancel_close_and_replacement_reject_deferred_picker() -> Result<
         let mut state = composing_target_state()?;
         state.request_save_as_intent();
         state
-            .session
+            .session_mut()
             .document_mut()
             .ok_or("应存在文档")?
             .edit_core()?
@@ -2304,7 +2328,7 @@ fn target_ready_reenters_wait_when_new_composition_starts_before_defer()
     );
     assert!(state.save_waiting(), "提前的结束结果不能清除尚活动的等待");
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在文档")?
         .edit_core()?
@@ -2312,7 +2336,7 @@ fn target_ready_reenters_wait_when_new_composition_starts_before_defer()
     state.finish_save_wait_intent(crate::PublicationOutcome::PlatformCancelled, 3);
     let old = state.ready_target().ok_or("应存在延后资格")?;
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在文档")?
         .edit_core()?
@@ -2321,7 +2345,7 @@ fn target_ready_reenters_wait_when_new_composition_starts_before_defer()
     assert!(state.save_waiting(), "新组合期间仍应保留发布意图");
     assert!(!state.ready_target_matches(&old));
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在文档")?
         .edit_core()?
@@ -2339,7 +2363,7 @@ fn target_ready_reenters_wait_when_new_composition_starts_before_defer()
 fn target_dialog_completion_cannot_attach_to_replacement_document() -> Result<(), Box<dyn Error>> {
     let mut state = composing_target_state()?;
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在文档")?
         .edit_core()?
@@ -2376,7 +2400,7 @@ fn composing_save_intent_with_target_still_waits_for_natural_end() -> Result<(),
     open_window_document(&mut state, &target, b"x\n")?;
     open_window_block(&mut state, SelectionSpec::new(0, 1))?;
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在可编辑文档")?
         .edit_core()?
@@ -2487,14 +2511,14 @@ fn stage_window_image(
 ) -> Result<String, Box<dyn Error>> {
     open_window_block(state, SelectionSpec::new(0, 0))?;
     let reference = state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在可编辑文档")?
         .stage_temp_image(name, bytes, 4096)
         .map_err(|error| format!("{error:?}"))?;
     let locator = reference.locator().to_owned();
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在可编辑文档")?
         .edit_core()?
@@ -2557,18 +2581,18 @@ fn close_cancels_autosave_and_recovery_before_release() -> Result<(), Box<dyn Er
     window_type(&mut state, 1, "a")?;
     publish_active_recovery(&mut state)?;
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在可编辑文档")?
         .edit_core()?
         .undo()?;
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在可编辑文档")?
         .note_document_activity(0);
     {
-        let document = state.session.document().ok_or("应存在可编辑文档")?;
+        let document = state.session().document().ok_or("应存在可编辑文档")?;
         assert_eq!(document.autosave_deadline(), Some(1_000));
         assert_eq!(document.recovery_deadline(), Some(10_000));
     }
@@ -2607,7 +2631,7 @@ fn close_refusal_does_not_cancel_recovery_or_cleanup() -> Result<(), Box<dyn Err
     open_window_block(&mut state, SelectionSpec::new(0, 0))?;
     window_type(&mut state, 1, "a")?;
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在可编辑文档")?
         .note_document_activity(0);
@@ -2618,7 +2642,7 @@ fn close_refusal_does_not_cancel_recovery_or_cleanup() -> Result<(), Box<dyn Err
     let (recoveries, cleanups) = state.take_retired();
     assert!(recoveries.is_empty());
     assert!(cleanups.is_empty());
-    let document = state.session.document().ok_or("应存在可编辑文档")?;
+    let document = state.session().document().ok_or("应存在可编辑文档")?;
     assert_eq!(document.autosave_deadline(), Some(1_000));
     assert_eq!(document.recovery_deadline(), Some(10_000));
     let resource_path = locator_path(&root, &locator).ok_or("locator 应可解析")?;
@@ -2639,7 +2663,7 @@ fn open_while_composing_reports_pending_without_starting_request() -> Result<(),
     open_window_document(&mut state, &target, b"x\n")?;
     open_window_block(&mut state, SelectionSpec::new(0, 1))?;
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在可编辑文档")?
         .edit_core()?
@@ -2657,7 +2681,10 @@ fn open_while_composing_reports_pending_without_starting_request() -> Result<(),
         before,
         "拒绝打开不得改变文档"
     );
-    let document = state.session.document_mut().ok_or("应存在可编辑文档")?;
+    let document = state
+        .session_mut()
+        .document_mut()
+        .ok_or("应存在可编辑文档")?;
     assert!(
         document.core().composition().is_some(),
         "拒绝打开不得结束组合"
@@ -2726,7 +2753,7 @@ fn close_success_spawns_cleanup_only_after_retirement() -> Result<(), Box<dyn Er
     window_type(&mut state, 1, "a")?;
     publish_active_recovery(&mut state)?;
     state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在可编辑文档")?
         .edit_core()?
@@ -2734,7 +2761,7 @@ fn close_success_spawns_cleanup_only_after_retirement() -> Result<(), Box<dyn Er
     // 直接暂存资源而不新开输入块：发布时资源尚未写入记录，关闭后的清理
     // 才能验证“退役谱系后删除临时文件”。
     let reference = state
-        .session
+        .session_mut()
         .document_mut()
         .ok_or("应存在可编辑文档")?
         .stage_temp_image("pic.png", b"png-bytes", 4096)

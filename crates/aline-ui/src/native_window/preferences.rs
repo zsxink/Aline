@@ -1343,7 +1343,7 @@ impl NativeDocumentWindow {
         let effective = self.preferences.settings.effective();
         if effective.images != previous.images {
             if let Some(settings) = image_settings(&effective.images.directory) {
-                let _ = self.state.session.configure_image_settings(settings);
+                let _ = self.state.session_mut().configure_image_settings(settings);
             }
             self.refresh_image_directory_field(cx);
         }
@@ -1403,7 +1403,7 @@ impl NativeDocumentWindow {
                 self.note_document_activity(window, cx);
             } else {
                 self.autosave_task = None;
-                if let Some(document) = self.state.session.document_mut() {
+                if let Some(document) = self.state.session_mut().document_mut() {
                     document.cancel_autosave();
                 }
             }

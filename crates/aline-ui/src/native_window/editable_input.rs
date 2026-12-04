@@ -1665,7 +1665,7 @@ impl InputRowLayout {
         self.host
             .read_with(cx, |host, _| {
                 host.state
-                    .session
+                    .session()
                     .document()
                     .is_some_and(|document| input_geometry_matches(&self.identity, document))
             })
@@ -1763,7 +1763,7 @@ impl DocumentInput {
         let view = active.as_ref()?;
         self.host
             .update(cx, |host, _| {
-                let document = host.state.session.document_mut()?;
+                let document = host.state.session_mut().document_mut()?;
                 let (identity, current) = InputView::current(document)?;
                 let bound = view.active(&identity, &current, document.core().mode())?;
                 query(view, &bound, &current, document)
@@ -1851,7 +1851,7 @@ impl NativeDocumentWindow {
     ) -> bool {
         let composing = self
             .state
-            .session
+            .session()
             .document()
             .is_some_and(|document| document.core().composition().is_some());
         match input_recovery(self.frame_accepts(frame), composing, &intent) {
@@ -1862,7 +1862,7 @@ impl NativeDocumentWindow {
                 if !self.rebind_frame(frame) {
                     if self
                         .state
-                        .session
+                        .session()
                         .document()
                         .is_some_and(ReadonlyDocument::is_editable)
                     {
@@ -1881,7 +1881,7 @@ impl NativeDocumentWindow {
             let Some(view) = active.as_ref() else {
                 return false;
             };
-            let Some(document) = self.state.session.document() else {
+            let Some(document) = self.state.session().document() else {
                 return false;
             };
             (
@@ -1916,7 +1916,7 @@ impl NativeDocumentWindow {
             let Some(view) = active.as_ref() else {
                 return InputExecution::Inactive;
             };
-            let Some(document) = self.state.session.document_mut() else {
+            let Some(document) = self.state.session_mut().document_mut() else {
                 return InputExecution::Inactive;
             };
             let Some((identity, current)) = InputView::current(document) else {
@@ -1975,7 +1975,7 @@ impl NativeDocumentWindow {
         cx: &mut Context<Self>,
     ) -> InputExecution {
         let prepared = {
-            let Some(document) = self.state.session.document_mut() else {
+            let Some(document) = self.state.session_mut().document_mut() else {
                 self.input_scheduler.clear();
                 return InputExecution::Inactive;
             };
@@ -2024,7 +2024,7 @@ impl NativeDocumentWindow {
         };
         let document = self
             .state
-            .session
+            .session()
             .document()
             .map(|document| document.core().document_id().clone());
         if document.as_ref() != self.input_scheduler.document() {
@@ -2056,7 +2056,7 @@ impl NativeDocumentWindow {
                     let mut input = active.into_input();
                     let continued = self
                         .state
-                        .session
+                        .session_mut()
                         .document_mut()
                         .is_some_and(|document| input.after_own_seal(frame.as_ref(), document));
                     if continued {
@@ -2081,7 +2081,7 @@ impl NativeDocumentWindow {
         &mut self,
         prepared: PreparedNativeInput,
     ) -> Result<(bool, bool, bool), DocError> {
-        let Some(document) = self.state.session.document_mut() else {
+        let Some(document) = self.state.session_mut().document_mut() else {
             return Err(DocError::ClosedTarget);
         };
         let before = document.core().version();
@@ -2112,7 +2112,7 @@ impl NativeDocumentWindow {
             // 待定组可跨原行展开。输入仍用原虚拟行的绑定，封口再采纳新列表。
             let has_draft = self
                 .state
-                .session
+                .session()
                 .document()
                 .is_some_and(|document| document.core().open_block_draft().is_some());
             if !has_draft {
@@ -2122,7 +2122,7 @@ impl NativeDocumentWindow {
                 {
                     self.visual_input_restore = self
                         .state
-                        .session
+                        .session()
                         .document()
                         .filter(|document| {
                             document.core().mode() == EditorMode::Visual
@@ -2177,7 +2177,7 @@ impl NativeDocumentWindow {
     fn refresh_composing_input_frame(&mut self, frame: Option<&InputFrame>) {
         let composing = self
             .state
-            .session
+            .session()
             .document()
             .is_some_and(|document| document.core().composition().is_some());
         self.composing_input_frame = composing_frame(frame, composing);
@@ -2185,7 +2185,7 @@ impl NativeDocumentWindow {
 
     /// 在最新快照上重建局部投影；失败时清空该帧（视图已失效）。
     fn rebind_frame(&mut self, frame: &InputFrame) -> bool {
-        let rebound = match self.state.session.document_mut() {
+        let rebound = match self.state.session_mut().document_mut() {
             Some(document) => frame.rebind(document),
             None => {
                 frame.clear();
@@ -2199,7 +2199,7 @@ impl NativeDocumentWindow {
     /// 帧内视图是否仍能消费当前文档状态；显式命令推进版本或移动选区后为 false。
     fn frame_accepts(&mut self, frame: &InputFrame) -> bool {
         self.state
-            .session
+            .session_mut()
             .document_mut()
             .is_some_and(|document| frame.accepts(document))
     }
@@ -2214,7 +2214,7 @@ impl NativeDocumentWindow {
             return None;
         }
         let site = self.source_input_site.as_ref()?.site.clone();
-        let document = self.state.session.document_mut()?;
+        let document = self.state.session_mut().document_mut()?;
         let view = InputView::new(document, site)?;
         let frame = InputFrame(Rc::new(RefCell::new(Some(view))));
         self.input_frame = Some(frame.clone());
@@ -2257,7 +2257,7 @@ impl NativeDocumentWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let scene = if self.state.session.document().is_none() {
+        let scene = if self.state.session().document().is_none() {
             InputFailure::DocumentGone
         } else {
             InputFailure::OpenDocument
@@ -2267,7 +2267,7 @@ impl NativeDocumentWindow {
             let had_pending = self.input_scheduler.has_pending();
             let platform_current = self
                 .state
-                .session
+                .session_mut()
                 .document_mut()
                 .is_some_and(|document| item.input().platform_is_current(document));
             let action = self
@@ -2364,7 +2364,7 @@ impl NativeDocumentWindow {
                 let Some(view) = active.as_ref() else {
                     break 'replay false;
                 };
-                let Some(document) = self.state.session.document_mut() else {
+                let Some(document) = self.state.session_mut().document_mut() else {
                     break 'replay false;
                 };
                 let Some((identity, current)) = InputView::current(document) else {
@@ -2394,7 +2394,7 @@ impl NativeDocumentWindow {
                 self.refresh_find(cx);
                 let has_draft = self
                     .state
-                    .session
+                    .session()
                     .document()
                     .is_some_and(|document| document.core().open_block_draft().is_some());
                 if !has_draft {
@@ -2414,7 +2414,7 @@ impl NativeDocumentWindow {
     fn finish_escape(&mut self, window: &Window, cx: &mut Context<Self>) {
         let refresh = self
             .state
-            .session
+            .session()
             .document()
             .is_some_and(|document| !document.is_parse_current());
         self.input_frame = None;
@@ -2457,7 +2457,7 @@ impl NativeDocumentWindow {
         }
         let Some(document) = self
             .state
-            .session
+            .session_mut()
             .document_mut()
             .filter(|document| document.is_editable() && document.core().has_open_block())
         else {
@@ -2486,7 +2486,7 @@ impl NativeDocumentWindow {
         if self.focus.is_focused(window)
             && self
                 .state
-                .session
+                .session()
                 .document()
                 .is_some_and(|doc| doc.core().composition().is_some())
         {
@@ -2894,7 +2894,7 @@ fn render_presentation(
                     return;
                 };
                 let applied = click_host.update(cx, |host, cx| {
-                    let document = host.state.session.document_mut()?;
+                    let document = host.state.session_mut().document_mut()?;
                     let (now, current) = InputView::current(document)?;
                     click_identity.validate(&now).ok()?;
                     let bound = click_coordinates

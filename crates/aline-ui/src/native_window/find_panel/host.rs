@@ -127,7 +127,7 @@ impl NativeDocumentWindow {
         let Some((panel, _)) = &self.find_panel else {
             return;
         };
-        let document = self.state.session.document_mut();
+        let document = self.state.session_mut().document_mut();
         let editable = document
             .as_ref()
             .is_some_and(|document| document.is_editable());
@@ -145,7 +145,7 @@ impl NativeDocumentWindow {
         let reader = self.reader.as_mut().ok_or(DocError::StaleResult)?;
         let document = self
             .state
-            .session
+            .session_mut()
             .document_mut()
             .ok_or(DocError::ClosedTarget)?;
         if document.core().composition().is_some() {
@@ -209,7 +209,7 @@ impl NativeDocumentWindow {
         }
         let document = self
             .state
-            .session
+            .session_mut()
             .document_mut()
             .ok_or(DocError::ClosedTarget)?;
         if !document.is_editable() {
@@ -264,7 +264,7 @@ impl NativeDocumentWindow {
     ) -> Result<CommitOutcome, DocError> {
         let document = self
             .state
-            .session
+            .session_mut()
             .document_mut()
             .ok_or(DocError::ClosedTarget)?;
         let latest = document.current_snapshot()?;

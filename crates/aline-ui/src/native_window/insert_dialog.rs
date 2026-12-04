@@ -209,7 +209,7 @@ impl NativeDocumentWindow {
         let prepared = (|| {
             let document = self
                 .state
-                .session
+                .session_mut()
                 .document_mut()
                 .ok_or(DocError::ClosedTarget)?;
             if !document.is_editable() {
@@ -302,7 +302,7 @@ impl NativeDocumentWindow {
             return false;
         };
         let stale =
-            self.state.session.document().is_none_or(|document| {
+            self.state.session().document().is_none_or(|document| {
                 dialog.identity.document_id() != document.core().document_id()
             });
         if stale {
@@ -353,7 +353,7 @@ impl NativeDocumentWindow {
                     let outcome = (|| {
                         let document = self
                             .state
-                            .session
+                            .session_mut()
                             .document_mut()
                             .ok_or(DocError::ClosedTarget)?;
                         let current = document.input_identity()?;

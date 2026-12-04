@@ -120,7 +120,7 @@ impl Drop for DiagramOutput {
 
 impl NativeDocumentWindow {
     fn begin_diagram_output(&mut self, explicit: Option<PreviewKey>) -> Option<OutputSnapshot> {
-        let document = self.state.session.document()?;
+        let document = self.state.session().document()?;
         let key = explicit.or_else(|| {
             self.reader
                 .as_ref()?
@@ -145,7 +145,7 @@ impl NativeDocumentWindow {
             &self
                 .diagram_settings
                 .effective(self.content_plugins.app_mode),
-        ) && self.state.session.document().is_some_and(|document| {
+        ) && self.state.session().document().is_some_and(|document| {
             let core = document.core();
             core.mode() == EditorMode::Visual
                 && core.composition().is_none()
@@ -173,7 +173,7 @@ impl NativeDocumentWindow {
         };
         if self
             .state
-            .session
+            .session()
             .document()
             .is_some_and(|document| document.core().document_id() == &output.snapshot.document)
         {
@@ -219,7 +219,7 @@ impl NativeDocumentWindow {
         let task = if let Some(extension) = command.extension() {
             let source = self
                 .state
-                .session
+                .session()
                 .document()
                 .map(|document| document.path().to_path_buf())
                 .unwrap_or_default();
@@ -271,7 +271,7 @@ impl NativeDocumentWindow {
                 };
                 let _ = weak.update_in(cx, |this, window, cx| {
                     if this.diagram_output.as_ref().is_some_and(|output| {
-                        this.state.session.document().is_some_and(|document| {
+                        this.state.session().document().is_some_and(|document| {
                             document.core().document_id() == &output.snapshot.document
                         })
                     }) {

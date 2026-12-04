@@ -635,7 +635,7 @@ impl NativeDocumentWindow {
         {
             return;
         }
-        let Some(document) = self.state.session.document_mut() else {
+        let Some(document) = self.state.session_mut().document_mut() else {
             return;
         };
         self.document_export.toolbar_open = false;
@@ -677,7 +677,7 @@ impl NativeDocumentWindow {
             return;
         };
         // 取消结果决定文案：等待已被平台结束或文档已不可写时不能谎称已取消。
-        let cancelled = if let Some(document) = self.state.session.document_mut()
+        let cancelled = if let Some(document) = self.state.session_mut().document_mut()
             && document.core().document_id() == &id
         {
             document
@@ -708,7 +708,7 @@ impl NativeDocumentWindow {
         let now = self.input_millis();
         let result = self
             .state
-            .session
+            .session_mut()
             .document_mut()
             .filter(|document| document.core().document_id() == &id)
             .and_then(|document| {
@@ -746,7 +746,7 @@ impl NativeDocumentWindow {
         self.document_export.toolbar_open = false;
         self.document_export.completed_version = None;
         if let Some((id, handle, _)) = self.document_export.waiting.take()
-            && let Some(document) = self.state.session.document_mut()
+            && let Some(document) = self.state.session_mut().document_mut()
             && document.core().document_id() == &id
         {
             let _ = document
@@ -766,7 +766,7 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(document) = self.state.session.document() else {
+        let Some(document) = self.state.session().document() else {
             return;
         };
         if document.core().document_id() != snapshot.document_id()
@@ -880,7 +880,7 @@ impl NativeDocumentWindow {
             let _ = weak.update_in(cx, |this, window, cx| {
                 let current = this
                     .state
-                    .session
+                    .session()
                     .document()
                     .map(|document| document.core())
                     .filter(|core| core.document_id() == &id)
@@ -909,7 +909,7 @@ impl NativeDocumentWindow {
             && !self.diagram_settings.importing()
             && !self.themes.importing()
             && !self.has_unsettled_input()
-            && self.state.session.document().is_some_and(|doc| {
+            && self.state.session().document().is_some_and(|doc| {
                 doc.core().document_id() == id && doc.core().composition().is_none()
             })
     }
