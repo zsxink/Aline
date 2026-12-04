@@ -83,7 +83,7 @@ pub(crate) struct SettingsRead {
 
 impl SettingsRead {
     /// 文件缺失返回 `None`；存在时返回已回退的配置和可本地化的诊断。
-    pub(super) fn settings(&self) -> Option<&SettingsLoad> {
+    pub(crate) fn settings(&self) -> Option<&SettingsLoad> {
         self.present.as_ref().map(|(_, load)| load)
     }
 }

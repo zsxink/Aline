@@ -1,5 +1,8 @@
 //! 文档状态、只读生命周期与原生单窗口装配边界。
 
+/// 应用级所有者（设置发布、恢复认领）；原生多窗接线前只由 crate 内测试驱动。
+#[cfg_attr(not(test), allow(dead_code))]
+mod application;
 pub mod body_image;
 mod close_flow;
 mod document;
