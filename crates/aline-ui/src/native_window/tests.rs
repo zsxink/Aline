@@ -1156,7 +1156,10 @@ fn window_composition_end_migrates_association_and_cancel_stays_available()
     assert!(
         matches!(
             state.save_host,
-            super::SaveHost::Running { automatic: false }
+            super::SaveHost::Running {
+                owner: _,
+                automatic: false
+            }
         ),
         "迁移复制阶段必须进入运行态"
     );
@@ -1174,7 +1177,10 @@ fn window_composition_end_migrates_association_and_cancel_stays_available()
     assert!(
         matches!(
             state.save_host,
-            super::SaveHost::Running { automatic: false }
+            super::SaveHost::Running {
+                owner: _,
+                automatic: false
+            }
         ),
         "重复结算不得改变运行态"
     );
@@ -1261,7 +1267,10 @@ fn window_foreign_owner_save_receipt_is_ignored() -> Result<(), Box<dyn Error>> 
     assert!(
         matches!(
             state.save_host,
-            super::SaveHost::Running { automatic: false }
+            super::SaveHost::Running {
+                owner: _,
+                automatic: false
+            }
         ),
         "外来标签的写盘回执不得结算运行态"
     );
@@ -1574,7 +1583,7 @@ fn window_save_conflict_requests_and_presents_external_check() -> Result<(), Box
         Some("document.save_conflict")
     );
     assert!(
-        state.take_external_refresh(),
+        state.take_external_refresh().is_some(),
         "保存冲突后应排队一次静默外改检查"
     );
 
@@ -2038,7 +2047,10 @@ fn save_as_menu_enabled_only_for_editable_idle_document() -> Result<(), Box<dyn 
     let mut editable = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
     open_synthetic_recovered(&mut editable, "x\n")?;
     assert!(editable.save_as_enabled(), "空闲可编辑恢复文档应可另存为");
-    editable.save_host = super::SaveHost::Running { automatic: false };
+    editable.save_host = super::SaveHost::Running {
+        owner: editable.owner(),
+        automatic: false,
+    };
     assert!(!editable.save_as_enabled(), "保存执行中不得另存为");
     editable.save_host = super::SaveHost::Idle;
     assert!(editable.save_as_enabled(), "回到空闲后恢复可用性");
@@ -2080,7 +2092,10 @@ fn save_as_action_accepts_picked_path_and_rejects_cancel() -> Result<(), Box<dyn
     assert!(matches!(accepted, Some(super::SaveIntent::Migrate(_))));
     assert!(matches!(
         state.save_host,
-        super::SaveHost::Running { automatic: false }
+        super::SaveHost::Running {
+            owner: _,
+            automatic: false
+        }
     ));
     assert!(state.feedback_key().is_none());
     assert!(
@@ -2109,7 +2124,10 @@ fn cancel_association_copy_returns_to_idle_and_ignores_late_completion()
     };
     assert!(matches!(
         state.save_host,
-        super::SaveHost::Running { automatic: false }
+        super::SaveHost::Running {
+            owner: _,
+            automatic: false
+        }
     ));
     assert!(
         state
@@ -2159,7 +2177,10 @@ fn cancel_association_copy_returns_to_idle_and_ignores_late_completion()
     ));
     assert!(matches!(
         state.save_host,
-        super::SaveHost::Running { automatic: false }
+        super::SaveHost::Running {
+            owner: _,
+            automatic: false
+        }
     ));
     assert!(state.cancel_save_wait());
     assert!(matches!(state.save_host, super::SaveHost::Idle));
@@ -3910,5 +3931,350 @@ fn coordinator_addresses_its_session_by_owner_identity() -> Result<(), Box<dyn E
         state.session_at(foreign).is_none(),
         "外来标签不得借到本窗口会话"
     );
+    Ok(())
+}
+
+/// 直接建立第二个可编辑会话；不经过窗口的活动标签入口。
+#[cfg(target_os = "macos")]
+fn open_window_session(
+    path: &Path,
+    recovery: Option<RecoveryConfig>,
+    limits: crate::ReadonlyOpenLimits,
+) -> Result<ReadonlySession, Box<dyn Error>> {
+    let mut session = ReadonlySession::new(limits);
+    if let Some(config) = recovery {
+        session
+            .configure_recovery(Some(config))
+            .map_err(|error| format!("{error:?}"))?;
+    }
+    let request = session.request_open()?;
+    let job = session
+        .accept_selection(&request, Some(vec![path.to_path_buf()]))?
+        .ok_or("应生成打开工作")?;
+    if !matches!(
+        session.accept_open(job.run()),
+        crate::OpenDisposition::Applied
+    ) {
+        return Err("打开应成功发布可编辑文档".into());
+    }
+    Ok(session)
+}
+
+/// 指定会话的可见状态；用于证明另一文档未被结算改动。
+#[cfg(target_os = "macos")]
+fn window_save_view_at(
+    state: &mut super::NativeOpenCoordinator,
+    owner: SessionOwner,
+) -> Result<WindowSaveView, Box<dyn Error>> {
+    let document = state
+        .session_mut_at(owner)
+        .and_then(|session| session.document_mut())
+        .ok_or("应存在可编辑文档")?;
+    let snapshot = document.current_snapshot()?;
+    Ok(WindowSaveView {
+        text: snapshot.full_text(aline_buffer::TextBudget::new(super::MAX_DOCUMENT_BYTES))?,
+        selection: document.core().current_selection(),
+        version: snapshot.version(),
+        undo_depth: document.core().undo_depth(),
+        history_nodes: document.core().history_node_count(),
+    })
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn background_autosave_saves_only_its_own_document_and_keeps_the_other_deadline()
+-> Result<(), Box<dyn Error>> {
+    use std::fs;
+
+    let directory = WindowSaveDir::create("aline-two-autosave")?;
+    let a_path = directory.0.join("a.md");
+    let b_path = directory.0.join("b.md");
+    fs::write(&a_path, b"x\n")?;
+    fs::write(&b_path, b"x\n")?;
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    open_window_document(&mut state, &a_path, b"x\n")?;
+    let owner_a = state.owner();
+    let owner_b = SessionOwner::new(
+        owner_a.window(),
+        TabId::from_value(owner_a.tab().value() + 1),
+    );
+    let session_b = open_window_session(&b_path, None, super::open_limits())?;
+    assert!(state.insert_session(owner_b, session_b), "测试身份应唯一");
+
+    for (owner, text) in [(owner_a, "a"), (owner_b, "b")] {
+        let document = state
+            .session_mut_at(owner)
+            .and_then(|session| session.document_mut())
+            .ok_or("应存在可编辑文档")?;
+        let len = document.baseline().source().len();
+        document
+            .edit_core()?
+            .open_block(0..len, SelectionSpec::new(0, 0))?;
+        document.edit_core()?.type_text(1, text, 0)?;
+        document.note_document_activity(1_000);
+    }
+    assert_eq!(
+        state.autosave_deadline(),
+        Some((owner_a, 2_000)),
+        "两个文档各自 1 秒到期，最早者先被调度"
+    );
+    let b_before = window_save_view_at(&mut state, owner_b)?;
+
+    assert_eq!(
+        state.autosave_poll_at(owner_a, 2_000),
+        Some(super::AutosaveAction::Fire),
+        "A 到期应触发自己的自动保存"
+    );
+    let job = state
+        .request_autosave_at(owner_a)
+        .ok_or("A 的自动保存应生成后台工作")?;
+    state.settle_save(owner_a, job.run());
+
+    assert_eq!(fs::read(&a_path)?, b"xa\n", "A 应写入自己的文件");
+    assert_eq!(fs::read(&b_path)?, b"x\n", "A 的保存不得写 B");
+    assert_eq!(
+        state.autosave_deadline(),
+        Some((owner_b, 2_000)),
+        "B 的到期时刻不得被 A 的保存消费"
+    );
+    assert_eq!(
+        window_save_view_at(&mut state, owner_b)?,
+        b_before,
+        "A 的自动保存不得改变 B 的输入、选区或历史"
+    );
+
+    assert_eq!(
+        state.autosave_poll_at(owner_b, 2_000),
+        Some(super::AutosaveAction::Fire),
+        "B 仍应在自己的到期时刻触发"
+    );
+    let job = state
+        .request_autosave_at(owner_b)
+        .ok_or("B 的自动保存应生成后台工作")?;
+    state.settle_save(owner_b, job.run());
+    assert_eq!(fs::read(&b_path)?, b"xb\n", "B 应写入自己的文件");
+    assert_eq!(state.autosave_deadline(), None, "两个文档的到期均已消费");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn background_recovery_fires_per_document_without_touching_the_other() -> Result<(), Box<dyn Error>>
+{
+    use std::fs;
+    use std::sync::Arc;
+
+    use crate::document::{RecoveryRoot, RecoveryStore, UnavailableResources};
+
+    let directory = WindowSaveDir::create("aline-two-recovery")?;
+    let a_path = directory.0.join("a.md");
+    let b_path = directory.0.join("b.md");
+    fs::write(&a_path, b"x\n")?;
+    fs::write(&b_path, b"x\n")?;
+    let root_path = directory.0.join("recovery");
+    fs::create_dir(&root_path)?;
+    let root = RecoveryRoot::open(&root_path).map_err(|error| format!("{error:?}"))?;
+    let store = RecoveryStore::open(root).map_err(|error| format!("{error:?}"))?;
+    let config = RecoveryConfig {
+        store: store.clone(),
+        resources: Arc::new(UnavailableResources),
+    };
+
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    state
+        .configure_recovery(Some(config.clone()))
+        .ok_or("missing session")?
+        .map_err(|error| format!("{error:?}"))?;
+    open_window_document(&mut state, &a_path, b"x\n")?;
+    let owner_a = state.owner();
+    let owner_b = SessionOwner::new(
+        owner_a.window(),
+        TabId::from_value(owner_a.tab().value() + 1),
+    );
+    let session_b = open_window_session(&b_path, Some(config), super::open_limits())?;
+    assert!(state.insert_session(owner_b, session_b), "测试身份应唯一");
+
+    for (owner, text) in [(owner_a, "a"), (owner_b, "b")] {
+        let document = state
+            .session_mut_at(owner)
+            .and_then(|session| session.document_mut())
+            .ok_or("应存在可编辑文档")?;
+        let len = document.baseline().source().len();
+        document
+            .edit_core()?
+            .open_block(0..len, SelectionSpec::new(0, 0))?;
+        document.edit_core()?.type_text(1, text, 0)?;
+    }
+    let b_before = window_save_view_at(&mut state, owner_b)?;
+    assert_eq!(state.arm_recovery_at(owner_a, 0), Some(10_000));
+    assert_eq!(state.arm_recovery_at(owner_b, 0), Some(10_000));
+    assert_eq!(state.recovery_next(), Some((owner_a, 10_000)));
+
+    assert_eq!(
+        state.recovery_poll_at(owner_a, 10_000),
+        Some(super::RecoveryAction::Fire),
+        "A 到期应只触发 A"
+    );
+    let job = match state.recovery_start_at(owner_a, 10_000) {
+        Some(super::RecoveryStart::Prepare(job)) => job,
+        other => return Err(format!("期望准备阶段，实际 {other:?}").into()),
+    };
+    let prepared = job.run();
+    let job = match state.recovery_prepared_at(owner_a, prepared, 10_000) {
+        Some(super::RecoveryStart::Publish(job)) => job,
+        other => return Err(format!("期望发布阶段，实际 {other:?}").into()),
+    };
+    let settlement = job.run();
+    assert_eq!(state.recovery_settled(owner_a, settlement, 10_000), None);
+    let scan = store.scan().map_err(|error| format!("{error:?}"))?;
+    assert_eq!(scan.lineages.len(), 1, "只有 A 应产生恢复记录");
+    assert_eq!(
+        window_save_view_at(&mut state, owner_b)?,
+        b_before,
+        "A 的恢复不得改变 B 的输入、选区或历史"
+    );
+    assert_eq!(
+        state.recovery_next(),
+        Some((owner_b, 10_000)),
+        "B 的恢复到期不得被 A 的结算消费"
+    );
+
+    assert_eq!(
+        state.recovery_poll_at(owner_b, 10_000),
+        Some(super::RecoveryAction::Fire)
+    );
+    let job = match state.recovery_start_at(owner_b, 10_000) {
+        Some(super::RecoveryStart::Prepare(job)) => job,
+        other => return Err(format!("期望准备阶段，实际 {other:?}").into()),
+    };
+    let prepared = job.run();
+    let job = match state.recovery_prepared_at(owner_b, prepared, 10_000) {
+        Some(super::RecoveryStart::Publish(job)) => job,
+        other => return Err(format!("期望发布阶段，实际 {other:?}").into()),
+    };
+    let settlement = job.run();
+    assert_eq!(state.recovery_settled(owner_b, settlement, 10_000), None);
+    let scan = store.scan().map_err(|error| format!("{error:?}"))?;
+    assert_eq!(scan.lineages.len(), 2, "B 的恢复应写入自己的谱系");
+    // 每次成功结算只重新布防原文档自己的 10 秒计时；回执落到别的标签会丢失。
+    for owner in [owner_a, owner_b] {
+        let deadline = state
+            .session_at(owner)
+            .and_then(|session| session.document())
+            .and_then(|document| document.recovery_deadline());
+        assert_eq!(
+            deadline,
+            Some(20_000),
+            "结算后该文档应重新布防自己的恢复计时"
+        );
+    }
+    assert_eq!(fs::read(&a_path)?, b"x\n", "恢复不得改写文档文件");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn background_external_check_and_undoable_reload_settle_on_their_own_document()
+-> Result<(), Box<dyn Error>> {
+    use std::fs;
+
+    let directory = WindowSaveDir::create("aline-two-external")?;
+    let a_path = directory.0.join("a.md");
+    let b_path = directory.0.join("b.md");
+    fs::write(&a_path, b"x\n")?;
+    fs::write(&b_path, b"x\n")?;
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    open_window_document(&mut state, &a_path, b"x\n")?;
+    let owner_a = state.owner();
+    let owner_b = SessionOwner::new(
+        owner_a.window(),
+        TabId::from_value(owner_a.tab().value() + 1),
+    );
+    let session_b = open_window_session(&b_path, None, super::open_limits())?;
+    assert!(state.insert_session(owner_b, session_b), "测试身份应唯一");
+
+    for (owner, text) in [(owner_a, "a"), (owner_b, "b")] {
+        let document = state
+            .session_mut_at(owner)
+            .and_then(|session| session.document_mut())
+            .ok_or("应存在可编辑文档")?;
+        let len = document.baseline().source().len();
+        document
+            .edit_core()?
+            .open_block(0..len, SelectionSpec::new(0, 0))?;
+        document.edit_core()?.type_text(1, text, 0)?;
+    }
+    let a_before = window_save_view_at(&mut state, owner_a)?;
+
+    // 同 size/mtime 外改只发生在后台标签 B 的文件上。
+    rewrite_window_target_same_mtime(&b_path)?;
+    let job = state
+        .request_external_check_at(owner_b, super::ExternalCheckIntent::Focus)
+        .ok_or("后台标签的外改检查应生成后台工作")?;
+    let outcome = state.external_check_finished(owner_b, job.run(), 10);
+    assert_eq!(outcome.feedback, None, "Focus 检查必须静默");
+    assert!(!outcome.refresh, "后台标签的检查不得刷新活动视图");
+    {
+        let document = state
+            .session_at(owner_b)
+            .and_then(|session| session.document())
+            .ok_or("应存在可编辑文档")?;
+        assert_eq!(
+            document.external_view().ok_or("应呈现外改冲突")?.state,
+            super::ExternalDiskState::Changed
+        );
+        assert!(document.autosave_paused());
+        assert_eq!(document.core().buffer_text()?, "x\n");
+        assert_eq!(document.core().open_block_draft(), Some("b"));
+    }
+    assert_eq!(
+        window_save_view_at(&mut state, owner_a)?,
+        a_before,
+        "B 的外改冲突不得改变 A 的输入、选区或历史"
+    );
+
+    // 先提交草稿再显式载入，载入前的本地内容进入可撤销历史。
+    state
+        .session_mut_at(owner_b)
+        .and_then(|session| session.document_mut())
+        .ok_or("应存在可编辑文档")?
+        .edit_core()?
+        .commit_open_block(15)?;
+    let job = state
+        .request_external_check_at(owner_b, super::ExternalCheckIntent::Reload)
+        .ok_or("显式载入应生成后台工作")?;
+    let outcome = state.external_check_finished(owner_b, job.run(), 20);
+    assert_eq!(outcome.feedback, Some("document.external_reloaded"));
+    assert!(outcome.refresh);
+    {
+        let document = state
+            .session_at(owner_b)
+            .and_then(|session| session.document())
+            .ok_or("应存在可编辑文档")?;
+        assert_eq!(document.core().buffer_text()?, "y\n");
+        assert!(document.external_view().is_none());
+        assert!(!document.autosave_paused());
+    }
+    {
+        let document = state
+            .session_mut_at(owner_b)
+            .and_then(|session| session.document_mut())
+            .ok_or("应存在可编辑文档")?;
+        document.edit_core()?.undo()?;
+        assert!(document.note_history_move(), "撤销越过载入边界应新进入暂停");
+        assert_eq!(
+            document.core().buffer_text()?,
+            "xb\n",
+            "撤销应取回载入前的本地内容"
+        );
+        assert!(document.autosave_paused());
+    }
+    assert_eq!(
+        window_save_view_at(&mut state, owner_a)?,
+        a_before,
+        "B 的载入与撤销不得改变 A 的输入、选区或历史"
+    );
+    assert_eq!(fs::read(&a_path)?, b"x\n", "外改检查不得改写 A 的文件");
+    assert_eq!(fs::read(&b_path)?, b"y\n", "载入磁盘不得改写 B 的文件");
     Ok(())
 }

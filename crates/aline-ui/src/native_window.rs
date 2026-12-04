@@ -238,8 +238,11 @@ enum SaveHost {
     ReadyTarget(TargetRequest),
     /// 原生位置选择器在途，回执只能由同一请求消费。
     ChoosingTarget(TargetRequest),
-    /// 已完成冻结并交给后台执行，等待结算回执。
-    Running { automatic: bool },
+    /// 已完成冻结并交给后台执行，等待结算回执；只有原身份的回执可结算。
+    Running {
+        owner: SessionOwner,
+        automatic: bool,
+    },
 }
 
 /// 位置选择请求只持实例身份与种类；不复制当前文本或组合状态。
@@ -270,7 +273,8 @@ pub(super) struct NativeOpenCoordinator {
     queued_refresh: Option<ParseRefreshJob>,
     save_host: SaveHost,
     external_checking: bool,
-    pending_external_refresh: bool,
+    /// 冲突后待补检查的身份；窗口按它发起静默检查，不落到别的文档。
+    pending_external_refresh: Option<SessionOwner>,
     feedback: Option<&'static str>,
     return_focus: bool,
     closed: bool,
@@ -364,7 +368,7 @@ impl NativeOpenCoordinator {
             queued_refresh: None,
             save_host: SaveHost::Idle,
             external_checking: false,
-            pending_external_refresh: false,
+            pending_external_refresh: None,
             feedback: None,
             return_focus: false,
             closed: false,
@@ -415,6 +419,12 @@ impl NativeOpenCoordinator {
         self.sessions.session_mut(owner)
     }
 
+    /// 测试用第二会话装配；生产多标签接线（3.1）由标签宿主分配身份。
+    #[cfg(test)]
+    pub(super) fn insert_session(&mut self, owner: SessionOwner, session: ReadonlySession) -> bool {
+        self.sessions.insert(owner, session).is_ok()
+    }
+
     pub(super) fn feedback_key(&self) -> Option<&'static str> {
         self.feedback
     }
@@ -423,14 +433,22 @@ impl NativeOpenCoordinator {
         std::mem::take(&mut self.return_focus)
     }
 
-    /// 请求保存；返回 Some(job) 时窗口负责后台执行。反馈已在内部设置。
+    /// 请求保存活动文档；返回 Some(job) 时窗口负责后台执行。反馈已在内部设置。
+    /// 活动标签便捷入口；窗口内部一律显式传身份，生产构建仅测试使用。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn request_save(&mut self) -> Option<SaveJob> {
+        self.request_save_at(self.owner)
+    }
+
+    /// 请求保存指定文档；返回 Some(job) 时窗口负责后台执行。
+    pub(super) fn request_save_at(&mut self, owner: SessionOwner) -> Option<SaveJob> {
         if !matches!(self.save_host, SaveHost::Idle) {
             self.feedback = Some("document.save_busy");
             return None;
         }
         let Some(document) = self
-            .session_mut()
+            .sessions
+            .session_mut(owner)
             .and_then(|session| session.document_mut())
         else {
             self.feedback = Some("document.save_unavailable");
@@ -438,7 +456,10 @@ impl NativeOpenCoordinator {
         };
         match document.request_save_command() {
             SaveCommand::Run(job) => {
-                self.save_host = SaveHost::Running { automatic: false };
+                self.save_host = SaveHost::Running {
+                    owner,
+                    automatic: false,
+                };
                 // 成功进入执行即清除旧错误提示，避免过期反馈留在通知区。
                 self.feedback = None;
                 Some(job)
@@ -456,16 +477,24 @@ impl NativeOpenCoordinator {
     }
 
     /// 自动保存请求；任何拒绝都不写反馈，不进入 ED-01 等待。
+    /// 活动标签便捷入口；窗口内部一律显式传身份，生产构建仅测试使用。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn request_autosave(&mut self) -> Option<SaveJob> {
+        self.request_autosave_at(self.owner)
+    }
+
+    /// 指定文档的自动保存请求；只读取该身份的会话与到期状态。
+    pub(super) fn request_autosave_at(&mut self, owner: SessionOwner) -> Option<SaveJob> {
         if !matches!(self.save_host, SaveHost::Idle) {
             return None;
         }
-        let document = self
-            .session_mut()
-            .and_then(|session| session.document_mut())?;
+        let document = self.sessions.session_mut(owner)?.document_mut()?;
         match document.request_save_command() {
             SaveCommand::Run(job) => {
-                self.save_host = SaveHost::Running { automatic: true };
+                self.save_host = SaveHost::Running {
+                    owner,
+                    automatic: true,
+                };
                 // 与手工保存一致：进入执行即清除旧错误提示。
                 self.feedback = None;
                 Some(job)
@@ -477,6 +506,38 @@ impl NativeOpenCoordinator {
             }
             SaveCommand::Rejected(_) => None,
         }
+    }
+
+    /// 全部会话中最早的自动保存到期时刻；无待办返回 None。
+    ///
+    /// 窗口每次只唤醒最早的一份，处理完再重查，避免后台标签的计时被
+    /// 前台文档的保存或重布防覆盖。
+    pub(super) fn autosave_deadline(&self) -> Option<(SessionOwner, u64)> {
+        self.sessions
+            .owners()
+            .filter_map(|owner| {
+                let deadline = self
+                    .sessions
+                    .session(owner)?
+                    .document()?
+                    .autosave_deadline()?;
+                Some((owner, deadline))
+            })
+            .min_by_key(|(_, deadline)| *deadline)
+    }
+
+    /// 结算指定身份的自动保存计时；只读该会话的纯状态机。
+    pub(super) fn autosave_poll_at(
+        &mut self,
+        owner: SessionOwner,
+        now_millis: u64,
+    ) -> Option<AutosaveAction> {
+        Some(
+            self.sessions
+                .session_mut(owner)?
+                .document_mut()?
+                .autosave_poll(now_millis),
+        )
     }
 
     /// 取消保存等待或首次关联复制；返回是否确实取消了。反馈已设置。
@@ -612,7 +673,10 @@ impl NativeOpenCoordinator {
                 // 关联等待已结束并转入迁移复制：与 Save 分支一致进入运行态，
                 // 使复制阶段 `cancel_save_wait` 走 `association_active` 语义。
                 AssociationCommand::Run(job) => {
-                    self.save_host = SaveHost::Running { automatic: false };
+                    self.save_host = SaveHost::Running {
+                        owner: self.owner,
+                        automatic: false,
+                    };
                     self.feedback = None;
                     Some(SaveIntent::Migrate(job))
                 }
@@ -639,7 +703,10 @@ impl NativeOpenCoordinator {
         };
         match document.finish_save_wait_command(handle, outcome, now_millis) {
             SaveCommand::Run(job) => {
-                self.save_host = SaveHost::Running { automatic: false };
+                self.save_host = SaveHost::Running {
+                    owner: self.owner,
+                    automatic: false,
+                };
                 self.feedback = None;
                 Some(SaveIntent::Save(job))
             }
@@ -657,9 +724,9 @@ impl NativeOpenCoordinator {
         }
     }
 
-    /// 回执是否属于本窗口当前标签；外来标签的迟到结果一律丢弃。
+    /// 回执是否属于本窗口仍在的标签；已关闭标签的迟到结果一律丢弃。
     fn owns(&self, owner: SessionOwner) -> bool {
-        owner == self.owner
+        self.sessions.session(owner).is_some()
     }
 
     /// 保存结算结果；反馈键已按手工/自动入口选定。
@@ -671,21 +738,24 @@ impl NativeOpenCoordinator {
         if !self.owns(owner) {
             return SaveSettlement { feedback: None };
         }
-        let automatic = matches!(self.save_host, SaveHost::Running { automatic: true });
-        if matches!(self.save_host, SaveHost::Running { .. }) {
+        // 只有发起该次写盘的身份可以清除运行态；其它身份的迟到回执只结算文档。
+        let automatic = matches!(
+            self.save_host,
+            SaveHost::Running { owner: running, automatic: true } if running == owner
+        );
+        if matches!(
+            self.save_host,
+            SaveHost::Running { owner: running, .. } if running == owner
+        ) {
             self.save_host = SaveHost::Idle;
         }
         // 文档已关闭时完成项只能是迟到结果，不产生新反馈。
-        let Some(document) = self
-            .session_mut()
-            .and_then(|session| session.document_mut())
-        else {
+        let Some(result) = self.sessions.settle_save(owner, completion) else {
             return SaveSettlement { feedback: None };
         };
-        let result = document.settle_save_command(completion);
         if result == SaveResult::Conflict {
             // Ruling W4-31：保存冲突后补一次静默检查，刷新磁盘事实。
-            self.pending_external_refresh = true;
+            self.pending_external_refresh = Some(owner);
         }
         let feedback = save_result_key(result);
         // 自动保存成功静默；失败/冲突/不确定保留既有反馈键。
@@ -1002,7 +1072,10 @@ impl NativeOpenCoordinator {
     fn apply_save_command(&mut self, command: SaveCommand) -> Option<SaveIntent> {
         match command {
             SaveCommand::Run(job) => {
-                self.save_host = SaveHost::Running { automatic: false };
+                self.save_host = SaveHost::Running {
+                    owner: self.owner,
+                    automatic: false,
+                };
                 self.feedback = None;
                 Some(SaveIntent::Save(job))
             }
@@ -1029,12 +1102,18 @@ impl NativeOpenCoordinator {
         };
         match document.retry_association() {
             Ok(AssociationStep::Run(job)) => {
-                self.save_host = SaveHost::Running { automatic: false };
+                self.save_host = SaveHost::Running {
+                    owner: self.owner,
+                    automatic: false,
+                };
                 self.feedback = None;
                 Some(SaveIntent::Migrate(job))
             }
             Ok(AssociationStep::Write(job)) => {
-                self.save_host = SaveHost::Running { automatic: false };
+                self.save_host = SaveHost::Running {
+                    owner: self.owner,
+                    automatic: false,
+                };
                 self.feedback = None;
                 Some(SaveIntent::Save(job))
             }
@@ -1077,7 +1156,10 @@ impl NativeOpenCoordinator {
         };
         match document.begin_association_save(kind, target, now_millis) {
             AssociationCommand::Run(job) => {
-                self.save_host = SaveHost::Running { automatic: false };
+                self.save_host = SaveHost::Running {
+                    owner: self.owner,
+                    automatic: false,
+                };
                 self.feedback = None;
                 Some(SaveIntent::Migrate(job))
             }
@@ -1110,7 +1192,10 @@ impl NativeOpenCoordinator {
         match document.association_prepared(completion, now_millis) {
             AssociationStep::Run(job) => Some(SaveIntent::Migrate(job)),
             AssociationStep::Write(job) => {
-                self.save_host = SaveHost::Running { automatic: false };
+                self.save_host = SaveHost::Running {
+                    owner: self.owner,
+                    automatic: false,
+                };
                 self.feedback = None;
                 Some(SaveIntent::Save(job))
             }
@@ -1134,13 +1219,25 @@ impl NativeOpenCoordinator {
             .is_some_and(ReadonlyDocument::take_recovery_pending_arm)
     }
 
-    /// 请求外改检查；Some(job) 时窗口后台执行。显式入口设置反馈，Focus 静默。
+    /// 请求本窗口活动文档的外改检查；Some(job) 时窗口后台执行。
+    /// 活动标签便捷入口；窗口内部一律显式传身份，生产构建仅测试使用。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn request_external_check(
         &mut self,
         intent: ExternalCheckIntent,
     ) -> Option<ExternalCheckJob> {
+        self.request_external_check_at(self.owner, intent)
+    }
+
+    /// 请求指定身份的外改检查；显式入口设置反馈，Focus 静默。
+    pub(super) fn request_external_check_at(
+        &mut self,
+        owner: SessionOwner,
+        intent: ExternalCheckIntent,
+    ) -> Option<ExternalCheckJob> {
         let Some(document) = self
-            .session_mut()
+            .sessions
+            .session_mut(owner)
             .and_then(|session| session.document_mut())
         else {
             if intent != ExternalCheckIntent::Focus {
@@ -1177,13 +1274,12 @@ impl NativeOpenCoordinator {
         }
         self.external_checking = false;
         let intent = completion.intent();
-        let Some(document) = self
-            .session_mut()
-            .and_then(|session| session.document_mut())
+        let Some(applied) = self
+            .sessions
+            .apply_external_check(owner, completion, now_millis)
         else {
             return ExternalHostOutcome::default();
         };
-        let applied = document.apply_external_check(completion, now_millis);
         let silent = intent == ExternalCheckIntent::Focus
             && matches!(
                 applied,
@@ -1228,9 +1324,9 @@ impl NativeOpenCoordinator {
         }
     }
 
-    /// 取走“保存冲突后补检查”的待办；窗口在保存结算后消费。
-    pub(super) fn take_external_refresh(&mut self) -> bool {
-        std::mem::take(&mut self.pending_external_refresh)
+    /// 取走“保存冲突后补检查”的待办身份；窗口按它发起静默检查。
+    pub(super) fn take_external_refresh(&mut self) -> Option<SessionOwner> {
+        self.pending_external_refresh.take()
     }
 
     /// 收起冲突呈现；冲突状态与暂停不因此改变。
@@ -1301,38 +1397,95 @@ impl NativeOpenCoordinator {
             .unwrap_or_default()
     }
 
-    /// 布防恢复并返回下一次到期时刻；无文档或无会话返回 None。
+    /// 布防活动文档的恢复并返回下一次到期时刻；无文档返回 None。
+    /// 活动标签便捷入口；窗口内部一律显式传身份，生产构建仅测试使用。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn arm_recovery(&mut self, now: u64) -> Option<u64> {
-        let document = self
-            .session_mut()
-            .and_then(|session| session.document_mut())?;
+        self.arm_recovery_at(self.owner, now)
+    }
+
+    /// 布防指定身份的恢复并返回该文档的下一次到期时刻。
+    pub(super) fn arm_recovery_at(&mut self, owner: SessionOwner, now: u64) -> Option<u64> {
+        let document = self.sessions.session_mut(owner)?.document_mut()?;
         document.recovery_arm(now);
         document.recovery_deadline()
     }
 
-    /// 结算恢复计时；无文档返回 None。
+    /// 全部会话中最早的恢复到期时刻；无待办返回 None。
+    pub(super) fn recovery_next(&self) -> Option<(SessionOwner, u64)> {
+        self.sessions
+            .owners()
+            .filter_map(|owner| {
+                let deadline = self
+                    .sessions
+                    .session(owner)?
+                    .document()?
+                    .recovery_deadline()?;
+                Some((owner, deadline))
+            })
+            .min_by_key(|(_, deadline)| *deadline)
+    }
+
+    /// 结算活动文档的恢复计时；无文档返回 None。
+    /// 活动标签便捷入口；窗口内部一律显式传身份，生产构建仅测试使用。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn recovery_poll(&mut self, now: u64) -> Option<RecoveryAction> {
-        self.session_mut()
-            .and_then(|session| session.document_mut())
-            .and_then(|document| document.recovery_poll(now))
+        self.recovery_poll_at(self.owner, now)
     }
 
-    /// 开始一次恢复准备；无文档或无会话返回 None。
+    /// 结算指定身份的恢复计时；无文档返回 None。
+    pub(super) fn recovery_poll_at(
+        &mut self,
+        owner: SessionOwner,
+        now: u64,
+    ) -> Option<RecoveryAction> {
+        self.sessions
+            .session_mut(owner)?
+            .document_mut()?
+            .recovery_poll(now)
+    }
+
+    /// 开始活动文档的恢复准备；无文档或无会话返回 None。
+    /// 活动标签便捷入口；窗口内部一律显式传身份，生产构建仅测试使用。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn recovery_start(&mut self, now: u64) -> Option<RecoveryStart> {
-        self.session_mut()
-            .and_then(|session| session.document_mut())
-            .and_then(|document| document.recovery_start(now))
+        self.recovery_start_at(self.owner, now)
     }
 
-    /// 复验后台准备结果；无文档或无会话返回 None。
+    /// 开始指定身份的恢复准备；无文档或无会话返回 None。
+    pub(super) fn recovery_start_at(
+        &mut self,
+        owner: SessionOwner,
+        now: u64,
+    ) -> Option<RecoveryStart> {
+        self.sessions
+            .session_mut(owner)?
+            .document_mut()?
+            .recovery_start(now)
+    }
+
+    /// 复验活动文档的后台准备结果；无文档或无会话返回 None。
+    /// 活动标签便捷入口；窗口内部一律显式传身份，生产构建仅测试使用。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn recovery_prepared(
         &mut self,
         prepared: PreparedRecovery,
         now: u64,
     ) -> Option<RecoveryStart> {
-        self.session_mut()
-            .and_then(|session| session.document_mut())
-            .and_then(|document| document.recovery_prepared(prepared, now))
+        self.recovery_prepared_at(self.owner, prepared, now)
+    }
+
+    /// 复验指定身份的后台准备结果；无文档或无会话返回 None。
+    pub(super) fn recovery_prepared_at(
+        &mut self,
+        owner: SessionOwner,
+        prepared: PreparedRecovery,
+        now: u64,
+    ) -> Option<RecoveryStart> {
+        self.sessions
+            .session_mut(owner)?
+            .document_mut()?
+            .recovery_prepared(prepared, now)
     }
 
     /// 结算后台发布；外来标签返回 None。
@@ -1345,9 +1498,9 @@ impl NativeOpenCoordinator {
         if !self.owns(owner) {
             return None;
         }
-        self.session_mut()
-            .and_then(|session| session.document_mut())
-            .and_then(|document| document.recovery_settled(settlement, now))
+        self.sessions
+            .recovery_settled(owner, settlement, now)
+            .flatten()
     }
 
     /// 取消在途恢复并清除计时；无文档时零副作用。
@@ -3503,16 +3656,27 @@ impl NativeDocumentWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let owner = self.state.owner();
+        self.check_external_for(owner, intent, window, cx);
+    }
+
+    /// 宿主串行执行指定标签的外改检查；回执只结算原文档。
+    fn check_external_for(
+        &mut self,
+        owner: SessionOwner,
+        intent: ExternalCheckIntent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.external_task.is_some() || self.state.external_checking {
             return; // 宿主串行，同一时刻只跑一次检查
         }
-        let Some(job) = self.state.request_external_check(intent) else {
+        let Some(job) = self.state.request_external_check_at(owner, intent) else {
             self.update_menu(cx);
             cx.notify();
             return;
         };
-        // 捕获派生时的标签身份；标签关闭后重开的迟到回执不得落到新文档。
-        let owner = self.state.owner();
+        let active = owner == self.state.owner();
         let work = cx.background_executor().spawn(async move { job.run() });
         self.external_task = Some(cx.spawn_in(window, async move |weak, cx| {
             let completion = work.await;
@@ -3526,13 +3690,13 @@ impl NativeDocumentWindow {
                 if let Some(key) = outcome.feedback {
                     this.state.feedback = Some(key);
                 }
-                if outcome.refresh {
+                if active && outcome.refresh {
                     this.refresh_after_edit(window, cx);
                 }
                 if outcome.start_save
-                    && let Some(job) = this.state.request_save()
+                    && let Some(job) = this.state.request_save_at(owner)
                 {
-                    this.start_save(job, window, cx);
+                    this.start_save_for(owner, job, window, cx);
                 }
                 this.update_menu(cx);
                 cx.notify();
@@ -3569,12 +3733,7 @@ impl NativeDocumentWindow {
         if self.autosave_task.is_some() {
             return;
         }
-        let Some(deadline) = self
-            .state
-            .session()
-            .and_then(|session| session.document())
-            .and_then(ReadonlyDocument::autosave_deadline)
-        else {
+        let Some((_, deadline)) = self.state.autosave_deadline() else {
             return;
         };
         let remaining = deadline.saturating_sub(self.now_millis());
@@ -3595,46 +3754,64 @@ impl NativeDocumentWindow {
     }
 
     /// 一次到期结算：可能发起一次自动保存、重新布防或什么都不做。
+    ///
+    /// 只处理最早到期的身份；其余文档保持各自的到期时刻，结算后重查。
     fn autosave_tick(&mut self, window: &Window, cx: &mut Context<Self>) {
         if !self.autosave_enabled {
             return;
         }
         let now = self.now_millis();
-        let action = match self
-            .state
-            .session_mut()
-            .and_then(|session| session.document_mut())
-        {
-            Some(document) => document.autosave_poll(now),
-            None => return,
+        let Some((owner, deadline)) = self.state.autosave_deadline() else {
+            self.update_menu(cx);
+            cx.notify();
+            return;
         };
-        match action {
-            AutosaveAction::Fire => {
-                if let Some(job) = self.state.request_autosave() {
-                    self.start_save(job, window, cx);
+        if deadline > now {
+            self.spawn_autosave_timer(deadline - now, window, cx);
+            self.update_menu(cx);
+            cx.notify();
+            return;
+        }
+        match self.state.autosave_poll_at(owner, now) {
+            Some(AutosaveAction::Fire) => {
+                if let Some(job) = self.state.request_autosave_at(owner) {
+                    self.start_save_for(owner, job, window, cx);
                 }
             }
-            AutosaveAction::NotDue { remaining_millis } => {
+            Some(AutosaveAction::NotDue { remaining_millis }) => {
                 self.spawn_autosave_timer(remaining_millis, window, cx);
             }
-            AutosaveAction::Idle
-            | AutosaveAction::DeferredComposition
-            | AutosaveAction::Paused
-            | AutosaveAction::NoTarget
-            | AutosaveAction::NotDirty
-            | AutosaveAction::Busy => {}
+            Some(
+                AutosaveAction::Idle
+                | AutosaveAction::DeferredComposition
+                | AutosaveAction::Paused
+                | AutosaveAction::NoTarget
+                | AutosaveAction::NotDirty
+                | AutosaveAction::Busy,
+            )
+            | None => {}
         }
         self.update_menu(cx);
         cx.notify();
     }
 
-    /// 按当前到期时刻布防恢复；已有计时或工作时直接复用（提前唤醒会自行重算剩余时间）。
+    /// 布防本窗口活动文档的恢复，并按全部会话的最早到期调度计时。
     fn arm_recovery(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let owner = self.state.owner();
+        self.arm_recovery_at(owner, window, cx);
+    }
+
+    /// 布防指定身份的恢复；即使已有计时或工作也先写入该文档的到期时刻，
+    /// 因为计时槽只唤醒全部会话中最早的一份。
+    fn arm_recovery_at(&mut self, owner: SessionOwner, window: &Window, cx: &mut Context<Self>) {
+        let now = self.now_millis();
+        if self.state.arm_recovery_at(owner, now).is_none() {
+            return;
+        }
         if !self.recovery_slot.can_arm() {
             return;
         }
-        let now = self.now_millis();
-        let Some(deadline) = self.state.arm_recovery(now) else {
+        let Some((_, deadline)) = self.state.recovery_next() else {
             return;
         };
         let remaining = deadline.saturating_sub(now);
@@ -3668,14 +3845,25 @@ impl NativeDocumentWindow {
     }
 
     /// 一次恢复到期结算：可能开始准备、重新布防或什么都不做。
+    ///
+    /// 只处理最早到期的身份；其它文档的到期时刻保持不动。
     fn recovery_tick(&mut self, window: &Window, cx: &mut Context<Self>) {
         let now = self.now_millis();
-        match self.state.recovery_poll(now) {
-            Some(RecoveryAction::Fire) => match self.state.recovery_start(now) {
-                Some(RecoveryStart::Prepare(job)) => self.start_recovery_prepare(job, window, cx),
+        let Some((owner, deadline)) = self.state.recovery_next() else {
+            return;
+        };
+        if deadline > now {
+            self.spawn_recovery_timer(deadline - now, window, cx);
+            return;
+        }
+        match self.state.recovery_poll_at(owner, now) {
+            Some(RecoveryAction::Fire) => match self.state.recovery_start_at(owner, now) {
+                Some(RecoveryStart::Prepare(job)) => {
+                    self.start_recovery_prepare(owner, job, window, cx)
+                }
                 Some(RecoveryStart::Settled { feedback }) => {
                     self.state.apply_recovery_feedback(feedback);
-                    self.arm_recovery(window, cx);
+                    self.arm_recovery_at(owner, window, cx);
                 }
                 // 防御分支：正常开始只返回 Prepare/Settled；若有已分配谱系仍须退役。
                 Some(RecoveryStart::Retire(job)) => {
@@ -3693,6 +3881,7 @@ impl NativeDocumentWindow {
     /// 后台完成整段物化；回到窗口复验版本后再决定发布。
     fn start_recovery_prepare(
         &mut self,
+        owner: SessionOwner,
         job: RecoveryPrepareJob,
         window: &Window,
         cx: &mut Context<Self>,
@@ -3713,22 +3902,22 @@ impl NativeDocumentWindow {
                 }
                 this.recovery_task = None;
                 let now = this.now_millis();
-                match this.state.recovery_prepared(prepared, now) {
+                match this.state.recovery_prepared_at(owner, prepared, now) {
                     Some(RecoveryStart::Publish(job)) => {
-                        this.start_recovery_publish(job, window, cx);
+                        this.start_recovery_publish(owner, job, window, cx);
                     }
                     Some(RecoveryStart::Settled { feedback }) => {
                         this.state.apply_recovery_feedback(feedback);
-                        this.arm_recovery(window, cx);
+                        this.arm_recovery_at(owner, window, cx);
                     }
                     // 防御分支：正常准备完成不会直接退役；测试可构造该路径。
                     Some(RecoveryStart::Retire(job)) => {
                         this.spawn_recovery_retire(job, cx);
-                        this.arm_recovery(window, cx);
+                        this.arm_recovery_at(owner, window, cx);
                     }
                     // 防御分支：准备任务不会再产出准备任务；出现时按新任务继续。
                     Some(RecoveryStart::Prepare(job)) => {
-                        this.start_recovery_prepare(job, window, cx);
+                        this.start_recovery_prepare(owner, job, window, cx);
                     }
                     None => {}
                 }
@@ -3741,6 +3930,7 @@ impl NativeDocumentWindow {
     /// 后台发布一代恢复记录；回到窗口结算反馈并重新布防。
     fn start_recovery_publish(
         &mut self,
+        owner: SessionOwner,
         job: RecoveryPublishJob,
         window: &Window,
         cx: &mut Context<Self>,
@@ -3748,8 +3938,6 @@ impl NativeDocumentWindow {
         let Some(task_id) = self.recovery_slot.begin_work() else {
             return;
         };
-        // 捕获派生时的标签身份；发布回执只结算原标签。
-        let owner = self.state.owner();
         let work = cx.background_executor().spawn(async move { job.run() });
         self.recovery_task = Some(cx.spawn_in(window, async move |weak, cx| {
             let settlement = work.await;
@@ -3762,7 +3950,7 @@ impl NativeDocumentWindow {
                 let now = this.now_millis();
                 let feedback = this.state.recovery_settled(owner, settlement, now);
                 this.state.apply_recovery_feedback(feedback);
-                this.arm_recovery(window, cx);
+                this.arm_recovery_at(owner, window, cx);
                 this.update_menu(cx);
                 cx.notify();
             });
@@ -3802,36 +3990,50 @@ impl NativeDocumentWindow {
 
     /// 后台执行真实写盘；完成后回到窗口结算并显示本地化反馈。
     fn start_save(&mut self, job: SaveJob, window: &Window, cx: &mut Context<Self>) {
-        // 捕获派生时的标签身份；写盘回执只结算原标签。
+        // 手工入口总是针对活动标签。
         let owner = self.state.owner();
+        self.start_save_for(owner, job, window, cx);
+    }
+
+    /// 后台执行指定标签的写盘；回执只结算原文档，界面刷新只作用于活动标签。
+    fn start_save_for(
+        &mut self,
+        owner: SessionOwner,
+        job: SaveJob,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let work = cx.background_executor().spawn(async move { job.run() });
         self.save_task = Some(cx.spawn_in(window, async move |weak, cx| {
             let completion = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.save_task = None;
+                let active = owner == this.state.owner();
                 let version_before = this
                     .state
-                    .session()
+                    .session_at(owner)
                     .and_then(|session| session.document())
                     .map(|document| document.core().version());
                 let settlement = this.state.settle_save(owner, completion);
-                // 图片迁移发布的引用补丁会使阅读投影和查找结果失效。
-                if this
-                    .state
-                    .session()
-                    .and_then(|session| session.document())
-                    .is_some_and(|document| Some(document.core().version()) != version_before)
+                // 图片迁移发布的引用补丁会使阅读投影和查找结果失效；只刷新活动视图。
+                if active
+                    && this
+                        .state
+                        .session_at(owner)
+                        .and_then(|session| session.document())
+                        .is_some_and(|document| Some(document.core().version()) != version_before)
                 {
                     this.refresh_after_edit(window, cx);
                     this.refresh_find(cx);
                 }
                 let name = this
                     .state
-                    .session()
+                    .session_at(owner)
                     .and_then(|session| session.document())
                     .and_then(|document| document.path().file_name())
                     .map(|name| SharedString::from(name.to_string_lossy().into_owned()));
-                if let Some(name) = name
+                if active
+                    && let Some(name) = name
                     && this.loaded_name.as_ref() != Some(&name)
                 {
                     window.set_window_title(name.as_ref());
@@ -3841,12 +4043,12 @@ impl NativeDocumentWindow {
                     this.state.feedback = Some(key);
                 }
                 // 首次关联成功后才创建恢复会话：宿主在此消费一次布防。
-                if this.state.take_recovery_pending_arm() {
+                if active && this.state.take_recovery_pending_arm() {
                     this.reset_recovery_tasks();
-                    this.arm_recovery(window, cx);
+                    this.arm_recovery_at(owner, window, cx);
                 }
-                if this.state.take_external_refresh() {
-                    this.check_external(ExternalCheckIntent::Focus, window, cx);
+                if let Some(owner) = this.state.take_external_refresh() {
+                    this.check_external_for(owner, ExternalCheckIntent::Focus, window, cx);
                 }
                 // 保存期间到期但被 Busy 挡下的自动保存，或保存期间的新输入，在结算后立即重查。
                 this.autosave_tick(window, cx);
