@@ -66,6 +66,8 @@ const O_NOFOLLOW: c_int = 0x0100;
 const O_CLOEXEC: c_int = 0x1000000;
 /// `sys/stdio.h`：`renameatx_np` 交换两个目录项。
 const RENAME_SWAP: c_uint = 0x0002;
+/// `sys/stdio.h`：`renameatx_np` 在目标已存在时拒绝移动。
+const RENAME_EXCL: c_uint = 0x0004;
 /// `sys/errno.h`：目标或 staging 路径消失。
 const ENOENT: i32 = 2;
 /// `sys/errno.h`：缓冲不足，重试读取。
@@ -763,6 +765,36 @@ pub(crate) fn cleanup_staging(
             return Ok(());
         }
         return Err(source);
+    }
+    Ok(())
+}
+
+/// 用 `renameatx_np(RENAME_EXCL)` 排他移动目录项；目标存在时返回 `EEXIST`。
+///
+/// 与任务 1.3 探针使用的 `renamex_np(..., RENAME_EXCL)` 是同一 Darwin 实现
+/// （`renamex_np` 以 `AT_FDCWD` 调用 `renameatx_np`），签名与 flags 参数均属
+/// §44 已准入的 `renameatx_np`，不新增 extern 函数。名称是相对已核验父目录
+/// 句柄的单一组件；不跟随末端符号链接，只移动目录项，不复制字节。
+pub(crate) fn rename_exclusive(
+    from_parent: &File,
+    from_name: &CString,
+    to_parent: &File,
+    to_name: &CString,
+) -> io::Result<()> {
+    // SAFETY: 两个父目录句柄在调用期间有效；名称均为单一 NUL 结尾组件，不越出
+    // 已核验父目录；RENAME_EXCL 只移动目录项，目标存在时内核返回 EEXIST 且不
+    // 修改任何一方，不跟随末端符号链接。
+    if unsafe {
+        renameatx_np(
+            from_parent.as_raw_fd(),
+            from_name.as_ptr(),
+            to_parent.as_raw_fd(),
+            to_name.as_ptr(),
+            RENAME_EXCL,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }

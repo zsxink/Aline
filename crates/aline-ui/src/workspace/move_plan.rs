@@ -1,8 +1,8 @@
 //! 移动/重命名预检与引用影响清单。
 //!
-//! 预检只读取元数据，不执行任何移动；发布由平台文件原语在后续步骤完成。
-//! 发布前后文件身份可能变化，调用方必须用 `MovePlan::revalidate` 以新的源身份
-//! 复核，再重新解析目标身份。
+//! 预检只读取元数据，不执行任何移动；[`MovePlan::publish`] 用平台排他移动发布。
+//! 发布前后文件身份可能变化，发布前由平台原语以新的源身份复核，发布后再确认
+//! 目标身份。
 
 use std::error::Error;
 use std::fmt;
@@ -10,6 +10,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use aline_source::fs::FileIdentity;
+use aline_source::{ExclusiveMoveOutcome, publish_exclusive_move};
 
 use crate::document::CaseSensitivity;
 
@@ -150,6 +151,16 @@ impl MovePlan {
         } else {
             Err(MoveError::SourceChanged)
         }
+    }
+
+    /// 用平台排他移动发布本计划；消费计划，重试必须先重新预检。
+    ///
+    /// 发布前由平台原语以 [`Self::source_identity`] 复核源身份，发布后确认目标持有
+    /// 该身份。三种结果见 [`ExclusiveMoveOutcome`]：未发布、已发布并确认、已发布但
+    /// 无法确认；未确认时调用方必须暂停相关写入并重新观察磁盘身份，禁止盲目重试、
+    /// 删除源或伪造回滚。调用方还应在发布前确认 [`Self::has_pending_work`] 为假。
+    pub fn publish(self) -> ExclusiveMoveOutcome {
+        publish_exclusive_move(&self.source, &self.destination, self.source_identity)
     }
 
     /// 计划采用的路径比较语义。
@@ -381,6 +392,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use aline_source::fs::FileIdentity;
+    use aline_source::{ExclusiveMoveError, ExclusiveMoveOutcome};
 
     use crate::document::CaseSensitivity;
     use crate::workspace::test_support::TempWorkspace;
@@ -721,6 +733,153 @@ mod tests {
             plan.revalidate(replaced),
             Err(MoveError::SourceChanged)
         ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_moves_the_planned_file_and_reports_the_observed_identity()
+    -> Result<(), Box<dyn Error>> {
+        let workspace = TempWorkspace::create("publish")?;
+        let source = workspace.join("note.md");
+        let destination = workspace.join("renamed.md");
+        write(&source, b"note")?;
+        let plan = plan_move(
+            &MoveRequest::new(source.clone(), destination.clone()),
+            workspace.path(),
+            CaseSensitivity::Sensitive,
+            &[],
+            &[],
+        )?;
+        let expected = plan.source_identity();
+
+        match plan.publish() {
+            ExclusiveMoveOutcome::Published(published) => {
+                assert_eq!(published.identity(), expected);
+                assert_eq!(published.source(), source.as_path());
+                assert_eq!(published.destination(), destination.as_path());
+            }
+            other => return Err(format!("预期已发布，实际 {other:?}").into()),
+        }
+        assert_eq!(fs::read(&destination)?, b"note");
+        assert_eq!(unix_identity(&destination)?, expected);
+        assert!(matches!(
+            fs::symlink_metadata(&source),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_refuses_a_target_created_after_planning_and_replanning_reports_occupation()
+    -> Result<(), Box<dyn Error>> {
+        let workspace = TempWorkspace::create("publish-race")?;
+        let source = workspace.join("a.md");
+        let destination = workspace.join("b.md");
+        write(&source, b"source")?;
+        let request = MoveRequest::new(source.clone(), destination.clone());
+        let plan = plan_move(
+            &request,
+            workspace.path(),
+            CaseSensitivity::Sensitive,
+            &[],
+            &[],
+        )?;
+
+        write(&destination, b"victim")?;
+        let victim = unix_identity(&destination)?;
+        match plan.publish() {
+            ExclusiveMoveOutcome::Unpublished(ExclusiveMoveError::TargetOccupied) => {}
+            other => return Err(format!("预期目标占用，实际 {other:?}").into()),
+        }
+        assert_eq!(fs::read(&source)?, b"source");
+        assert_eq!(fs::read(&destination)?, b"victim");
+        assert_eq!(unix_identity(&destination)?, victim);
+        assert!(matches!(
+            plan_move(
+                &request,
+                workspace.path(),
+                CaseSensitivity::Sensitive,
+                &[],
+                &[]
+            ),
+            Err(MoveError::DestinationOccupied)
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_refuses_a_replaced_source_and_replanning_captures_the_new_identity()
+    -> Result<(), Box<dyn Error>> {
+        let workspace = TempWorkspace::create("publish-replaced")?;
+        let source = workspace.join("a.md");
+        let destination = workspace.join("b.md");
+        write(&source, b"before")?;
+        let request = MoveRequest::new(source.clone(), destination.clone());
+        let plan = plan_move(
+            &request,
+            workspace.path(),
+            CaseSensitivity::Sensitive,
+            &[],
+            &[],
+        )?;
+        let original = plan.source_identity();
+
+        fs::remove_file(&source)?;
+        write(&source, b"replacement")?;
+        let replaced = unix_identity(&source)?;
+        assert_ne!(replaced, original);
+
+        match plan.publish() {
+            ExclusiveMoveOutcome::Unpublished(ExclusiveMoveError::SourceChanged) => {}
+            other => return Err(format!("预期源身份变化，实际 {other:?}").into()),
+        }
+        assert_eq!(fs::read(&source)?, b"replacement");
+        assert_eq!(unix_identity(&source)?, replaced);
+        assert!(matches!(
+            fs::symlink_metadata(&destination),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        ));
+
+        let replanned = plan_move(
+            &request,
+            workspace.path(),
+            CaseSensitivity::Sensitive,
+            &[],
+            &[],
+        )?;
+        assert_eq!(replanned.source_identity(), replaced);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_refuses_a_hard_link_alias_that_preflight_allows() -> Result<(), Box<dyn Error>> {
+        let workspace = TempWorkspace::create("publish-alias")?;
+        let source = workspace.join("a.md");
+        let destination = workspace.join("b.md");
+        write(&source, b"shared")?;
+        fs::hard_link(&source, &destination)?;
+        let plan = plan_move(
+            &MoveRequest::new(source.clone(), destination.clone()),
+            workspace.path(),
+            CaseSensitivity::Sensitive,
+            &[],
+            &[],
+        )?;
+        let shared = unix_identity(&source)?;
+        assert_eq!(plan.source_identity(), shared);
+
+        match plan.publish() {
+            ExclusiveMoveOutcome::Unpublished(ExclusiveMoveError::TargetAliasesSource) => {}
+            other => return Err(format!("预期同身份别名，实际 {other:?}").into()),
+        }
+        assert_eq!(fs::read(&source)?, b"shared");
+        assert_eq!(fs::read(&destination)?, b"shared");
+        assert_eq!(unix_identity(&source)?, shared);
+        assert_eq!(unix_identity(&destination)?, shared);
         Ok(())
     }
 

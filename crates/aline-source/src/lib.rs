@@ -8,10 +8,11 @@ pub mod fs;
 mod storage;
 
 pub use atomic::{
-    AtomicFailure, AtomicFailureKind, AtomicStage, BaselineError, Cancellation, ExistingTarget,
-    ExistingTargetKind, InvalidInput, IoBudget, PreparedAtomic, PreparedReplacement,
-    ReplacementCleanup, ReplacementDurability, ReplacementReceipt, Written, prepare_atomic,
-    prepare_checked_replace,
+    AtomicFailure, AtomicFailureKind, AtomicStage, BaselineError, Cancellation, ExclusiveMoveError,
+    ExclusiveMoveOutcome, ExistingTarget, ExistingTargetKind, InvalidInput, IoBudget,
+    MoveObservation, PreparedAtomic, PreparedReplacement, PublishedMove, ReplacementCleanup,
+    ReplacementDurability, ReplacementReceipt, UnverifiedMove, Written, prepare_atomic,
+    prepare_checked_replace, publish_exclusive_move,
 };
 pub use baseline::SourceBaseline;
 pub use decode::{DecodeError, DecodedSource, LineEnding, StorageMetadata, decode};

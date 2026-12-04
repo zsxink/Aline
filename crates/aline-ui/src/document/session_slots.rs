@@ -371,7 +371,9 @@ mod tests {
             .write(true)
             .open(target)?
             .set_times(FileTimes::new().set_modified(before))?;
-        assert_eq!(fs::metadata(target)?.modified()?, before);
+        if fs::metadata(target)?.modified()? != before {
+            return Err("修改时间未保持不变".into());
+        }
         Ok(())
     }
 

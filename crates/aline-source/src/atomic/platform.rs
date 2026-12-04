@@ -12,7 +12,9 @@ use super::{AtomicFailureKind, File};
 mod macos;
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{cleanup_staging, open_staging, publish_existing, transfer_access_state};
+pub(crate) use macos::{
+    cleanup_staging, open_staging, publish_existing, rename_exclusive, transfer_access_state,
+};
 
 /// 独占创建 staging 的失败；区分 staging 是否已由本操作创建。
 ///

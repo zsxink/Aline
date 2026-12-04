@@ -24,9 +24,14 @@ use crate::decode::{DecodeError, decode};
 use crate::encode::EncodedBytes;
 use crate::storage::{BaselineId, DiskVersion, StorageBudget, StorageError, StorageSnapshot};
 
+mod move_publish;
 mod platform;
 mod replace;
 
+pub use move_publish::{
+    ExclusiveMoveError, ExclusiveMoveOutcome, MoveObservation, PublishedMove, UnverifiedMove,
+    publish_exclusive_move,
+};
 pub use replace::{
     ExistingTarget, PreparedReplacement, ReplacementCleanup, ReplacementDurability,
     ReplacementReceipt, prepare_checked_replace,
