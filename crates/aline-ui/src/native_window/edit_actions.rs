@@ -7,9 +7,7 @@ use aline_markdown::Parsed;
 use gpui::{App, ClipboardEntry, ClipboardItem, Context, ImageFormat, Window};
 
 use super::readonly_layout::{LayoutError, ReaderIndex};
-use super::{
-    NativeDocumentWindow, NativeOpenCoordinator, ReaderSurface, content_metrics, layout_error_key,
-};
+use super::{NativeDocumentWindow, NativeOpenCoordinator, ReaderSurface, layout_error_key};
 use crate::body_image::{BodyImageError, read_image_bytes};
 use crate::document::{ImageInsertError, MAX_RESOURCE_BYTES};
 use crate::media::{
@@ -179,6 +177,7 @@ impl NativeDocumentWindow {
                 self.source_input_site = None;
                 self.visual_input_restore = None;
                 self.update_menu(cx);
+                let metrics = self.reader_metrics(window);
                 if let Some(document) = self.state.session().and_then(|session| session.document())
                 {
                     if let Some(evidence) = &self.evidence {
@@ -189,13 +188,7 @@ impl NativeDocumentWindow {
                     if !document.is_parse_current() {
                         self.refresh_after_edit(window, cx);
                     } else if let Some(reader) = &mut self.reader {
-                        let width = f32::from(window.viewport_size().width);
-                        match reader.prepare(
-                            document,
-                            window,
-                            content_metrics(width, width),
-                            &self.appearance,
-                        ) {
+                        match reader.prepare(document, window, metrics, &self.appearance) {
                             Ok(reset) => {
                                 if reset {
                                     reader.schedule_height_hint(window, cx);

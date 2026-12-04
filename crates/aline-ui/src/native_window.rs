@@ -42,6 +42,7 @@ mod theme_assets;
 mod theme_host;
 mod theme_style;
 mod tokens;
+mod workspace_sidebar;
 
 /// 原生窗口同源协调器的无窗口回归；真实 chooser/菜单/焦点另作 macOS 实验。
 #[cfg(test)]
@@ -121,6 +122,10 @@ gpui::actions!(
         NextTab,
         PreviousTab,
         OpenDocument,
+        OpenFolder,
+        ToggleSidebar,
+        ShowFilesView,
+        ShowOutlineView,
         Quit,
         SaveDocument,
         SaveAs,
@@ -3150,6 +3155,7 @@ pub(super) struct NativeWindowCopy {
     close: SharedString,
     file_menu: SharedString,
     edit_menu: SharedString,
+    view_menu: SharedString,
     find_action: SharedString,
     edit_actions: [SharedString; 7],
     markdown_commands: markdown_commands::MarkdownCommandCopy,
@@ -3178,6 +3184,7 @@ pub(super) struct NativeWindowCopy {
     recovery_discard_cancel: SharedString,
     recovery_unnamed: SharedString,
     content: ContentCopy,
+    sidebar: workspace_sidebar::SidebarCopy,
     insert: insert_dialog::InsertCopy,
     errors: BTreeMap<&'static str, SharedString>,
 }
@@ -3362,6 +3369,7 @@ impl NativeWindowCopy {
             close: text("action.close_document")?,
             file_menu: text("menu.file")?,
             edit_menu: text("menu.edit")?,
+            view_menu: text("menu.view")?,
             markdown_commands: markdown_commands::MarkdownCommandCopy::new(&translator)?,
             find_action: text("action.find")?,
             edit_actions: [
@@ -3416,6 +3424,7 @@ impl NativeWindowCopy {
                     text("content.alert.caution")?,
                 ],
             ),
+            sidebar: workspace_sidebar::SidebarCopy::new(&translator)?,
             insert: insert_dialog::InsertCopy::new(&translator)?,
             errors,
             translator: Rc::new(translator),
@@ -3479,7 +3488,7 @@ impl NativeWindowCopy {
     fn install_menu(
         &self,
         cx: &App,
-        can_close: bool,
+        (can_close, can_view): (bool, bool),
         (can_edit, can_edit_table): (bool, bool),
         (can_save_as, can_cancel_save): (bool, bool),
         exits: ConflictExits,
@@ -3512,6 +3521,7 @@ impl NativeWindowCopy {
                 MenuItem::action(self.new_document.clone(), NewDocument),
                 MenuItem::action(self.new_tab.clone(), NewTab),
                 MenuItem::action(self.open.clone(), OpenDocument),
+                MenuItem::action(self.sidebar.open_folder.clone(), OpenFolder),
                 MenuItem::action(self.save.clone(), SaveDocument).disabled(!can_edit),
                 MenuItem::action(self.save_as.clone(), SaveAs).disabled(!can_save_as),
                 MenuItem::action(self.close.clone(), CloseDocument).disabled(!can_close),
@@ -3555,6 +3565,14 @@ impl NativeWindowCopy {
                 can_edit,
                 can_edit_table,
             )),
+            Menu::new(self.view_menu.clone()).items([
+                MenuItem::action(self.visual_view.clone(), VisualView).disabled(!can_view),
+                MenuItem::action(self.source_view.clone(), SourceView).disabled(!can_view),
+                MenuItem::separator(),
+                MenuItem::action(self.sidebar.toggle.clone(), ToggleSidebar),
+                MenuItem::action(self.sidebar.files_view.clone(), ShowFilesView),
+                MenuItem::action(self.sidebar.outline_view.clone(), ShowOutlineView),
+            ]),
         ];
         cx.set_menus(
             menus
@@ -3811,6 +3829,8 @@ struct NativeDocumentWindow {
     last_active_tab: Option<TabId>,
     /// 标签列表面板是否打开。
     tab_list_open: bool,
+    /// 文件/大纲侧栏：偏好、树、扫描队列、揭示与拖宽锚点。
+    sidebar: workspace_sidebar::WorkspaceSidebar,
 }
 
 impl NativeDocumentWindow {
@@ -3835,6 +3855,20 @@ impl NativeDocumentWindow {
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        // 文件区悬停由渲染层处理；键盘焦点进入/离开整棵子树由焦点订阅驱动树头显隐。
+        let sidebar_focus = cx.focus_handle();
+        let sidebar_subscriptions = vec![
+            cx.on_focus_in(&sidebar_focus, window, |this, _, cx| {
+                this.sidebar.set_focus_inside(true, cx);
+            }),
+            cx.on_focus_out(
+                &sidebar_focus,
+                window,
+                |this, _event: gpui::FocusOutEvent, _, cx| {
+                    this.sidebar.set_focus_inside(false, cx);
+                },
+            ),
+        ];
         cx.on_release(|this, cx| {
             // 后台完成不会再送达本窗：先归还应用级恢复认领。
             this.release_recovery_claims(cx);
@@ -3960,6 +3994,7 @@ impl NativeDocumentWindow {
             tab_scroll: ScrollHandle::new(),
             last_active_tab: None,
             tab_list_open: false,
+            sidebar: workspace_sidebar::WorkspaceSidebar::new(sidebar_focus, sidebar_subscriptions),
         };
         if state.probe.is_some() {
             cx.spawn_in(window, async move |weak, cx| {
@@ -4312,8 +4347,7 @@ impl NativeDocumentWindow {
             cx.notify();
             return;
         };
-        let viewport_width = f32::from(window.viewport_size().width);
-        let metrics = content_metrics(viewport_width, viewport_width);
+        let metrics = self.reader_metrics(window);
         let prepared = self
             .state
             .session()
@@ -4394,12 +4428,11 @@ impl NativeDocumentWindow {
                 let mut layout_timing = StageTiming::default();
                 let mut adopt_started = None;
                 let unsettled_input = this.has_unsettled_input();
+                let metrics = this.reader_metrics(window);
                 let (next, prepared) =
                     this.state
                         .read_finished(completion, unsettled_input, |document| {
                             let generation = generation.ok_or(LayoutError::GenerationExhausted)?;
-                            let viewport_width = f32::from(window.viewport_size().width);
-                            let metrics = content_metrics(viewport_width, viewport_width);
                             let layout_started = StageTimer::start();
                             let result = ReaderSurface::new(
                                 document,
@@ -4924,7 +4957,8 @@ impl NativeDocumentWindow {
     /// 预览视口：窗口逻辑尺寸减去工具栏与状态栏。
     fn current_preview_viewport(&self, window: &Window) -> PreviewViewport {
         let size = window.viewport_size();
-        let (width, height) = preview_viewport(f32::from(size.width), f32::from(size.height));
+        let area_width = self.content_area_width(f32::from(size.width));
+        let (width, height) = preview_viewport(area_width, f32::from(size.height));
         PreviewViewport::new(width, height)
     }
 
@@ -6433,11 +6467,10 @@ impl NativeDocumentWindow {
         let generation = self.next_reader_generation.checked_add(1);
         let mut layout_timing = StageTiming::default();
         let mut adopt_started = None;
+        let metrics = self.reader_metrics(window);
         let result = self.state.session_mut().map(|session| {
             session.open_recovered_with(restored, |candidate| {
                 let generation = generation.ok_or(LayoutError::GenerationExhausted)?;
-                let viewport_width = f32::from(window.viewport_size().width);
-                let metrics = content_metrics(viewport_width, viewport_width);
                 let layout_started = StageTimer::start();
                 let result = ReaderSurface::new(
                     candidate,
@@ -6633,10 +6666,7 @@ impl NativeDocumentWindow {
             }
             None => eprintln!("m1-font-invalidate not activated"),
         }
-        let metrics = content_metrics(
-            f32::from(window.viewport_size().width),
-            f32::from(window.viewport_size().width),
-        );
+        let metrics = self.reader_metrics(window);
         let mut reset = false;
         let mut error = None;
         if let (Some(reader), Some(document)) = (
@@ -7255,15 +7285,21 @@ impl NativeDocumentWindow {
         let table = editable && self.has_table_menu_target();
         self.copy.install_menu(
             cx,
-            self.state
-                .session()
-                .and_then(|session| session.document())
-                .is_some()
-                || self
-                    .state
+            (
+                self.state
                     .session()
-                    .is_some_and(ReadonlySession::is_loading)
-                || self.active_image_tab().is_some(),
+                    .and_then(|session| session.document())
+                    .is_some()
+                    || self
+                        .state
+                        .session()
+                        .is_some_and(ReadonlySession::is_loading)
+                    || self.active_image_tab().is_some(),
+                self.state
+                    .session()
+                    .and_then(|session| session.document())
+                    .is_some(),
+            ),
             (editable, table),
             (
                 self.state.save_as_enabled(),
@@ -7591,6 +7627,7 @@ impl Render for NativeDocumentWindow {
         self.adopt_published_settings(window, cx);
         self.synchronize_appearance(window, cx);
         self.check_diagram_output();
+        self.sync_sidebar_active_document(window, cx);
         let colors = self.appearance.field_colors();
         if let Some((panel, _)) = &self.find_panel {
             panel.update(cx, |panel, cx| panel.set_colors(colors, cx));
@@ -7619,7 +7656,7 @@ impl Render for NativeDocumentWindow {
         let asset_context = self.current_asset_context();
         self.asset_preview.synchronize(asset_context, cx);
         let viewport_width = f32::from(window.viewport_size().width);
-        let metrics = content_metrics(viewport_width, viewport_width);
+        let metrics = self.reader_metrics(window);
         // 预览占据整块内容区：每帧按当前窗口重算视口，适应模式随之收敛。
         let active_image = self.active_image_tab();
         let preview_active = active_image.is_some();
@@ -7890,11 +7927,13 @@ impl Render for NativeDocumentWindow {
         };
         let toolbar = if preview_active {
             shell::toolbar_row(&self.appearance)
+                .child(self.sidebar_toggle_button(cx))
                 .child(shell::brand(self.brand.clone(), self.copy.title.clone()))
                 .child(self.render_preview_controls(cx))
                 .child(self.preferences_button(cx))
         } else {
             shell::toolbar_row(&self.appearance)
+                .child(self.sidebar_toggle_button(cx))
                 .child(shell::brand(self.brand.clone(), self.copy.title.clone()))
                 .children(mode.map(|mode| {
                     div()
@@ -7970,7 +8009,11 @@ impl Render for NativeDocumentWindow {
                 }))
         };
         let status = status.child(self.render_quick_appearance(cx));
-        let content = shell::content_row().child(
+        let sidebar = self
+            .sidebar
+            .visible()
+            .then(|| self.render_sidebar(viewport_width, cx));
+        let content = shell::content_row().children(sidebar).child(
             div()
                 .flex_1()
                 .min_w_0()
@@ -8008,6 +8051,10 @@ impl Render for NativeDocumentWindow {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::document_key))
             .on_action(cx.listener(Self::new_document))
+            .on_action(cx.listener(Self::open_workspace_folder))
+            .on_action(cx.listener(Self::toggle_sidebar))
+            .on_action(cx.listener(Self::show_files_view))
+            .on_action(cx.listener(Self::show_outline_view))
             .on_action(cx.listener(Self::new_window))
             .on_action(cx.listener(Self::new_tab))
             .on_action(cx.listener(Self::next_tab))
@@ -8085,6 +8132,9 @@ impl Render for NativeDocumentWindow {
             .on_action(cx.listener(|this, _: &Redo, window, cx| {
                 this.dispatch_edit(EditAction::Redo, window, cx)
             }))
+            .on_drag_move::<workspace_sidebar::SidebarResize>(
+                cx.listener(Self::resize_sidebar_drag),
+            )
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.drop_images(paths.paths(), window, cx)
             }))

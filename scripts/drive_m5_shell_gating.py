@@ -16,7 +16,8 @@
    关于）仍可用；Escape 关闭后全部恢复；
 7. 在图片标签上：工具栏不显示模式与导出组；查找、导出、格式化、保存
    都给出明确说明，不作用于已在后台打开的 Markdown 文档；
-8. 侧栏等未实现分组不出现在工具栏或无障碍树里；
+8. 工具栏最左的侧栏开关存在并标出展开态；点按后侧栏的视图页签与底部
+   打开文件夹入口消失，再点恢复；
 9. 双语 catalog 检查脚本通过（键与占位符）。
 
 事实取自真实窗口的无障碍节点（角色、名称、启用状态、选中态、几何帧）、
@@ -340,38 +341,59 @@ def main():
                "导出 PDF…" not in labels,
                "收起后按钮：" + json.dumps(labels, ensure_ascii=False))
 
-        # 5. 工具栏名称与相邻关系（原型：可视化、源码、正文导出、设置自左
-        # 向右；标签栏在工具栏下方）。AXButton 不暴露选中态，选中底色只
-        # 进截图，不作机器断言。
+        # 5. 工具栏名称与相邻关系（原型：侧栏开关在最左，可视化、源码、
+        # 正文导出、设置自左向右；标签栏在工具栏下方）。AXButton 不暴露
+        # 选中态，选中底色只进截图，不作机器断言。
         state = driver.elements(main_id, "读取工具栏几何")
         by_label = {element.get("label"): element for element in driver.buttons(state)}
+        toggle = by_label.get("切换侧栏")
         order = [by_label.get(label) for label in ("可视化", "源码", "正文导出", "设置")]
-        write_json(evidence / "toolbar-order.json", order)
+        write_json(evidence / "toolbar-order.json",
+                   {"toggle": toggle, "order": order})
         xs = [element["frame"]["x"] for element in order if element]
         ys = [element["frame"]["y"] for element in order if element]
         new_tab = by_label.get("新建标签")
         record("toolbar_names_order_and_adjacency_follow_the_prototype",
                len(order) == 4 and all(order) and xs == sorted(xs)
                and max(ys) - min(ys) <= 4.0
+               and toggle is not None
+               and toggle["frame"]["x"] < xs[0]
+               and abs(toggle["frame"]["y"] - ys[0]) <= 4.0
                and new_tab is not None
                and max(ys) + max(element["frame"]["h"] for element in order)
                <= new_tab["frame"]["y"],
                "工具栏顺序：" + json.dumps(
-                   {"x": xs, "y": ys,
+                   {"toggle_x": None if toggle is None else toggle["frame"]["x"],
+                    "x": xs, "y": ys,
                     "tab_bar_y": None if new_tab is None else new_tab["frame"]["y"]},
                    ensure_ascii=False))
 
-        # 6. 侧栏等未实现分组不出现。
-        state = driver.cua.json("get_window_state", {
-            "pid": process.pid, "window_id": main_id, "session": SESSION,
-            "query": "侧栏|大纲|文件树|资源管理器", "tree_format": "elements",
-            "include_screenshot": False, "max_elements": 300,
-        }, "查询未实现分组")
-        leftovers = [element.get("label") for element in state.get("elements") or []
-                     if any(word in (element.get("label") or "")
-                            for word in ("侧栏", "大纲", "文件树", "资源管理器"))]
-        record("unimplemented_toolbar_groups_stay_absent", not leftovers,
-               "匹配项：" + json.dumps(leftovers, ensure_ascii=False))
+        # 6. 侧栏开关：工具栏最左为「切换侧栏」，初始展开；点按后侧栏的
+        #    视图页签与底部打开文件夹入口消失，再点恢复。
+        state = driver.elements(main_id, "读取侧栏开关")
+        toggle = next((element for element in driver.buttons(state)
+                       if element.get("label") == "切换侧栏"), None)
+        write_json(evidence / "sidebar-toggle.json", toggle)
+        record("sidebar_toggle_is_present_and_expanded",
+               toggle is not None and toggle.get("expanded") is not False,
+               "侧栏开关：" + json.dumps(toggle, ensure_ascii=False))
+
+        driver.click_token(main_id, toggle["element_token"], "点按侧栏开关收起")
+        state = driver.elements(main_id, "读取收起后的侧栏")
+        labels = [element.get("label") or "" for element in state.get("elements") or []]
+        record("sidebar_toggle_hides_sidebar",
+               "文件视图" not in labels and "打开文件夹…" not in labels,
+               "收起后标签：" + json.dumps(labels, ensure_ascii=False))
+
+        state = driver.elements(main_id, "重新读取侧栏开关")
+        toggle = next((element for element in driver.buttons(state)
+                       if element.get("label") == "切换侧栏"), None)
+        driver.click_token(main_id, toggle["element_token"], "点按侧栏开关展开")
+        state = driver.elements(main_id, "读取展开后的侧栏")
+        labels = [element.get("label") or "" for element in state.get("elements") or []]
+        record("sidebar_toggle_restores_sidebar",
+               "文件视图" in labels and "打开文件夹…" in labels,
+               "恢复后标签：" + json.dumps(labels, ensure_ascii=False))
 
         # 7. 设置页：文档命令禁用，设置页条目可用；关闭后恢复。
         driver.focus_window(main_id)

@@ -1074,7 +1074,7 @@ impl ReaderSurface {
             .map(|pending| pending.request);
         request.is_some_and(|request| self.restores.borrow_mut().cancel(&request))
     }
-    fn navigation_target(
+    pub(super) fn navigation_target(
         &self,
         document: &mut ReadonlyDocument,
         offset: usize,

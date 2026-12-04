@@ -402,6 +402,36 @@ fn toc_entries(parsed: &Parsed) -> (Vec<TocEntry>, bool) {
     (output, truncated)
 }
 
+/// 大纲条目：文档中的标题按源码顺序列出，标题文字经映射层取自绘制文字。
+///
+/// 返回 `(条目, 是否截断)`；与目录不同，大纲不依赖 `[TOC]` 段落，重复标题
+/// 按各自源码范围分别列出。
+pub(super) fn outline_entries(parsed: &Parsed) -> (Vec<TocEntry>, bool) {
+    let navigation = parsed.navigation();
+    let mut output = Vec::new();
+    let mut truncated = false;
+    for entry in navigation.entries() {
+        if entry.kind() != NavigationKind::Heading {
+            continue;
+        }
+        if output.len() >= MAX_TOC_ENTRIES {
+            truncated = true;
+            break;
+        }
+        let Some(level) = entry.heading_level() else {
+            continue;
+        };
+        let source = entry.source();
+        let title = drawn_title(parsed, source).unwrap_or_default();
+        output.push(TocEntry {
+            source: source.byte_range(),
+            title,
+            level,
+        });
+    }
+    (output, truncated)
+}
+
 /// 用映射层把标题来源端点转换为绘制端点，不手算标记宽度。
 fn drawn_title(parsed: &Parsed, target: &SrcRange) -> Option<String> {
     let snapshot = parsed.snapshot();
@@ -1514,6 +1544,50 @@ mod tests {
             toc.iter().map(|entry| entry.level).collect::<Vec<_>>(),
             [1, 2, 3]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn outline_entries_list_headings_with_levels_and_titles() -> Result<(), Box<dyn Error>> {
+        let parsed = parsed("# 一\n\n正文\n\n### 三\n")?;
+        let (entries, truncated) = super::outline_entries(&parsed);
+        assert!(!truncated);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.title.as_str())
+                .collect::<Vec<_>>(),
+            ["一", "三"]
+        );
+        assert_eq!(
+            entries.iter().map(|entry| entry.level).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.source.start)
+                .collect::<Vec<_>>(),
+            [0, 15]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn outline_entries_empty_without_headings() -> Result<(), Box<dyn Error>> {
+        let parsed = parsed("正文\n\n[TOC]\n")?;
+        let (entries, truncated) = super::outline_entries(&parsed);
+        assert!(entries.is_empty());
+        assert!(!truncated);
+        Ok(())
+    }
+
+    #[test]
+    fn outline_entries_keep_duplicate_titles_at_distinct_sources() -> Result<(), Box<dyn Error>> {
+        let parsed = parsed("# 同名\n\n## 同名\n")?;
+        let (entries, _) = super::outline_entries(&parsed);
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[0].source, entries[1].source);
         Ok(())
     }
 

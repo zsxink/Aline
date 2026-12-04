@@ -303,9 +303,19 @@ impl WorkspaceTree {
         self.expanded.retain(|path| path != directory);
     }
 
+    /// 目录是否处于展开状态。
+    pub fn is_expanded(&self, directory: &Path) -> bool {
+        self.expanded.iter().any(|path| path == directory)
+    }
+
     /// 是否有目录处于展开状态。
     pub fn any_expanded(&self) -> bool {
         !self.expanded.is_empty()
+    }
+
+    /// 当前展开的目录快照；刷新按此逐个重扫，保持已展开层级的内容最新。
+    pub fn expanded_directories(&self) -> Vec<PathBuf> {
+        self.expanded.clone()
     }
 
     /// 树头批量按钮的当前动作：有展开项时收起，否则展开。
@@ -616,6 +626,41 @@ mod tests {
         assert_eq!(tree.bulk_action(), BulkAction::Collapse);
         tree.collapse(Path::new("/root/sub"));
         assert_eq!(tree.bulk_action(), BulkAction::Expand);
+        Ok(())
+    }
+
+    #[test]
+    fn is_expanded_tracks_each_directory_independently() -> Result<(), Box<dyn Error>> {
+        let mut tree = loaded_tree(vec![
+            entry("/root/alpha", TreeEntryKind::Directory)?,
+            entry("/root/beta", TreeEntryKind::Directory)?,
+        ])?;
+        assert!(!tree.is_expanded(Path::new("/root/alpha")));
+        assert!(tree.expand(Path::new("/root/alpha")).is_some());
+        assert!(tree.is_expanded(Path::new("/root/alpha")));
+        assert!(!tree.is_expanded(Path::new("/root/beta")));
+        tree.collapse(Path::new("/root/alpha"));
+        assert!(!tree.is_expanded(Path::new("/root/alpha")));
+        Ok(())
+    }
+
+    #[test]
+    fn expanded_directories_lists_each_open_directory() -> Result<(), Box<dyn Error>> {
+        let mut tree = loaded_tree(vec![
+            entry("/root/alpha", TreeEntryKind::Directory)?,
+            entry("/root/beta", TreeEntryKind::Directory)?,
+        ])?;
+        assert!(tree.expanded_directories().is_empty());
+        assert!(tree.expand(Path::new("/root/alpha")).is_some());
+        assert!(tree.expand(Path::new("/root/beta")).is_some());
+        assert_eq!(
+            tree.expanded_directories(),
+            [PathBuf::from("/root/alpha"), PathBuf::from("/root/beta")]
+        );
+        tree.collapse(Path::new("/root/alpha"));
+        assert_eq!(tree.expanded_directories(), [PathBuf::from("/root/beta")]);
+        tree.collapse_all();
+        assert!(tree.expanded_directories().is_empty());
         Ok(())
     }
 
