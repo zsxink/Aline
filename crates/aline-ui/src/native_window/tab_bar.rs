@@ -12,6 +12,7 @@ use gpui::{Context, Div, MouseButton, Role, SharedString, Window, div, prelude::
 
 use super::geometry::{TAB_BAR_HEIGHT, TOOLBAR_HEIGHT};
 use super::{NativeDocumentWindow, TabView, tokens};
+use crate::close_flow::CloseScope;
 use crate::tab_strip::{TabLabel, TabLabelInput, label_tabs};
 
 /// 未保存标识：符号本身不随语言变化，因此不进入翻译目录。
@@ -477,26 +478,15 @@ impl NativeDocumentWindow {
         cx.notify();
     }
 
-    /// 关闭控件只关闭自己的标签；活动标签走结算流程，未激活标签走预检。
+    /// 关闭控件只关闭命中标签；当前/未激活统一交给关闭序列，不激活目标。
     fn close_tab_from_strip(
         &mut self,
         id: crate::document::TabId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.state.active_tab() == Some(id) {
-            // 预览优先于文档：关闭活动标签沿用 Cmd+W 的既有顺序。
-            self.close_document(&super::CloseDocument, window, cx);
-            return;
-        }
-        if self.state.close_inactive_tab(id) {
-            self.tab_list_open = false;
-            self.image_tabs.remove(id);
-            self.remove_image_runtime(id);
-        }
-        self.drain_retired(cx);
-        self.update_menu(cx);
-        cx.notify();
+        self.tab_list_open = false;
+        self.start_close_flow(CloseScope::Current, Some(id), window, cx);
     }
 
     /// 新建与列表共用的标签动作入口；列表已脱离，注意同步开合。
@@ -516,38 +506,13 @@ impl NativeDocumentWindow {
         true
     }
 
-    /// 全部关闭：先做不落盘的预检，任一标签不可直接关闭就整体不动。
+    /// 全部关闭：交给关闭序列按标签顺序逐项处理；脏文档逐项询问。
     fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.tab_count() == 0 {
             cx.notify();
             return;
         }
-        if let Some(key) = self.state.close_all_blocker() {
-            self.state.feedback = Some(key);
-            cx.notify();
-            return;
-        }
         self.tab_list_open = false;
-        while let Some(active) = self.state.active_tab() {
-            if self.state.tab_kind(active) == Some(crate::window_tabs::TabKind::Image) {
-                // 图片标签没有会话，直接移除即可。
-                if !self.state.close_tab(active) {
-                    break;
-                }
-                continue;
-            }
-            if !self.close_with_evidence(cx) {
-                break;
-            }
-            let _ = self.state.close_tab(active);
-        }
-        let state = &self.state;
-        self.image_tabs.retain(|tab| state.has_tab(tab));
-        self.image_runtime
-            .retain(|runtime| state.has_tab(runtime.tab));
-        self.show_active_tab(window, cx);
-        self.reschedule_sessions(window, cx);
-        self.update_menu(cx);
-        cx.notify();
+        self.start_close_flow(CloseScope::All, None, window, cx);
     }
 }

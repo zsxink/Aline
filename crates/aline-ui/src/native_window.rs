@@ -5,6 +5,7 @@
 
 mod asset_preview;
 mod body_image_cache;
+mod close_prompt;
 mod code_controls;
 mod code_highlight;
 mod code_palette;
@@ -62,6 +63,10 @@ use recovery_runtime::{RecoveryRuntime, production_recovery};
 use crate::application::recovery_owner::{RecoveryGlobal, RecoveryScanSettle};
 use crate::application::settings_owner::SettingsGlobal;
 use crate::application::window_identity::WindowIdentity;
+use crate::close_flow::{
+    CloseChoice, CloseFinished, CloseFlow, CloseScope, CloseStep, CloseStopped, CloseTab,
+    CloseTabKind, SaveOutcome, StopReason,
+};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -75,22 +80,22 @@ use aline_markdown::{DiagnosticKind, ParseBudget, ParseConfig, Parsed};
 use aline_plugin::CapabilityId;
 use aline_source::StorageBudget;
 use gpui::{
-    App, Bounds, Context, Entity, ExternalPaths, FocusHandle, Image, KeyBinding, Menu, MenuItem,
-    MouseButton, ObjectFit, PathPromptOptions, Role, ScrollHandle, SharedString, Subscription,
-    Task, Window, WindowAppearance, WindowBounds, WindowOptions, div, img, prelude::*, px, rgb,
-    rgba, size,
+    App, Bounds, Context, Entity, ExternalPaths, FocusHandle, Global, Image, KeyBinding, Menu,
+    MenuItem, MouseButton, ObjectFit, PathPromptOptions, Role, ScrollHandle, SharedString,
+    Subscription, Task, Window, WindowAppearance, WindowBounds, WindowHandle, WindowOptions, div,
+    img, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::document::{
-    AssociationCommand, AssociationOutcome, AssociationStep, AutosaveAction, DocumentStatistics,
-    ExternalApplyResult, ExternalCheckCommand, ExternalCheckCompletion, ExternalCheckIntent,
-    ExternalCheckJob, ExternalCheckRejection, ExternalConflictView, ExternalDiskState,
-    MarkdownSessions, PreparedRecovery, RecoveryAction, RecoveryCloseJob, RecoveryConfig,
-    RecoveryConfigError, RecoveryDocumentId, RecoveryPrepareJob, RecoveryPublishJob,
-    RecoveryRestoreCompletion, RecoveryRestoreJob, RecoveryScan, RecoverySettlement, RecoveryStart,
-    RecoveryStore, ResourceCleanupJob, ResourceMigrationJob, RestoredRecovery, SaveCommand,
-    SaveJob, SaveRejection, SaveResult, SaveTargetCommand, SessionOwner, StageTimer, StageTiming,
-    TabId, TempRoot, WindowId, WriteCompletion, WriteKind,
+    AssociationCommand, AssociationOutcome, AssociationStep, AutosaveAction, CloseStatus,
+    DocumentStatistics, ExternalApplyResult, ExternalCheckCommand, ExternalCheckCompletion,
+    ExternalCheckIntent, ExternalCheckJob, ExternalCheckRejection, ExternalConflictView,
+    ExternalDiskState, MarkdownSessions, PreparedRecovery, RecoveryAction, RecoveryCloseJob,
+    RecoveryConfig, RecoveryConfigError, RecoveryDocumentId, RecoveryPrepareJob,
+    RecoveryPublishJob, RecoveryRestoreCompletion, RecoveryRestoreJob, RecoveryScan,
+    RecoverySettlement, RecoveryStart, RecoveryStore, ResourceCleanupJob, ResourceMigrationJob,
+    RestoredRecovery, SaveCommand, SaveJob, SaveRejection, SaveResult, SaveTargetCommand,
+    SessionOwner, StageTimer, StageTiming, TabId, TempRoot, WindowId, WriteCompletion, WriteKind,
 };
 use crate::fonts::{FontEnvironment, FontStatus};
 use crate::image_preview::{
@@ -103,7 +108,7 @@ use crate::{
     DocLimits, DocumentId, EditorMode, ModeSwitchOutcome, OpenDisposition, OpenError,
     OpenRequestId, ParseRefreshJob, PluginGate, PublicationKind, PublicationOutcome,
     ReadonlyDocument, ReadonlyOpenCompletion, ReadonlyOpenJob, ReadonlyOpenLimits, ReadonlySession,
-    WaitHandle,
+    TabCondition, WaitHandle,
 };
 
 gpui::actions!(
@@ -115,6 +120,7 @@ gpui::actions!(
         NextTab,
         PreviousTab,
         OpenDocument,
+        Quit,
         SaveDocument,
         SaveAs,
         CancelSaveWait,
@@ -123,6 +129,8 @@ gpui::actions!(
         RetryExternalCheck,
         DismissConflict,
         CloseDocument,
+        CloseOtherTabs,
+        CloseAllTabs,
         FocusNext,
         FocusPrevious,
         VisualView,
@@ -156,6 +164,119 @@ gpui::actions!(
         CycleAppAppearance
     ]
 );
+
+/// 退出序列中的窗口状态：只有可开始的窗口会被推进。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum QuitWindowState {
+    /// 窗口还有标签，开始其退出关闭流程。
+    Ready,
+    /// 窗口没有标签，无需询问。
+    Empty,
+    /// 窗口已由其他关闭范围结算。
+    Closed,
+    /// 窗口正推进另一条关闭序列；退出必须让路，不能跳过。
+    Busy,
+}
+
+/// 退出序列的下一步。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum QuitStep {
+    /// 开始该索引窗口的退出关闭流程；完成后再次推进。
+    Start(usize),
+    /// 所有窗口处理完毕，请求平台退出。
+    Quit,
+    /// 有窗口仍在其他关闭序列中，取消本次退出。
+    Cancel,
+}
+
+/// 按窗口顺序推进退出：空窗与已结算窗口跳过，忙窗取消，全部处理完才退出。
+#[derive(Debug)]
+pub(super) struct QuitSequence {
+    states: Vec<QuitWindowState>,
+    next: usize,
+}
+
+impl QuitSequence {
+    pub(super) fn new(states: Vec<QuitWindowState>) -> Self {
+        Self { states, next: 0 }
+    }
+
+    pub(super) fn advance(&mut self) -> QuitStep {
+        while let Some(state) = self.states.get(self.next) {
+            match state {
+                QuitWindowState::Ready => {
+                    let index = self.next;
+                    self.next += 1;
+                    return QuitStep::Start(index);
+                }
+                QuitWindowState::Empty | QuitWindowState::Closed => self.next += 1,
+                QuitWindowState::Busy => return QuitStep::Cancel,
+            }
+        }
+        QuitStep::Quit
+    }
+}
+
+/// 一次应用级退出的窗口清单与推进状态；全局唯一。
+struct QuitRun {
+    sequence: QuitSequence,
+    /// 与序列状态一一对应；非文档窗口没有句柄，也无需询问。
+    handles: Vec<Option<WindowHandle<NativeDocumentWindow>>>,
+}
+
+impl Global for QuitRun {}
+
+/// 单个窗口启动退出关闭流程的结果。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QuitStart {
+    /// 退出关闭流程已开始；完成后再次推进序列。
+    Started,
+    /// 窗口已结算或没有标签，无需询问。
+    Skipped,
+    /// 窗口正推进另一条关闭序列，退出必须让路。
+    Busy,
+}
+
+/// 推进应用级退出：开始下一个窗口的退出关闭流程，全部完成后请求平台退出。
+///
+/// 由退出动作与各窗口关闭序列完成后的延迟回调驱动；全局被取消后不再动作。
+fn advance_quit_run(cx: &mut App) {
+    loop {
+        if !cx.has_global::<QuitRun>() {
+            return;
+        }
+        let mut run = cx.remove_global::<QuitRun>();
+        match run.sequence.advance() {
+            QuitStep::Start(index) => {
+                let handle = run.handles.get(index).copied().flatten();
+                cx.set_global(run);
+                let Some(handle) = handle else {
+                    // 状态为可开始时必然有句柄；缺句柄只可能是窗口已不存在。
+                    continue;
+                };
+                let started = handle.update(cx, |this, window, cx| {
+                    this.start_quit_close_flow(window, cx)
+                });
+                match started {
+                    Ok(QuitStart::Started) => return,
+                    Ok(QuitStart::Skipped) | Err(_) => continue,
+                    Ok(QuitStart::Busy) => {
+                        // 快照之后窗口又开始了别的关闭序列：退出让路。
+                        if cx.has_global::<QuitRun>() {
+                            cx.remove_global::<QuitRun>();
+                        }
+                        return;
+                    }
+                }
+            }
+            QuitStep::Quit => {
+                cx.quit();
+                return;
+            }
+            QuitStep::Cancel => return,
+        }
+    }
+}
 
 /// M1 不随包分发字体；V-04 取得授权夹具后再在此登记（字族, 静态 TTF/OTF 字节）。
 const BUNDLED_FONTS: &[(&str, &[u8])] = &[];
@@ -344,12 +465,188 @@ pub(super) struct NativeOpenCoordinator {
     /// 生产恢复存储与临时根；仅在配置成功时存在。
     recovery_store: Option<RecoveryStore>,
     recovery_temp_root: Option<TempRoot>,
+    /// 窗口级恢复配置；新建标签的会话必须继承，否则该标签的文档永不产生恢复副本。
+    recovery_config: Option<RecoveryConfig>,
     /// 生效的大文档阈值（字节）；由设置发布方写入，影响后续打开的初始视图。
     large_document_source_threshold: usize,
     /// 非活动标签关闭后待退役的恢复谱系；由 `take_retired` 与活动会话一并交出。
     retired_closed_recoveries: Vec<RecoveryCloseJob>,
     /// 非活动标签关闭后待清理的资源目录。
     retired_closed_cleanups: Vec<ResourceCleanupJob>,
+    /// 正在进行的关闭序列；同一时刻至多一个。
+    close_flow: Option<CloseFlowHost>,
+}
+
+/// 一次关闭序列的宿主状态：状态机、当前询问与挂起的保存步骤。
+struct CloseFlowHost {
+    flow: CloseFlow,
+    prompt: Option<ClosePromptInfo>,
+    pending_save: Option<CloseSavePending>,
+}
+
+/// 关闭序列完成后的窗口归属。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CloseFlowFinish {
+    /// 整窗范围：会话结算，窗口由调用方销毁。
+    CloseWindow,
+    /// 退出范围：窗口留给平台退出统一收尾，不提前标记关闭。
+    QuitApplication,
+    /// 当前/其他/全部：只恢复焦点与计时。
+    Restore,
+}
+
+/// 关闭询问展示所需的标签身份；不复制正文或修改状态。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ClosePromptInfo {
+    tab: TabId,
+    name: Option<String>,
+    path: Option<PathBuf>,
+}
+
+impl ClosePromptInfo {
+    pub(super) const fn tab(&self) -> TabId {
+        self.tab
+    }
+
+    pub(super) fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    pub(super) fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+}
+
+/// 关闭序列的保存步骤；`started` 区分“等待保存宿主空闲”与“已交给写盘”。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CloseSavePending {
+    tab: TabId,
+    owner: SessionOwner,
+    started: bool,
+}
+
+/// 关闭序列中已实际释放的标签；活动项供窗口清理输入与视图。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ClosedTab {
+    tab: TabId,
+    was_active: bool,
+}
+
+impl ClosedTab {
+    pub(super) const fn tab(&self) -> TabId {
+        self.tab
+    }
+
+    pub(super) const fn was_active(&self) -> bool {
+        self.was_active
+    }
+}
+
+/// 关闭序列推进后的宿主动作。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum CloseFlowAction {
+    /// 等待用户在关闭询问中选择。
+    Prompt,
+    /// 请窗口为该标签发起保存；保存结算后回传 `close_flow_save_result`。
+    Save { tab: TabId, owner: SessionOwner },
+    /// 等待未结算写入或组合输入结束后重新推进。
+    Wait,
+    /// 全部目标处理完毕。
+    Finished(CloseFinished),
+    /// 序列被取消或保存问题停止。
+    Stopped(CloseStopped),
+    /// 无关闭序列或本次没有推进。
+    #[default]
+    None,
+}
+
+/// 一次推进的累计结果：已关闭标签按发生顺序排列。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct CloseFlowProgress {
+    closed: Vec<ClosedTab>,
+    action: CloseFlowAction,
+}
+
+impl CloseFlowProgress {
+    pub(super) fn closed(&self) -> &[ClosedTab] {
+        &self.closed
+    }
+
+    pub(super) const fn action(&self) -> &CloseFlowAction {
+        &self.action
+    }
+}
+
+/// 关闭序列推进时收集的取证包；正常启动为空，不改变任何文档行为。
+#[derive(Default)]
+struct CloseEvidenceBatch {
+    readonly: Vec<readonly_evidence::ClosedEvidence>,
+    m2: Vec<m2_evidence::FinishPacket>,
+}
+
+/// 在标签释放前抓取活动文档的证据；只为显式启用的取证器收集一次。
+struct CloseEvidenceCapture<'a> {
+    active: Option<TabId>,
+    readonly: Option<readonly_evidence::SharedEvidence>,
+    m2: Option<&'a mut m2_evidence::M2Evidence>,
+    readonly_closed: bool,
+    m2_closed: bool,
+    batch: CloseEvidenceBatch,
+}
+
+impl<'a> CloseEvidenceCapture<'a> {
+    fn new(
+        active: Option<TabId>,
+        readonly: Option<readonly_evidence::SharedEvidence>,
+        m2: Option<&'a mut m2_evidence::M2Evidence>,
+    ) -> Self {
+        Self {
+            active,
+            readonly,
+            m2,
+            readonly_closed: false,
+            m2_closed: false,
+            batch: CloseEvidenceBatch::default(),
+        }
+    }
+
+    /// 只有活动文档持有取证上下文；关闭其它标签不写证据。
+    fn before_close(&mut self, tab: TabId, document: &ReadonlyDocument) {
+        if Some(tab) != self.active {
+            return;
+        }
+        if let Some(readonly) = &self.readonly
+            && !self.readonly_closed
+        {
+            match readonly.borrow_mut().closing(document) {
+                Ok(packet) => {
+                    self.batch.readonly.push(packet);
+                    self.readonly_closed = true;
+                }
+                Err(error) => eprintln!("m1-readonly-evidence close failed: {error}"),
+            }
+        }
+        if let Some(m2) = self.m2.as_deref_mut()
+            && !self.m2_closed
+        {
+            self.batch.m2.push(m2.closing(document));
+            self.m2_closed = true;
+        }
+    }
+
+    fn take_batch(&mut self) -> CloseEvidenceBatch {
+        std::mem::take(&mut self.batch)
+    }
+}
+
+/// 关闭序列的一次宿主推进；保存结算与询问选择也走同一取证入口。
+enum CloseFlowStep {
+    Advance,
+    Resolve(CloseChoice),
+    SaveResult {
+        owner: SessionOwner,
+        outcome: SaveOutcome,
+    },
 }
 
 /// 外改检查结算后窗口应执行的副作用；反馈键已选定。
@@ -365,6 +662,8 @@ pub(super) struct ExternalHostOutcome {
 pub(super) struct SaveSettlement {
     /// 自动保存成功静默；失败/冲突/不确定保留既有反馈键。
     pub(super) feedback: Option<&'static str>,
+    /// 写盘结算分类；迟到或外来回执为 `None`。关闭序列据此推进。
+    pub(super) result: Option<SaveResult>,
 }
 
 /// 保存入口派生给窗口的下一步；目标对话框与迁移任务都由窗口装配。
@@ -445,9 +744,11 @@ impl NativeOpenCoordinator {
             panel: RecoveryPanelState::default(),
             recovery_store: None,
             recovery_temp_root: None,
+            recovery_config: None,
             large_document_source_threshold: readonly_layout::default_source_threshold(),
             retired_closed_recoveries: Vec::new(),
             retired_closed_cleanups: Vec::new(),
+            close_flow: None,
         }
     }
 
@@ -458,7 +759,6 @@ impl NativeOpenCoordinator {
     }
 
     /// 标签数量；空窗口为 0。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn tab_count(&self) -> usize {
         self.tabs.len()
     }
@@ -519,42 +819,6 @@ impl NativeOpenCoordinator {
             .collect()
     }
 
-    /// 关闭一个未激活的标签，仅当它已就绪（已保存，无在途保存或迁移）。
-    ///
-    /// 成功时不改变活动标签：文档标签移除其会话，图片标签没有会话只需
-    /// 移除条目。脏或在途的文档标签保持原样并给出阻塞原因，保护对话框与
-    /// 选择归 4.2。活动标签必须走常规关闭流程，这里返回 `false`。
-    pub(super) fn close_inactive_tab(&mut self, id: TabId) -> bool {
-        if self.tabs.active() == Some(id) {
-            return false;
-        }
-        let Some(entry) = self.tabs.entry(id) else {
-            return false;
-        };
-        let image = entry.kind() == TabKind::Image;
-        let Some(owner) = entry.owner() else {
-            if !image {
-                return false;
-            }
-            return self.finish_inactive_close(id);
-        };
-        let Some(mut session) = self.sessions.remove(owner) else {
-            return false;
-        };
-        if session.close_document_with(|_| ()).is_err() {
-            let key = session.close_blocked_key();
-            // 拒绝路径未改动会话；放回原槽，保持“标签必有会话”。
-            let _ = self.sessions.insert(owner, session);
-            self.feedback = Some(key);
-            return false;
-        }
-        self.retired_closed_recoveries
-            .extend(session.take_retired_recoveries());
-        self.retired_closed_cleanups
-            .extend(session.take_retired_cleanups());
-        self.finish_inactive_close(id)
-    }
-
     /// 关闭未激活标签的最后一步；调用方已确认可以关闭。
     fn finish_inactive_close(&mut self, id: TabId) -> bool {
         if self.open_return_tab == Some(id) {
@@ -567,24 +831,17 @@ impl NativeOpenCoordinator {
         true
     }
 
-    /// 批量关闭前的只读预检：返回首个阻塞原因，不关闭任何标签。
+    /// 为新标签建立会话：继承窗口级恢复配置与临时根。
     ///
-    /// 只看每个标签自己的文档：有未保存差异、在途保存/组合或需要迁移决策
-    /// 都算阻塞。图片标签没有文档，总是就绪。调用方据此避免部分关闭。
-    pub(super) fn close_all_blocker(&mut self) -> Option<&'static str> {
-        let owners: Vec<Option<SessionOwner>> = self.tabs.entries().map(TabEntry::owner).collect();
-        for owner in owners.into_iter().flatten() {
-            let Some(session) = self.sessions.session_mut(owner) else {
-                continue;
-            };
-            let blocked = session
-                .document_mut()
-                .is_some_and(|document| document.tab_modified() || !document.close_ready());
-            if blocked {
-                return Some(session.close_blocked_key());
-            }
+    /// 恢复运行时只在窗口构造时装配一次；若新标签不继承配置，其文档永不布防
+    /// 恢复，关闭后也没有谱系可退役。新会话尚无文档，配置注入不可能被拒绝。
+    fn new_tab_session(&self) -> ReadonlySession {
+        let mut session = ReadonlySession::new(self.limits);
+        if let Some(config) = self.recovery_config.clone() {
+            let _ = session.configure_recovery(Some(config));
         }
-        None
+        session.configure_temp_root(self.recovery_temp_root.clone());
+        session
     }
 
     /// 新建空 Markdown 标签并激活；在途打开或标签选择中拒绝。
@@ -602,11 +859,7 @@ impl NativeOpenCoordinator {
                 return None;
             }
         };
-        if self
-            .sessions
-            .insert(owner, ReadonlySession::new(self.limits))
-            .is_err()
-        {
+        if self.sessions.insert(owner, self.new_tab_session()).is_err() {
             // 身份由标签宿主单调分配，正常路径不可达；仍回滚标签以保持“标签必有会话”。
             let _ = self.tabs.close(tab);
             self.feedback = Some("document.tab_busy");
@@ -643,6 +896,32 @@ impl NativeOpenCoordinator {
         true
     }
 
+    /// 关闭序列内部激活目标标签：绕过用户动作的切换拦截。
+    ///
+    /// 保存意图仍按活动文档实现，序列在发起保存前必须先激活目标；调用方
+    /// 负责确认输入已结算，避免 `show_active_tab` 清掉待发布键入。
+    pub(super) fn force_activate_tab(&mut self, id: TabId) -> bool {
+        let Some(entry) = self.tabs.entry(id) else {
+            return false;
+        };
+        if entry.kind() != TabKind::Document {
+            return false;
+        }
+        let Some(owner) = entry.owner() else {
+            return false;
+        };
+        if self.tabs.active() != Some(id) && !self.tabs.activate(id) {
+            return false;
+        }
+        self.owner = owner;
+        true
+    }
+
+    /// 保存宿主是否空闲；关闭序列据此重试挂起的保存步骤。
+    pub(super) fn save_host_idle(&self) -> bool {
+        matches!(self.save_host, SaveHost::Idle)
+    }
+
     /// 打开或定位图片标签；同路径复用原标签并切为活动。
     ///
     /// 返回 `None` 表示标签变更被拒绝（在途打开、组合或保存），反馈已选定。
@@ -665,6 +944,36 @@ impl NativeOpenCoordinator {
     /// 标签内容类别；未知 ID 为 `None`。
     pub(super) fn tab_kind(&self, id: TabId) -> Option<TabKind> {
         self.tabs.entry(id).map(TabEntry::kind)
+    }
+
+    /// 关闭序列读取的标签状态；未知 ID 为 `None`。
+    ///
+    /// 图片标签没有草稿与恢复材料，总是干净；空 Markdown 标签没有可结算
+    /// 内容。文档标签先看组合输入（等待结束，不弹询问），再交给会话统一
+    /// 的关闭判定。活动标签的窗口级输入由窗口层另行叠加。
+    pub(super) fn tab_condition_at(&mut self, id: TabId) -> Option<TabCondition> {
+        let entry = self.tabs.entry(id)?;
+        if entry.kind() == TabKind::Image {
+            return Some(TabCondition::Clean);
+        }
+        let Some(owner) = entry.owner() else {
+            return Some(TabCondition::Clean);
+        };
+        let Some(session) = self.sessions.session_mut(owner) else {
+            // 标签必有会话；异常缺失按干净处理，避免关闭序列被查不到的条目卡住。
+            return Some(TabCondition::Clean);
+        };
+        let Some(document) = session.document_mut() else {
+            return Some(TabCondition::Clean);
+        };
+        if document.core().composition().is_some() {
+            return Some(TabCondition::Composing);
+        }
+        Some(match document.close_status() {
+            CloseStatus::Waiting => TabCondition::Unsettled,
+            CloseStatus::NeedsDecision => TabCondition::NeedsDecision,
+            CloseStatus::Ready => TabCondition::Clean,
+        })
     }
 
     /// 图片标签的路径；Markdown 标签或未知 ID 为 `None`。
@@ -707,6 +1016,394 @@ impl NativeOpenCoordinator {
             self.owner = next;
         }
         true
+    }
+
+    /// 活动标签在会话已释放后的最后一步；更新活动身份与新活动标签。
+    fn finish_active_close(&mut self, id: TabId) -> bool {
+        if self.tabs.active() != Some(id) {
+            return false;
+        }
+        let Some(entry) = self.tabs.entry(id) else {
+            return false;
+        };
+        let owner = entry.owner();
+        if owner.is_some_and(|owner| self.sessions.session(owner).is_some()) {
+            return false;
+        }
+        let Some(outcome) = self.tabs.close(id) else {
+            return false;
+        };
+        if let Some(next) = outcome
+            .active()
+            .and_then(|tab| self.tabs.entry(tab))
+            .and_then(TabEntry::owner)
+        {
+            self.owner = next;
+        }
+        true
+    }
+
+    /// 开始一次关闭序列；已有序列或窗口已结算时拒绝。
+    ///
+    /// 目标顺序在开始时按当前标签顺序固定；后续标签增删通过条件重读体现，
+    /// 不在中途改写目标集合。
+    pub(super) fn begin_close_flow(&mut self, scope: CloseScope, requested: Option<TabId>) -> bool {
+        if self.close_flow.is_some() || self.closed {
+            return false;
+        }
+        let tabs: Vec<CloseTab> = self
+            .tabs
+            .entries()
+            .map(|entry| {
+                let kind = match entry.kind() {
+                    TabKind::Document => CloseTabKind::Document,
+                    TabKind::Image => CloseTabKind::Image,
+                };
+                CloseTab::new(entry.id(), kind)
+            })
+            .collect();
+        let flow = CloseFlow::start_on(scope, &tabs, self.tabs.active(), requested);
+        self.close_flow = Some(CloseFlowHost {
+            flow,
+            prompt: None,
+            pending_save: None,
+        });
+        true
+    }
+
+    /// 是否有正在进行的关闭序列。
+    pub(super) fn close_flow_active(&self) -> bool {
+        self.close_flow.is_some()
+    }
+
+    /// 关闭序列完成后的窗口归属；退出范围不提前结算窗口会话。
+    pub(super) fn finish_close_flow_scope(&mut self, scope: CloseScope) -> CloseFlowFinish {
+        match scope {
+            CloseScope::Quit => CloseFlowFinish::QuitApplication,
+            CloseScope::Window => {
+                self.mark_window_closed();
+                CloseFlowFinish::CloseWindow
+            }
+            CloseScope::Current | CloseScope::Others | CloseScope::All => CloseFlowFinish::Restore,
+        }
+    }
+
+    /// 当前关闭询问；无询问时为 `None`。
+    pub(super) fn close_flow_prompt(&self) -> Option<&ClosePromptInfo> {
+        self.close_flow
+            .as_ref()
+            .and_then(|host| host.prompt.as_ref())
+    }
+
+    /// 平台已释放窗口时的收尾：不再询问或启动保存。
+    ///
+    /// 干净文档可安全退役恢复材料；脏或在途文档原样保留，由下次启动按恢复
+    /// 记录认领，绝不因退出通知丢失未确认内容。
+    pub(super) fn finalize_release(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.close_flow = None;
+        let owners: Vec<SessionOwner> = self.sessions.owners().collect();
+        for owner in owners {
+            let Some(session) = self.sessions.session_mut(owner) else {
+                continue;
+            };
+            let Some(document) = session.document_mut() else {
+                continue;
+            };
+            if document.close_status() == CloseStatus::Ready {
+                let _ = session.close_document_with(|_| ());
+            }
+        }
+        self.closed = true;
+    }
+
+    /// 推进关闭序列，直到需要用户选择、保存、等待或结束。
+    ///
+    /// `active_input_busy` 是窗口级输入屏障：有未结算键入或组合输入时不读取
+    /// 条件也不切换活动标签，直接返回 `Wait`，避免丢弃输入。
+    pub(super) fn advance_close_flow(
+        &mut self,
+        active_input_busy: bool,
+        before_close: impl FnMut(TabId, &ReadonlyDocument),
+    ) -> CloseFlowProgress {
+        if self.close_flow.is_none() {
+            return CloseFlowProgress::default();
+        }
+        if self
+            .close_flow
+            .as_ref()
+            .is_some_and(|host| host.prompt.is_some())
+        {
+            return CloseFlowProgress {
+                closed: Vec::new(),
+                action: CloseFlowAction::Prompt,
+            };
+        }
+        self.drive_close_flow(None, active_input_busy, before_close)
+    }
+
+    /// 提交关闭询问中的选择；无询问时返回 `None`。
+    pub(super) fn resolve_close_flow(
+        &mut self,
+        choice: CloseChoice,
+        active_input_busy: bool,
+        before_close: impl FnMut(TabId, &ReadonlyDocument),
+    ) -> Option<CloseFlowProgress> {
+        let host = self.close_flow.as_mut()?;
+        let prompt = host.prompt.take()?;
+        let step = host.flow.resolve(prompt.tab(), choice);
+        Some(self.drive_close_flow(Some(step), active_input_busy, before_close))
+    }
+
+    /// 回传关闭保存步骤的真实结算结果。
+    ///
+    /// 仅接受当前挂起保存的同一会话；迟到或重复回执返回 `None` 且不改状态。
+    pub(super) fn close_flow_save_result(
+        &mut self,
+        owner: SessionOwner,
+        outcome: SaveOutcome,
+        active_input_busy: bool,
+        before_close: impl FnMut(TabId, &ReadonlyDocument),
+    ) -> Option<CloseFlowProgress> {
+        let host = self.close_flow.as_mut()?;
+        let pending = host.pending_save?;
+        if pending.owner != owner {
+            return None;
+        }
+        host.pending_save = None;
+        let step = host.flow.saved(pending.tab, outcome);
+        Some(self.drive_close_flow(Some(step), active_input_busy, before_close))
+    }
+
+    /// 关闭序列停止后的状态收尾：切回停止焦点标签，再落下停止原因反馈。
+    ///
+    /// `activate_tab` 会清空旧反馈；若先写反馈再切换，保存失败等提示会被
+    /// 立刻抹掉。这里固定顺序，保证停止原因出现在最终活动标签上。
+    pub(super) fn settle_close_flow_stop(&mut self, stopped: &CloseStopped) {
+        if let Some(tab) = stopped.focus()
+            && self.active_tab() != Some(tab)
+        {
+            let _ = self.activate_tab(tab);
+        }
+        self.feedback = save_stop_feedback(stopped.reason());
+    }
+
+    /// 标记挂起的关闭保存已交给写盘；选择目标等阶段仍为未开始。
+    pub(super) fn mark_close_flow_save_started(&mut self, owner: SessionOwner) -> bool {
+        let Some(host) = self.close_flow.as_mut() else {
+            return false;
+        };
+        let Some(pending) = host.pending_save.as_mut() else {
+            return false;
+        };
+        if pending.owner != owner {
+            return false;
+        }
+        pending.started = true;
+        true
+    }
+
+    /// 挂起保存步骤的标签、会话与是否已开始。
+    pub(super) fn close_flow_pending_save(&self) -> Option<(TabId, SessionOwner, bool)> {
+        self.close_flow
+            .as_ref()
+            .and_then(|host| host.pending_save)
+            .map(|pending| (pending.tab, pending.owner, pending.started))
+    }
+
+    /// 关闭保存期间收到新编辑：结算后重新询问，不直接丢弃。
+    pub(super) fn close_flow_edited(&mut self, tab: TabId) {
+        if let Some(host) = self.close_flow.as_mut() {
+            host.flow.edited(tab);
+        }
+    }
+
+    /// 按当前标签组装关闭询问；只读取名称与路径，不触碰文档正文。
+    fn close_prompt_info(&self, id: TabId) -> ClosePromptInfo {
+        let path = match self.tabs.entry(id) {
+            Some(entry) if entry.kind() == TabKind::Image => {
+                entry.image_path().map(Path::to_path_buf)
+            }
+            Some(entry) => entry
+                .owner()
+                .and_then(|owner| self.sessions.session(owner))
+                .and_then(ReadonlySession::document)
+                .map(|document| document.path().to_path_buf())
+                .filter(|path| !path.as_os_str().is_empty()),
+            None => None,
+        };
+        let name = path
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned());
+        ClosePromptInfo {
+            tab: id,
+            name,
+            path,
+        }
+    }
+
+    /// 释放关闭序列指定的标签；`before_close` 在会话仍可读时回调。
+    ///
+    /// 与旧的非活动关闭不同，这里按序列决定放弃脏文档；仍在组合或在途写入
+    /// 的文档拒绝释放并保持原状。
+    fn release_close_tab(
+        &mut self,
+        id: TabId,
+        before_close: &mut impl FnMut(TabId, &ReadonlyDocument),
+    ) -> bool {
+        let Some(entry) = self.tabs.entry(id) else {
+            return false;
+        };
+        let kind = entry.kind();
+        let active = self.tabs.active() == Some(id);
+        if kind == TabKind::Image {
+            return if active {
+                self.close_tab(id)
+            } else {
+                self.finish_inactive_close(id)
+            };
+        }
+        let Some(owner) = entry.owner() else {
+            return false;
+        };
+        let Some(mut session) = self.sessions.remove(owner) else {
+            return false;
+        };
+        let status = session.document_mut().map(ReadonlyDocument::close_status);
+        let released = match status {
+            None => true,
+            Some(CloseStatus::Ready) => session
+                .close_document_with(|document| before_close(id, document))
+                .is_ok(),
+            Some(CloseStatus::NeedsDecision) => session
+                .discard_document_with(|document| before_close(id, document))
+                .is_ok(),
+            Some(CloseStatus::Waiting) => false,
+        };
+        if !released {
+            let _ = self.sessions.insert(owner, session);
+            return false;
+        }
+        self.retired_closed_recoveries
+            .extend(session.take_retired_recoveries());
+        self.retired_closed_cleanups
+            .extend(session.take_retired_cleanups());
+        if active {
+            self.finish_active_close(id)
+        } else {
+            self.finish_inactive_close(id)
+        }
+    }
+
+    /// 从指定步骤或当前目标开始驱动序列，直到产生外部动作。
+    fn drive_close_flow(
+        &mut self,
+        initial: Option<CloseStep>,
+        active_input_busy: bool,
+        mut before_close: impl FnMut(TabId, &ReadonlyDocument),
+    ) -> CloseFlowProgress {
+        let mut progress = CloseFlowProgress::default();
+        let mut initial = initial;
+        loop {
+            // 待处理步骤可能刚刚把序列标记为完成；先释放该标签，再取终结结果。
+            if initial.is_none() {
+                let terminal = self.close_flow.as_ref().and_then(|host| {
+                    if let Some(finished) = host.flow.finished() {
+                        Some(CloseFlowAction::Finished(finished.clone()))
+                    } else {
+                        host.flow.stopped().cloned().map(CloseFlowAction::Stopped)
+                    }
+                });
+                if let Some(action) = terminal {
+                    self.close_flow = None;
+                    progress.action = action;
+                    return progress;
+                }
+            }
+            let step = match initial.take() {
+                Some(step) => step,
+                None => {
+                    if active_input_busy {
+                        progress.action = CloseFlowAction::Wait;
+                        return progress;
+                    }
+                    let Some(tab) = self
+                        .close_flow
+                        .as_ref()
+                        .and_then(|host| host.flow.current())
+                    else {
+                        progress.action = CloseFlowAction::None;
+                        return progress;
+                    };
+                    let Some(condition) = self.tab_condition_at(tab) else {
+                        progress.action = CloseFlowAction::Wait;
+                        return progress;
+                    };
+                    let Some(host) = self.close_flow.as_mut() else {
+                        progress.action = CloseFlowAction::None;
+                        return progress;
+                    };
+                    host.flow.step(tab, condition)
+                }
+            };
+            match step {
+                CloseStep::Close(id) => {
+                    let was_active = self.tabs.active() == Some(id);
+                    if !self.release_close_tab(id, &mut before_close) {
+                        progress.action = CloseFlowAction::Wait;
+                        return progress;
+                    }
+                    progress.closed.push(ClosedTab {
+                        tab: id,
+                        was_active,
+                    });
+                }
+                CloseStep::Decide(id) => {
+                    let info = self.close_prompt_info(id);
+                    if let Some(host) = self.close_flow.as_mut() {
+                        host.prompt = Some(info);
+                        progress.action = CloseFlowAction::Prompt;
+                    }
+                    return progress;
+                }
+                CloseStep::Save(id) => {
+                    let owner = self.tabs.entry(id).and_then(TabEntry::owner);
+                    let Some(owner) = owner else {
+                        // 文档标签必有会话；异常缺失按保存失败停止，绝不静默关闭。
+                        initial = self
+                            .close_flow
+                            .as_mut()
+                            .map(|host| host.flow.saved(id, SaveOutcome::Failed));
+                        continue;
+                    };
+                    if let Some(host) = self.close_flow.as_mut() {
+                        host.pending_save = Some(CloseSavePending {
+                            tab: id,
+                            owner,
+                            started: false,
+                        });
+                        progress.action = CloseFlowAction::Save { tab: id, owner };
+                    }
+                    return progress;
+                }
+                CloseStep::Wait(_) => {
+                    progress.action = CloseFlowAction::Wait;
+                    return progress;
+                }
+                CloseStep::Stopped(stopped) => {
+                    self.close_flow = None;
+                    progress.action = CloseFlowAction::Stopped(stopped);
+                    return progress;
+                }
+                CloseStep::Ignored => {
+                    progress.action = CloseFlowAction::None;
+                    return progress;
+                }
+            }
+        }
     }
 
     /// 活动文档的展示路径；无文档或未命名文档返回 `None`。
@@ -828,6 +1525,10 @@ impl NativeOpenCoordinator {
 
     /// 在途文档操作会按活动身份结算；此时禁止切换或新建标签。
     fn tab_change_blocker(&self) -> Option<&'static str> {
+        // 关闭序列是窗口级单队列；询问或保存期间不得切换、新建或再打开标签。
+        if self.close_flow.is_some() {
+            return Some("document.tab_busy");
+        }
         let composing = self
             .session()
             .and_then(|session| session.document())
@@ -1224,7 +1925,10 @@ impl NativeOpenCoordinator {
         completion: WriteCompletion,
     ) -> SaveSettlement {
         if !self.owns(owner) {
-            return SaveSettlement { feedback: None };
+            return SaveSettlement {
+                feedback: None,
+                result: None,
+            };
         }
         // 只有发起该次写盘的身份可以清除运行态；其它身份的迟到回执只结算文档。
         let automatic = matches!(
@@ -1239,7 +1943,10 @@ impl NativeOpenCoordinator {
         }
         // 文档已关闭时完成项只能是迟到结果，不产生新反馈。
         let Some(result) = self.sessions.settle_save(owner, completion) else {
-            return SaveSettlement { feedback: None };
+            return SaveSettlement {
+                feedback: None,
+                result: None,
+            };
         };
         if result == SaveResult::Conflict {
             // Ruling W4-31：保存冲突后补一次静默检查，刷新磁盘事实。
@@ -1252,7 +1959,10 @@ impl NativeOpenCoordinator {
         } else {
             feedback
         };
-        SaveSettlement { feedback }
+        SaveSettlement {
+            feedback,
+            result: Some(result),
+        }
     }
 
     /// 是否存在组合期保存等待（菜单取消项可用性）。
@@ -1344,13 +2054,14 @@ impl NativeOpenCoordinator {
             self.feedback = Some("document.recovery_disabled");
             return None;
         };
-        if session.configure_recovery(Some(config)).is_err() {
+        if session.configure_recovery(Some(config.clone())).is_err() {
             self.feedback = Some("document.recovery_disabled");
             return None;
         }
         session.configure_temp_root(temp_root.clone());
         self.recovery_temp_root = temp_root;
         self.recovery_store = Some(store.clone());
+        self.recovery_config = Some(config);
         Some(store)
     }
 
@@ -2109,6 +2820,7 @@ impl NativeOpenCoordinator {
         Some(job)
     }
 
+    #[cfg(test)]
     fn close_document_with<T>(
         &mut self,
         unsettled_input: bool,
@@ -2310,6 +3022,27 @@ fn save_result_key(result: SaveResult) -> Option<&'static str> {
     }
 }
 
+/// 写盘结算到关闭序列的分类；无法确认、迟到或外来结果都不算已保存。
+fn save_outcome_for(result: SaveResult) -> SaveOutcome {
+    match result {
+        SaveResult::Saved => SaveOutcome::Saved,
+        SaveResult::SavedUncertain | SaveResult::Failed | SaveResult::Stale => SaveOutcome::Failed,
+        SaveResult::Conflict => SaveOutcome::Conflict,
+        SaveResult::Cancelled => SaveOutcome::SelectorCancelled,
+    }
+}
+
+/// 关闭序列被保存问题挡住时的反馈；用户主动取消保持静默。
+fn save_stop_feedback(reason: StopReason) -> Option<&'static str> {
+    match reason {
+        StopReason::Cancelled => None,
+        StopReason::SaveFailed => Some("document.save_failed"),
+        StopReason::SaveConflict => Some("document.save_conflict"),
+        StopReason::PermissionDenied => Some("document.save_unavailable"),
+        StopReason::SelectorCancelled => Some("document.save_cancelled"),
+    }
+}
+
 /// 整篇原文回退没有重写映射，原因始终随当前文档显示。
 fn parse_fallback_key(parsed: &Parsed) -> Option<&'static str> {
     if parsed.rewrite_map().is_some() {
@@ -2396,6 +3129,12 @@ pub(super) struct NativeWindowCopy {
     next_tab: SharedString,
     previous_tab: SharedString,
     close_all_tabs: SharedString,
+    close_other_tabs: SharedString,
+    close_prompt_save: SharedString,
+    close_prompt_discard: SharedString,
+    close_prompt_cancel: SharedString,
+    close_prompt_hint: SharedString,
+    close_prompt_untitled: SharedString,
     tab_list: SharedString,
     tab_modified: SharedString,
     tab_list_empty: SharedString,
@@ -2601,6 +3340,12 @@ impl NativeWindowCopy {
             next_tab: text("action.next_tab")?,
             previous_tab: text("action.previous_tab")?,
             close_all_tabs: text("action.close_all_tabs")?,
+            close_other_tabs: text("action.close_other_tabs")?,
+            close_prompt_save: text("document.close_prompt_save")?,
+            close_prompt_discard: text("document.close_prompt_discard")?,
+            close_prompt_cancel: text("document.close_prompt_cancel")?,
+            close_prompt_hint: text("document.close_prompt_hint")?,
+            close_prompt_untitled: text("document.close_prompt_untitled")?,
             tab_list: text("action.tab_list")?,
             tab_modified: text("document.tab_modified")?,
             tab_list_empty: text("document.tab_list_empty")?,
@@ -2675,6 +3420,14 @@ impl NativeWindowCopy {
         })
     }
 
+    /// 关闭询问标题按文件名插值；缺键时由调用方退回裸文件名。
+    pub(super) fn close_prompt_title(&self, name: &str) -> Result<SharedString, String> {
+        self.translator
+            .t_with("document.close_prompt_title", &[("name", name)])
+            .map(SharedString::from)
+            .map_err(|error| error.to_string())
+    }
+
     /// 用插值模板生成状态栏统计标签；键与占位符在 catalog 构造时已校验。
     fn statistics_labels(
         &self,
@@ -2744,6 +3497,12 @@ impl NativeWindowCopy {
                 ),
             );
         }
+        // 菜单退出与 Cmd+Q 走同一保护序列；平台系统项由系统自行补齐。
+        application.push(MenuItem::separator());
+        application.push(MenuItem::action(
+            preferences::label(&self.translator, "settings.quit"),
+            Quit,
+        ));
         let menus = [
             Menu::new(self.title.clone()).items(application),
             Menu::new(self.file_menu.clone()).items([
@@ -2754,6 +3513,9 @@ impl NativeWindowCopy {
                 MenuItem::action(self.save.clone(), SaveDocument).disabled(!can_edit),
                 MenuItem::action(self.save_as.clone(), SaveAs).disabled(!can_save_as),
                 MenuItem::action(self.close.clone(), CloseDocument).disabled(!can_close),
+                MenuItem::action(self.close_other_tabs.clone(), CloseOtherTabs)
+                    .disabled(!can_close),
+                MenuItem::action(self.close_all_tabs.clone(), CloseAllTabs).disabled(!can_close),
                 MenuItem::separator(),
                 MenuItem::action(self.previous_tab.clone(), PreviousTab),
                 MenuItem::action(self.next_tab.clone(), NextTab),
@@ -2815,6 +3577,7 @@ pub(crate) fn open_initial_window(
         KeyBinding::new("cmd-shift-]", NextTab, Some("M1Window")),
         KeyBinding::new("cmd-shift-[", PreviousTab, Some("M1Window")),
         KeyBinding::new("cmd-o", OpenDocument, Some("M1Window")),
+        KeyBinding::new("cmd-q", Quit, Some("M1Window")),
         KeyBinding::new("cmd-,", preferences::OpenPreferences, Some("M1Window")),
         KeyBinding::new(
             "escape",
@@ -2900,17 +3663,9 @@ pub(crate) fn open_initial_window(
                 NativeDocumentWindow::new(copy, preferences, theme_root, window_id, window, cx)
             });
             let weak = entity.downgrade();
-            window.on_window_should_close(cx, move |_, cx| {
-                weak.update(cx, |this, cx| {
-                    if this.close_with_evidence(cx) {
-                        this.state.mark_window_closed();
-                        true
-                    } else {
-                        cx.notify();
-                        false
-                    }
-                })
-                .unwrap_or(true)
+            window.on_window_should_close(cx, move |window, cx| {
+                weak.update(cx, |this, cx| this.request_window_close(window, cx))
+                    .unwrap_or(true)
             });
             entity
         },
@@ -2966,6 +3721,10 @@ struct NativeDocumentWindow {
     /// 设置目录派生的主题根；新建窗口沿用它。
     theme_root: Option<PathBuf>,
     settings_button_focus: FocusHandle,
+    /// 关闭询问三按钮的焦点；顺序为保存、放弃更改、取消。
+    close_prompt_save_focus: FocusHandle,
+    close_prompt_discard_focus: FocusHandle,
+    close_prompt_cancel_focus: FocusHandle,
     state: NativeOpenCoordinator,
     focus: FocusHandle,
     brand: Arc<Image>,
@@ -3073,9 +3832,12 @@ impl NativeDocumentWindow {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         cx.on_release(|this, cx| {
-            if !this.state.closed && this.close_with_evidence(cx) {
-                this.state.mark_window_closed();
+            if this.state.closed {
+                return;
             }
+            // 平台已释放窗口：只清干净文档的恢复材料，脏文档留给下次启动恢复。
+            this.state.finalize_release();
+            this.drain_retired(cx);
         })
         .detach();
         let settings = preferences.settings().effective();
@@ -3114,6 +3876,9 @@ impl NativeDocumentWindow {
             preferences,
             theme_root: theme_root.clone(),
             settings_button_focus: cx.focus_handle().tab_stop(true),
+            close_prompt_save_focus: cx.focus_handle().tab_stop(true),
+            close_prompt_discard_focus: cx.focus_handle().tab_stop(true),
+            close_prompt_cancel_focus: cx.focus_handle().tab_stop(true),
             state,
             focus,
             brand: shell::brand_icon(),
@@ -3708,21 +4473,429 @@ impl NativeDocumentWindow {
     }
 
     fn close_document(&mut self, _: &CloseDocument, window: &mut Window, cx: &mut Context<Self>) {
-        // Cmd+W 关闭活动标签：图片标签不需要保存，文档标签走结算流程。
-        if let Some(tab) = self.active_image_tab() {
-            self.close_image_tab(tab, window, cx);
-            return;
-        }
-        if !self.close_with_evidence(cx) {
+        let Some(tab) = self.state.active_tab() else {
             cx.notify();
             return;
+        };
+        self.tab_list_open = false;
+        self.start_close_flow(CloseScope::Current, Some(tab), window, cx);
+    }
+
+    /// 文件菜单“关闭其他标签”：保留触发标签，按标签顺序处理其余项。
+    fn close_other_tabs_action(
+        &mut self,
+        _: &CloseOtherTabs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.state.active_tab() else {
+            cx.notify();
+            return;
+        };
+        self.tab_list_open = false;
+        self.start_close_flow(CloseScope::Others, Some(tab), window, cx);
+    }
+
+    /// 文件菜单“关闭全部标签”。
+    fn close_all_tabs_action(
+        &mut self,
+        _: &CloseAllTabs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_list_open = false;
+        self.start_close_flow(CloseScope::All, None, window, cx);
+    }
+
+    /// 开始一次关闭序列；已有序列时保持原序列不动。
+    fn start_close_flow(
+        &mut self,
+        scope: CloseScope,
+        requested: Option<TabId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.close_flow_active() {
+            return;
         }
-        // 文档已结算：活动标签随之移除，焦点交给相邻标签；空窗口保留无文档态。
-        if let Some(tab) = self.state.active_tab() {
-            let _ = self.state.close_tab(tab);
+        if !self.state.begin_close_flow(scope, requested) {
+            return;
+        }
+        self.pump_close_flow(window, cx);
+    }
+
+    /// Aline 菜单“退出”与 Cmd+Q：先按窗口顺序走完退出关闭范围，再请求平台退出。
+    ///
+    /// 平台退出通知不可延迟或否决，所以菜单与快捷键必须自己先执行同一套
+    /// 逐标签保护；系统发起的终止仍只用于收尾。
+    fn quit_app(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        if cx.has_global::<QuitRun>() {
+            return;
+        }
+        let current = window.window_handle();
+        let mut states = Vec::new();
+        let mut handles = Vec::new();
+        for handle in cx.windows() {
+            if handle == current {
+                continue;
+            }
+            let typed = handle.downcast::<NativeDocumentWindow>();
+            let state = match typed {
+                Some(typed) => typed
+                    .update(cx, |this, _window, _cx| this.quit_window_state())
+                    .unwrap_or(QuitWindowState::Closed),
+                // 非文档窗口没有标签可询问，随平台退出一起关闭。
+                None => QuitWindowState::Empty,
+            };
+            states.push(state);
+            handles.push(typed);
+        }
+        let current_state = self.quit_window_state();
+        if current_state == QuitWindowState::Busy || states.contains(&QuitWindowState::Busy) {
+            return;
+        }
+        cx.set_global(QuitRun {
+            sequence: QuitSequence::new(states),
+            handles,
+        });
+        // 当前窗口先处理，其余窗口按打开顺序随后推进。
+        if current_state == QuitWindowState::Ready {
+            match self.start_quit_close_flow(window, cx) {
+                QuitStart::Started => return,
+                QuitStart::Busy => {
+                    cx.remove_global::<QuitRun>();
+                    return;
+                }
+                QuitStart::Skipped => {}
+            }
+        }
+        advance_quit_run(cx);
+    }
+
+    /// 本窗口在退出序列中的状态；忙窗不能被跳过。
+    fn quit_window_state(&self) -> QuitWindowState {
+        if self.state.close_flow_active() {
+            QuitWindowState::Busy
+        } else if self.state.closed {
+            QuitWindowState::Closed
+        } else if self.state.tab_count() == 0 {
+            QuitWindowState::Empty
+        } else {
+            QuitWindowState::Ready
+        }
+    }
+
+    /// 开始本窗口的退出关闭流程；空窗与已结算窗口跳过，忙窗让路。
+    fn start_quit_close_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) -> QuitStart {
+        if self.state.close_flow_active() {
+            return QuitStart::Busy;
+        }
+        if self.state.closed || self.state.tab_count() == 0 {
+            return QuitStart::Skipped;
+        }
+        self.tab_list_open = false;
+        if !self.state.begin_close_flow(CloseScope::Quit, None) {
+            return QuitStart::Skipped;
+        }
+        self.pump_close_flow(window, cx);
+        QuitStart::Started
+    }
+
+    /// 原生关窗：干净且可同步完成的整窗序列直接放行，其余先否决再异步推进。
+    fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.state.closed {
+            return true;
+        }
+        // 已有任意关闭序列（含正在进行的整窗序列）都由它继续推进，不能再开第二队列。
+        if self.state.close_flow_active() {
+            return false;
+        }
+        if !self.state.begin_close_flow(CloseScope::Window, None) {
+            return false;
+        }
+        let Some(progress) = self.run_close_flow_step(CloseFlowStep::Advance, cx) else {
+            return false;
+        };
+        let finished_window = matches!(
+            progress.action(),
+            CloseFlowAction::Finished(finished)
+                if matches!(finished.scope(), CloseScope::Window | CloseScope::Quit)
+        );
+        self.apply_close_flow_progress(progress, false, window, cx);
+        finished_window && self.state.closed
+    }
+
+    /// 关闭询问的选择：交给协调器推进序列，再按宿主动作执行。
+    pub(super) fn resolve_close_prompt_choice(
+        &mut self,
+        choice: CloseChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.close_flow_prompt().is_none() {
+            return;
+        }
+        let Some(progress) = self.run_close_flow_step(CloseFlowStep::Resolve(choice), cx) else {
+            return;
+        };
+        self.apply_close_flow_progress(progress, true, window, cx);
+    }
+
+    /// 关闭序列的输入屏障：窗口级键入与活动组合都必须先结算。
+    fn close_flow_input_busy(&self) -> bool {
+        self.has_unsettled_input()
+            || self
+                .state
+                .session()
+                .and_then(ReadonlySession::document)
+                .is_some_and(|document| document.core().composition().is_some())
+    }
+
+    /// 推进关闭序列并收集取证；一次推进最多释放一个活动文档。
+    ///
+    /// 取证器只在显式启用时存在；正常启动不产生额外 I/O，也不改变推进结果。
+    fn run_close_flow_step(
+        &mut self,
+        step: CloseFlowStep,
+        cx: &mut Context<Self>,
+    ) -> Option<CloseFlowProgress> {
+        self.sample_m2_evidence();
+        let busy = self.close_flow_input_busy();
+        let active = self.state.active_tab();
+        let readonly = self.evidence.clone();
+        let mut m2 = self.m2_evidence.take();
+        let (progress, batch, m2_closed) = {
+            let mut capture = CloseEvidenceCapture::new(active, readonly, m2.as_mut());
+            let progress = match step {
+                CloseFlowStep::Advance => {
+                    Some(self.state.advance_close_flow(busy, |tab, document| {
+                        capture.before_close(tab, document);
+                    }))
+                }
+                CloseFlowStep::Resolve(choice) => {
+                    self.state
+                        .resolve_close_flow(choice, busy, |tab, document| {
+                            capture.before_close(tab, document);
+                        })
+                }
+                CloseFlowStep::SaveResult { owner, outcome } => {
+                    self.state
+                        .close_flow_save_result(owner, outcome, busy, |tab, document| {
+                            capture.before_close(tab, document);
+                        })
+                }
+            };
+            (progress, capture.take_batch(), capture.m2_closed)
+        };
+        self.m2_evidence = if m2_closed { None } else { m2 };
+        self.write_close_evidence(batch, cx);
+        progress
+    }
+
+    /// 关闭前补采一次活动文档状态，保留旧关闭路径的最终采样语义。
+    fn sample_m2_evidence(&mut self) {
+        if let Some(evidence) = self.m2_evidence.as_mut()
+            && let Some(document) = self
+                .state
+                .session_mut()
+                .and_then(ReadonlySession::document_mut)
+        {
+            evidence.sample(document);
+        }
+    }
+
+    /// 把关闭时抓取的取证包交给后台写盘；只创建新文件，失败不伪造。
+    fn write_close_evidence(&self, batch: CloseEvidenceBatch, cx: &mut Context<Self>) {
+        for packet in batch.readonly {
+            cx.background_executor()
+                .spawn(async move {
+                    if packet.write(true).is_err() {
+                        eprintln!("m1-readonly-evidence write failed");
+                    }
+                })
+                .detach();
+        }
+        for packet in batch.m2 {
+            cx.background_executor()
+                .spawn(async move {
+                    if packet.write().is_err() {
+                        eprintln!("m2-evidence write failed");
+                    }
+                })
+                .detach();
+        }
+    }
+
+    /// 重新推进关闭序列：先重试挂起保存，再读取条件。
+    fn pump_close_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.close_flow_active() {
+            return;
+        }
+        if let Some((tab, owner, started)) = self.state.close_flow_pending_save() {
+            if !started && self.state.save_host_idle() {
+                self.start_close_flow_save(tab, owner, window, cx);
+            }
+            return;
+        }
+        let Some(progress) = self.run_close_flow_step(CloseFlowStep::Advance, cx) else {
+            return;
+        };
+        self.apply_close_flow_progress(progress, true, window, cx);
+    }
+
+    /// 应用一次关闭推进：清理已关闭标签的窗口运行时，再执行后续动作。
+    fn apply_close_flow_progress(
+        &mut self,
+        progress: CloseFlowProgress,
+        remove_window: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let action = progress.action().clone();
+        if !matches!(action, CloseFlowAction::Stopped(_)) {
+            // 关闭序列的中间状态不再显示上一轮保存成功等旧反馈。
+            self.state.feedback = None;
+        }
+        let mut closed_any = false;
+        let mut active_closed = false;
+        for closed in progress.closed() {
+            self.image_tabs.remove(closed.tab());
+            self.remove_image_runtime(closed.tab());
+            closed_any = true;
+            active_closed |= closed.was_active();
+        }
+        if closed_any {
+            self.tab_list_open = false;
+            self.drain_retired(cx);
+        }
+        if active_closed {
+            self.show_active_tab(window, cx);
+            self.reschedule_sessions(window, cx);
+        }
+        match action {
+            CloseFlowAction::Prompt => self.focus_close_prompt(window, cx),
+            CloseFlowAction::Save { tab, owner } => {
+                self.start_close_flow_save(tab, owner, window, cx)
+            }
+            CloseFlowAction::Wait => {
+                self.update_menu(cx);
+                cx.notify();
+            }
+            CloseFlowAction::Finished(finished) => {
+                self.finish_close_flow(finished, remove_window, window, cx)
+            }
+            CloseFlowAction::Stopped(stopped) => self.stop_close_flow(stopped, window, cx),
+            CloseFlowAction::None => {
+                self.update_menu(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// 为关闭序列的保存步骤激活目标标签并发起既有保存意图。
+    ///
+    /// 保存意图只按活动文档工作，所以先绕开用户切换拦截激活目标；输入已在
+    /// 序列推进前结算，这里换视图不会丢待发布键入。
+    fn start_close_flow_save(
+        &mut self,
+        tab: TabId,
+        owner: SessionOwner,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((pending_tab, pending_owner, started)) = self.state.close_flow_pending_save()
+        else {
+            return;
+        };
+        if pending_tab != tab || pending_owner != owner || started {
+            return;
+        }
+        if !self.state.force_activate_tab(tab) {
+            self.feed_close_flow_save_outcome(owner, SaveOutcome::Failed, window, cx);
+            return;
         }
         self.show_active_tab(window, cx);
-        // 关闭流程作废了计时槽；按剩余会话的最早到期重排，不改写任何到期时刻。
+        let Some(intent) = self.state.request_save_intent() else {
+            // 等待类拒绝由后续等待结算继续；真正拒绝（宿主已空闲）按保存失败停止。
+            if self.state.save_host_idle() {
+                self.feed_close_flow_save_outcome(owner, SaveOutcome::Failed, window, cx);
+            }
+            return;
+        };
+        self.run_save_intent(intent, window, cx);
+        self.update_menu(cx);
+        cx.notify();
+    }
+
+    /// 把关闭保存的结算交回序列；迟到或非当前保存的结果被忽略。
+    fn feed_close_flow_save_outcome(
+        &mut self,
+        owner: SessionOwner,
+        outcome: SaveOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(progress) =
+            self.run_close_flow_step(CloseFlowStep::SaveResult { owner, outcome }, cx)
+        else {
+            return;
+        };
+        self.apply_close_flow_progress(progress, true, window, cx);
+    }
+
+    /// 关闭序列全部完成：整窗范围销毁窗口，退出范围交给平台退出，其余恢复焦点与计时。
+    fn finish_close_flow(
+        &mut self,
+        finished: CloseFinished,
+        remove_window: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_list_open = false;
+        self.drain_retired(cx);
+        match self.state.finish_close_flow_scope(finished.scope()) {
+            CloseFlowFinish::QuitApplication => {
+                self.autosave_task = None;
+                self.reset_recovery_tasks();
+                // 窗口留给平台退出统一收尾；这里只推进下一个窗口或请求退出。
+                cx.defer(advance_quit_run);
+                return;
+            }
+            CloseFlowFinish::CloseWindow => {
+                self.autosave_task = None;
+                self.reset_recovery_tasks();
+                if remove_window {
+                    window.remove_window();
+                }
+                return;
+            }
+            CloseFlowFinish::Restore => {}
+        }
+        if let Some(tab) = finished.focus()
+            && self.state.active_tab() != Some(tab)
+        {
+            let _ = self.state.activate_tab(tab);
+        }
+        self.show_active_tab(window, cx);
+        self.reschedule_sessions(window, cx);
+        self.update_menu(cx);
+        cx.notify();
+    }
+
+    /// 关闭序列停止：保留停止标签及其后标签，按原因显示反馈并聚焦原活动项。
+    ///
+    /// 任何关闭序列的停止都取消尚未完成的退出序列：保护行为不能因等待而被绕过。
+    fn stop_close_flow(
+        &mut self,
+        stopped: CloseStopped,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cx.has_global::<QuitRun>() {
+            cx.remove_global::<QuitRun>();
+        }
+        self.state.settle_close_flow_stop(&stopped);
+        self.show_active_tab(window, cx);
         self.reschedule_sessions(window, cx);
         self.update_menu(cx);
         cx.notify();
@@ -4516,6 +5689,12 @@ impl NativeDocumentWindow {
 
     /// 保存意图分派：写盘、图片迁移与目标选择器都在宿主派生。
     fn run_save_intent(&mut self, intent: SaveIntent, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(intent, SaveIntent::Save(_) | SaveIntent::Migrate(_))
+            && let Some((_, owner, false)) = self.state.close_flow_pending_save()
+        {
+            // 真正交给写盘或迁移后才算关闭保存开始；选择目标阶段仍可取消。
+            self.state.mark_close_flow_save_started(owner);
+        }
         match intent {
             SaveIntent::Save(job) => self.start_save(job, window, cx),
             SaveIntent::Migrate(job) => self.start_association(job, window, cx),
@@ -4564,8 +5743,19 @@ impl NativeDocumentWindow {
                     return;
                 }
                 let now = this.now_millis();
+                let selection_for_close = selection.clone();
                 if let Some(intent) = this.state.finish_target_selection(&request, selection, now) {
                     this.run_save_intent(intent, window, cx);
+                } else if this.state.close_flow_active()
+                    && this.state.save_host_idle()
+                    && let Some((_, owner, false)) = this.state.close_flow_pending_save()
+                {
+                    // 关闭保存的目标选择被取消/失败或关联建立被拒绝：按保存问题停止。
+                    let outcome = match &selection_for_close {
+                        Ok(None) | Err(()) => SaveOutcome::SelectorCancelled,
+                        Ok(Some(_)) => SaveOutcome::Failed,
+                    };
+                    this.feed_close_flow_save_outcome(owner, outcome, window, cx);
                 }
                 if let Some(focus) = this.dialog_return_focus.take().or(return_focus.clone()) {
                     focus.focus(window, cx);
@@ -4940,8 +6130,15 @@ impl NativeDocumentWindow {
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.save_task = None;
                 let now = this.now_millis();
-                if let Some(intent) = this.state.association_finished(completion, now) {
+                let next = this.state.association_finished(completion, now);
+                if let Some(intent) = next {
                     this.run_save_intent(intent, window, cx);
+                } else if this.state.close_flow_active()
+                    && this.state.save_host_idle()
+                    && let Some((_, owner, true)) = this.state.close_flow_pending_save()
+                {
+                    // 关闭保存的关联复制失败或取消：按保存问题停止，不能继续关闭。
+                    this.feed_close_flow_save_outcome(owner, SaveOutcome::Failed, window, cx);
                 }
                 this.update_menu(cx);
                 cx.notify();
@@ -5011,8 +6208,26 @@ impl NativeDocumentWindow {
                 if let Some(owner) = this.state.take_external_refresh() {
                     this.check_external_for(owner, ExternalCheckIntent::Focus, window, cx);
                 }
+                // 关闭序列的保存步骤只采纳本次写盘结果；自动保存不会标记为已开始。
+                if let Some((_, pending_owner, true)) = this.state.close_flow_pending_save()
+                    && pending_owner == owner
+                    && let Some(result) = settlement.result
+                    && let Some(progress) = this.run_close_flow_step(
+                        CloseFlowStep::SaveResult {
+                            owner,
+                            outcome: save_outcome_for(result),
+                        },
+                        cx,
+                    )
+                {
+                    this.apply_close_flow_progress(progress, true, window, cx);
+                }
                 // 保存期间到期但被 Busy 挡下的自动保存，或保存期间的新输入，在结算后立即重查。
                 this.autosave_tick(window, cx);
+                // 关闭序列的挂起保存可能一直在等宿主的写盘槽空闲。
+                if this.state.close_flow_active() {
+                    this.pump_close_flow(window, cx);
+                }
                 this.update_menu(cx);
                 cx.notify();
             });
@@ -5023,10 +6238,14 @@ impl NativeDocumentWindow {
     fn cancel_save_wait_action(
         &mut self,
         _: &CancelSaveWait,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.state.cancel_save_wait();
+        let cancelled = self.state.cancel_save_wait();
+        if cancelled && let Some((_, owner, true)) = self.state.close_flow_pending_save() {
+            // 关闭保存被用户取消：停止序列并保留当前与后续标签。
+            self.feed_close_flow_save_outcome(owner, SaveOutcome::SelectorCancelled, window, cx);
+        }
         self.update_menu(cx);
         cx.notify();
     }
@@ -5222,81 +6441,6 @@ impl NativeDocumentWindow {
         let (recoveries, cleanups) = self.state.take_retired();
         self.document_export
             .retire_documents(recoveries, cleanups, cx.background_executor());
-    }
-
-    /// 关闭前捕获当前核心，关闭后在后台读磁盘并只创建证据文件。
-    fn close_with_evidence(&mut self, cx: &mut App) -> bool {
-        if self.active_image_tab().is_some() {
-            // 图片标签没有会话可结算；关窗只放弃展示态。逐标签关闭归 4.3。
-            self.clear_input_state();
-            return true;
-        }
-        // M2 取证在释放前最后采样一次：脏判定与关闭结论只在此时可算。
-        if let Some(evidence) = self.m2_evidence.as_mut()
-            && let Some(document) = self
-                .state
-                .session_mut()
-                .and_then(|session| session.document_mut())
-        {
-            evidence.sample(document);
-        }
-        let unsettled_input = self.has_unsettled_input();
-        let evidence = self.evidence.clone();
-        let m2_evidence = self.m2_evidence.as_mut();
-        let packets = match self.state.close_document_with(unsettled_input, |document| {
-            (
-                evidence
-                    .as_ref()
-                    .map(|evidence| evidence.borrow_mut().closing(document)),
-                m2_evidence.map(|evidence| evidence.closing(document)),
-            )
-        }) {
-            Ok(Some(packets)) => Some(packets),
-            Ok(None) => None,
-            Err(()) => return false,
-        };
-        self.asset_preview.synchronize(None, cx);
-        self.invalidate_document_export();
-        self.invalidate_diagram_output();
-        if let Some((m1_packet, m2_packet)) = packets {
-            self.m2_evidence = None;
-            if let Some(packet) = m1_packet {
-                match packet {
-                    Ok(packet) => {
-                        let closed = self
-                            .state
-                            .session()
-                            .and_then(|session| session.document())
-                            .is_none();
-                        cx.background_executor()
-                            .spawn(async move {
-                                if packet.write(closed).is_err() {
-                                    eprintln!("m1-readonly-evidence write failed");
-                                }
-                            })
-                            .detach();
-                    }
-                    Err(error) => eprintln!("m1-readonly-evidence close failed: {error}"),
-                }
-            }
-            if let Some(packet) = m2_packet {
-                cx.background_executor()
-                    .spawn(async move {
-                        if packet.write().is_err() {
-                            eprintln!("m2-evidence write failed");
-                        }
-                    })
-                    .detach();
-            }
-        }
-        // 关闭成功：取消待办自动保存与恢复计时，丢弃正文帧与排队输入；在途结果按文档身份被拒绝。
-        // 会话已在释放前取消自动保存/关联并构造退役与清理任务。
-        self.autosave_task = None;
-        self.reset_recovery_tasks();
-        // 退役完成后才执行资源清理；同一后台链保证顺序（W4-53）。
-        self.drain_retired(cx);
-        self.clear_input_state();
-        true
     }
 
     /// 立即作废统计值与在途任务；关闭、替换或开始新读取时调用。
@@ -5945,7 +7089,8 @@ impl NativeDocumentWindow {
     }
 
     fn route_tab(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.move_quick_appearance_focus(backward, window, cx)
+        if self.move_close_prompt_focus(backward, window, cx)
+            || self.move_quick_appearance_focus(backward, window, cx)
             || self.move_insert_dialog_focus(backward, window, cx)
             || self.move_context_menu_focus(backward, window, cx)
             || self.move_table_menu_focus(backward, window, cx)
@@ -6824,6 +7969,9 @@ impl Render for NativeDocumentWindow {
             .on_action(cx.listener(Self::dismiss_conflict))
             .on_action(cx.listener(Self::cancel_save_wait_action))
             .on_action(cx.listener(Self::close_document))
+            .on_action(cx.listener(Self::close_other_tabs_action))
+            .on_action(cx.listener(Self::close_all_tabs_action))
+            .on_action(cx.listener(Self::quit_app))
             .on_action(cx.listener(Self::open_find))
             .on_action(cx.listener(Self::format_markdown))
             .on_action(cx.listener(Self::show_table_operations))
@@ -6871,6 +8019,10 @@ impl Render for NativeDocumentWindow {
                 this.drop_images(paths.paths(), window, cx)
             }))
             .on_action(cx.listener(|this, _: &CancelNavigation, window, cx| {
+                if this.state.close_flow_prompt().is_some() {
+                    this.cancel_close_prompt(window, cx);
+                    return;
+                }
                 if this.dismiss_tab_list(window, cx) {
                     return;
                 }
@@ -6970,7 +8122,8 @@ impl Render for NativeDocumentWindow {
             .children(self.render_code_language_menu(window, cx))
             .children(self.render_context_menu(window, cx))
             .children(self.render_insert_dialog(cx))
-            .children(self.render_tab_list(&tab_views, &tab_labels, cx));
+            .children(self.render_tab_list(&tab_views, &tab_labels, cx))
+            .children(self.render_close_prompt(cx));
         #[cfg(debug_assertions)]
         let root = root.on_action(cx.listener(|this, _: &ReportLayout, _, _| {
             if let Some(reader) = &this.reader {

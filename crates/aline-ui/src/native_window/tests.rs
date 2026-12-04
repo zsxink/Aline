@@ -218,6 +218,26 @@ fn document_command_feedback_keys_are_renderable() -> Result<(), Box<dyn Error>>
 }
 
 #[test]
+fn close_prompt_copy_interpolates_the_file_name() -> Result<(), Box<dyn Error>> {
+    for locale in [aline_app_core::Locale::ZhCn, aline_app_core::Locale::En] {
+        let translator = aline_app_core::Translator::embedded(locale)?;
+        let copy = super::NativeWindowCopy::new(translator)?;
+        let title = copy.close_prompt_title("notes.md")?;
+        assert!(title.contains("notes.md"), "标题应带文件名：{title}");
+        for label in [
+            &copy.close_prompt_save,
+            &copy.close_prompt_discard,
+            &copy.close_prompt_cancel,
+            &copy.close_prompt_hint,
+            &copy.close_prompt_untitled,
+        ] {
+            assert!(!label.is_empty(), "关闭询问文案不得为空");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn newly_opened_large_document_defaults_source_with_specific_reason() -> Result<(), Box<dyn Error>>
 {
     let bytes = "中".repeat((4 * 1024 * 1024) / 3 + 1).into_bytes();
@@ -1302,7 +1322,10 @@ fn window_foreign_owner_save_receipt_is_ignored() -> Result<(), Box<dyn Error>> 
     let foreign = SessionOwner::new(WindowId::from_value(999), TabId::from_value(1));
     assert_eq!(
         state.settle_save(foreign, completion),
-        super::SaveSettlement { feedback: None },
+        super::SaveSettlement {
+            feedback: None,
+            result: None
+        },
         "外来标签的写盘回执不得产生反馈"
     );
     assert!(
@@ -1373,7 +1396,10 @@ fn window_autosave_success_is_silent_but_manual_save_reports() -> Result<(), Box
     let completion = job.run();
     assert_eq!(
         state.settle_save(state.owner(), completion),
-        super::SaveSettlement { feedback: None },
+        super::SaveSettlement {
+            feedback: None,
+            result: Some(crate::document::SaveResult::Saved)
+        },
         "自动保存成功必须静默"
     );
     assert_eq!(fs::read(&target)?, b"xa\n", "自动保存应写入磁盘");
@@ -1382,7 +1408,8 @@ fn window_autosave_success_is_silent_but_manual_save_reports() -> Result<(), Box
     assert_eq!(
         state.settle_save(state.owner(), job.run()),
         super::SaveSettlement {
-            feedback: Some("document.save_saved")
+            feedback: Some("document.save_saved"),
+            result: Some(crate::document::SaveResult::Saved)
         },
         "手工保存成功仍须提示"
     );
@@ -3073,6 +3100,40 @@ fn startup_creates_recovery_dirs_and_scans_once() -> Result<(), Box<dyn Error>> 
 
 #[cfg(target_os = "macos")]
 #[test]
+fn new_tab_documents_inherit_window_recovery_configuration() -> Result<(), Box<dyn Error>> {
+    use std::fs;
+
+    let directory = WindowSaveDir::create("aline-window-tab-recovery")?;
+    let home = directory.0.join("home");
+    fs::create_dir_all(home.join("Library/Application Support"))?;
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    state
+        .install_recovery_runtime(production_recovery_with(Some(&home), true))
+        .ok_or("启用后应安装存储")?;
+
+    let first = directory.0.join("first.md");
+    fs::write(&first, b"first\n")?;
+    open_window_document(&mut state, &first, b"first\n")?;
+    assert_eq!(
+        state.arm_recovery(0),
+        Some(10_000),
+        "首标签文档应可布防恢复"
+    );
+
+    let second = directory.0.join("second.md");
+    fs::write(&second, b"second\n")?;
+    assert!(state.prepare_open_target(), "已有文档时应新建承接标签");
+    open_window_document(&mut state, &second, b"second\n")?;
+    assert_eq!(
+        state.arm_recovery(0),
+        Some(10_000),
+        "新标签的文档必须继承窗口恢复配置"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn startup_scan_failure_allows_retry_without_auto_rescan() -> Result<(), Box<dyn Error>> {
     use std::fs;
 
@@ -4577,7 +4638,10 @@ fn tab_views_report_name_path_and_modified_state_per_tab() -> Result<(), Box<dyn
 
 #[cfg(target_os = "macos")]
 #[test]
-fn closing_an_inactive_tab_removes_only_its_own_tab() -> Result<(), Box<dyn Error>> {
+fn close_flow_closes_a_clean_inactive_document_without_switching_active()
+-> Result<(), Box<dyn Error>> {
+    use super::{CloseFlowAction, CloseScope};
+
     let directory = WindowSaveDir::create("aline-tab-close")?;
     let a_path = directory.0.join("a.md");
     let b_path = directory.0.join("b.md");
@@ -4592,10 +4656,12 @@ fn closing_an_inactive_tab_removes_only_its_own_tab() -> Result<(), Box<dyn Erro
     let b_tab = state.active_tab().ok_or("缺少第二个标签")?;
     assert!(state.activate_tab(a_tab));
 
-    assert!(
-        state.close_inactive_tab(b_tab),
-        "未激活的干净标签应可直接关闭"
-    );
+    assert!(state.begin_close_flow(CloseScope::Current, Some(b_tab)));
+    let progress = state.advance_close_flow(false, |_, _| {});
+    assert_eq!(progress.closed().len(), 1);
+    assert_eq!(progress.closed()[0].tab(), b_tab);
+    assert!(!progress.closed()[0].was_active());
+    assert!(matches!(progress.action(), CloseFlowAction::Finished(_)));
     assert_eq!(state.tab_count(), 1);
     assert_eq!(
         state.active_tab(),
@@ -4606,36 +4672,6 @@ fn closing_an_inactive_tab_removes_only_its_own_tab() -> Result<(), Box<dyn Erro
     assert_eq!(views.len(), 1);
     assert_eq!(views[0].id(), a_tab);
     assert_eq!(views[0].name(), Some("a.md"));
-
-    assert!(
-        !state.close_inactive_tab(a_tab),
-        "活动标签必须走常规关闭流程"
-    );
-
-    // 脏的非活动标签保持原样，并给出可执行的阻塞原因。
-    assert!(state.prepare_open_target());
-    open_window_document(&mut state, &b_path, b"b\n")?;
-    let dirty_tab = state.active_tab().ok_or("缺少脏标签")?;
-    let dirty_owner = state.owner();
-    {
-        let document = state
-            .session_mut_at(dirty_owner)
-            .and_then(|session| session.document_mut())
-            .ok_or("缺少脏标签会话")?;
-        let len = document.baseline().source().len();
-        document
-            .edit_core()?
-            .open_block(0..len, SelectionSpec::new(0, 0))?;
-        document.edit_core()?.type_text(1, "x", 0)?;
-    }
-    assert!(state.activate_tab(a_tab));
-    assert!(!state.close_inactive_tab(dirty_tab), "脏标签不得被静默关闭");
-    assert_eq!(state.tab_count(), 2);
-    assert_eq!(
-        state.feedback_key(),
-        Some("document.close_pending_changes"),
-        "应提示先结算未保存编辑"
-    );
     Ok(())
 }
 
@@ -4670,22 +4706,387 @@ fn document_commands_require_an_active_markdown_document() -> Result<(), Box<dyn
 
 #[cfg(target_os = "macos")]
 #[test]
-fn closing_an_inactive_image_tab_needs_no_session() -> Result<(), Box<dyn Error>> {
+fn close_flow_closes_an_inactive_image_tab_without_a_session() -> Result<(), Box<dyn Error>> {
+    use super::{CloseFlowAction, CloseScope};
+
     let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     let document_tab = state.active_tab().ok_or("缺少首个标签")?;
     let image = state
-        .tabs
-        .open_image(PathBuf::from("/tmp/aline-picture.png"))
-        .map_err(|error| error.to_string())?;
+        .open_image_tab(PathBuf::from("/tmp/aline-picture.png"))
+        .ok_or("应可打开图片标签")?;
     assert_eq!(state.active_tab(), Some(image));
     assert!(state.activate_tab(document_tab), "应可切回文档标签");
 
-    assert!(
-        state.close_inactive_tab(image),
-        "图片标签没有会话，应直接关闭"
-    );
+    assert!(state.begin_close_flow(CloseScope::Current, Some(image)));
+    let progress = state.advance_close_flow(false, |_, _| {});
+    assert_eq!(progress.closed().len(), 1);
+    assert_eq!(progress.closed()[0].tab(), image);
+    assert!(!progress.closed()[0].was_active());
+    assert!(matches!(progress.action(), CloseFlowAction::Finished(_)));
     assert_eq!(state.tab_count(), 1);
     assert_eq!(state.active_tab(), Some(document_tab));
+    Ok(())
+}
+
+/// 在指定身份的文档里制造一次未保存编辑；只用于需要脏标签的关闭用例。
+#[cfg(target_os = "macos")]
+fn dirty_window_document(
+    state: &mut super::NativeOpenCoordinator,
+    owner: SessionOwner,
+) -> Result<(), Box<dyn Error>> {
+    let document = state
+        .session_mut_at(owner)
+        .and_then(|session| session.document_mut())
+        .ok_or("缺少目标标签会话")?;
+    let len = document.baseline().source().len();
+    document
+        .edit_core()?
+        .open_block(0..len, SelectionSpec::new(0, 0))?;
+    document.edit_core()?.type_text(1, "x", 0)?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn close_flow_prompts_for_a_dirty_tab_and_discard_closes_only_the_hit_tab()
+-> Result<(), Box<dyn Error>> {
+    use super::{CloseChoice, CloseFlowAction, CloseScope};
+
+    let directory = WindowSaveDir::create("aline-close-flow-discard")?;
+    let a_path = directory.0.join("a.md");
+    let b_path = directory.0.join("b.md");
+    std::fs::write(&a_path, b"a\n")?;
+    std::fs::write(&b_path, b"b\n")?;
+
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    open_window_document(&mut state, &a_path, b"a\n")?;
+    let a_tab = state.active_tab().ok_or("缺少 A 标签")?;
+    assert!(state.prepare_open_target());
+    open_window_document(&mut state, &b_path, b"b\n")?;
+    let b_tab = state.active_tab().ok_or("缺少 B 标签")?;
+    let b_owner = state.owner();
+    dirty_window_document(&mut state, b_owner)?;
+    assert!(state.activate_tab(a_tab));
+
+    assert!(state.begin_close_flow(CloseScope::Current, Some(b_tab)));
+    let progress = state.advance_close_flow(false, |_, _| {});
+    assert!(progress.closed.is_empty(), "询问前不得关闭任何标签");
+    assert!(matches!(progress.action, CloseFlowAction::Prompt));
+    let prompt = state.close_flow_prompt().ok_or("缺少关闭询问")?;
+    assert_eq!(prompt.tab(), b_tab);
+    assert_eq!(prompt.name(), Some("b.md"));
+    assert_eq!(prompt.path(), Some(b_path.as_path()));
+
+    let progress = state
+        .resolve_close_flow(CloseChoice::Discard, false, |_, _| {})
+        .ok_or("丢弃后应有推进结果")?;
+    assert_eq!(progress.closed.len(), 1);
+    assert_eq!(progress.closed[0].tab(), b_tab);
+    assert!(!progress.closed[0].was_active());
+    assert!(matches!(progress.action, CloseFlowAction::Finished(_)));
+    assert_eq!(state.tab_count(), 1);
+    assert_eq!(state.active_tab(), Some(a_tab), "非活动关闭不得切换活动项");
+    assert!(!state.has_tab(b_tab));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn close_flow_cancel_keeps_every_tab_and_releases_the_sequence() -> Result<(), Box<dyn Error>> {
+    use super::{CloseChoice, CloseFlowAction, CloseScope, StopReason};
+
+    let directory = WindowSaveDir::create("aline-close-flow-cancel")?;
+    let a_path = directory.0.join("a.md");
+    let b_path = directory.0.join("b.md");
+    std::fs::write(&a_path, b"a\n")?;
+    std::fs::write(&b_path, b"b\n")?;
+
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    open_window_document(&mut state, &a_path, b"a\n")?;
+    let a_tab = state.active_tab().ok_or("缺少 A 标签")?;
+    assert!(state.prepare_open_target());
+    open_window_document(&mut state, &b_path, b"b\n")?;
+    let b_tab = state.active_tab().ok_or("缺少 B 标签")?;
+    let b_owner = state.owner();
+    dirty_window_document(&mut state, b_owner)?;
+    assert!(state.activate_tab(a_tab));
+
+    assert!(state.begin_close_flow(CloseScope::Current, Some(b_tab)));
+    assert!(matches!(
+        state.advance_close_flow(false, |_, _| {}).action,
+        CloseFlowAction::Prompt
+    ));
+    let progress = state
+        .resolve_close_flow(CloseChoice::Cancel, false, |_, _| {})
+        .ok_or("取消后应有停止结果")?;
+    assert!(progress.closed.is_empty());
+    assert!(
+        matches!(&progress.action, CloseFlowAction::Stopped(_)),
+        "应停止而不是完成：{:?}",
+        progress.action
+    );
+    if let CloseFlowAction::Stopped(stopped) = &progress.action {
+        assert_eq!(stopped.reason(), StopReason::Cancelled);
+        assert_eq!(stopped.tab(), b_tab);
+    }
+    assert_eq!(state.tab_count(), 2);
+    assert_eq!(state.active_tab(), Some(a_tab));
+    assert!(state.has_tab(b_tab), "取消必须保留被询问的标签");
+    assert!(state.close_flow_prompt().is_none());
+    assert!(!state.close_flow_active(), "取消后序列应释放");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn close_flow_save_step_names_the_requested_tab_and_closes_after_saved()
+-> Result<(), Box<dyn Error>> {
+    use super::{CloseChoice, CloseFlowAction, CloseScope};
+    use crate::close_flow::SaveOutcome;
+
+    let directory = WindowSaveDir::create("aline-close-flow-save")?;
+    let a_path = directory.0.join("a.md");
+    let b_path = directory.0.join("b.md");
+    std::fs::write(&a_path, b"a\n")?;
+    std::fs::write(&b_path, b"b\n")?;
+
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    open_window_document(&mut state, &a_path, b"a\n")?;
+    let a_tab = state.active_tab().ok_or("缺少 A 标签")?;
+    assert!(state.prepare_open_target());
+    open_window_document(&mut state, &b_path, b"b\n")?;
+    let b_tab = state.active_tab().ok_or("缺少 B 标签")?;
+    let b_owner = state.owner();
+    dirty_window_document(&mut state, b_owner)?;
+    assert!(state.activate_tab(a_tab));
+
+    assert!(state.begin_close_flow(CloseScope::Current, Some(b_tab)));
+    assert!(matches!(
+        state.advance_close_flow(false, |_, _| {}).action,
+        CloseFlowAction::Prompt
+    ));
+    let progress = state
+        .resolve_close_flow(CloseChoice::Save, false, |_, _| {})
+        .ok_or("保存选择应有推进结果")?;
+    assert!(
+        matches!(&progress.action, CloseFlowAction::Save { .. }),
+        "应请求保存：{:?}",
+        progress.action
+    );
+    if let CloseFlowAction::Save { tab, owner } = &progress.action {
+        assert_eq!(*tab, b_tab);
+        assert_eq!(*owner, b_owner);
+    }
+    assert_eq!(state.tab_count(), 2, "选择保存后标签仍在，等待写盘结算");
+
+    let progress = state
+        .close_flow_save_result(b_owner, SaveOutcome::Saved, false, |_, _| {})
+        .ok_or("保存结算应推进关闭序列")?;
+    assert_eq!(progress.closed.len(), 1);
+    assert_eq!(progress.closed[0].tab(), b_tab);
+    assert!(matches!(progress.action, CloseFlowAction::Finished(_)));
+    assert_eq!(state.tab_count(), 1);
+    assert_eq!(state.active_tab(), Some(a_tab));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn close_flow_save_failure_stops_before_later_tabs_and_keeps_them_intact()
+-> Result<(), Box<dyn Error>> {
+    use super::{CloseChoice, CloseFlowAction, CloseScope, StopReason};
+    use crate::close_flow::SaveOutcome;
+
+    let directory = WindowSaveDir::create("aline-close-flow-stop")?;
+    let paths = ["a.md", "b.md", "c.md"];
+    for name in paths {
+        std::fs::write(directory.0.join(name), name)?;
+    }
+
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    open_window_document(&mut state, &directory.0.join(paths[0]), b"a\n")?;
+    let a_tab = state.active_tab().ok_or("缺少 A 标签")?;
+    assert!(state.prepare_open_target());
+    open_window_document(&mut state, &directory.0.join(paths[1]), b"b\n")?;
+    let b_tab = state.active_tab().ok_or("缺少 B 标签")?;
+    let b_owner = state.owner();
+    dirty_window_document(&mut state, b_owner)?;
+    assert!(state.prepare_open_target());
+    open_window_document(&mut state, &directory.0.join(paths[2]), b"c\n")?;
+    let c_tab = state.active_tab().ok_or("缺少 C 标签")?;
+
+    assert!(state.begin_close_flow(CloseScope::All, None));
+    let progress = state.advance_close_flow(false, |_, _| {});
+    assert_eq!(progress.closed.len(), 1, "干净的首个标签应先关闭");
+    assert_eq!(progress.closed[0].tab(), a_tab);
+    assert!(matches!(progress.action, CloseFlowAction::Prompt));
+    let progress = state
+        .resolve_close_flow(CloseChoice::Save, false, |_, _| {})
+        .ok_or("应请求保存 B")?;
+    assert!(matches!(progress.action, CloseFlowAction::Save { tab, .. } if tab == b_tab));
+    let progress = state
+        .close_flow_save_result(b_owner, SaveOutcome::Failed, false, |_, _| {})
+        .ok_or("保存失败应停止序列")?;
+    assert!(
+        progress.closed.is_empty(),
+        "本次结算没有再关闭标签；此前的关闭已随上一推进上报"
+    );
+    assert!(
+        matches!(&progress.action, CloseFlowAction::Stopped(_)),
+        "应停止：{:?}",
+        progress.action
+    );
+    if let CloseFlowAction::Stopped(stopped) = &progress.action {
+        assert_eq!(stopped.reason(), StopReason::SaveFailed);
+        assert_eq!(stopped.tab(), b_tab);
+        assert_eq!(stopped.closed(), [a_tab]);
+        assert_eq!(stopped.pending(), [b_tab, c_tab]);
+    }
+    assert_eq!(state.tab_count(), 2);
+    assert!(state.has_tab(b_tab));
+    assert!(state.has_tab(c_tab));
+    assert_eq!(state.active_tab(), Some(c_tab), "停止不得关闭后续标签");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn close_flow_stop_feedback_survives_activating_the_focus_tab() -> Result<(), Box<dyn Error>> {
+    use super::{CloseChoice, CloseFlowAction, CloseScope, StopReason};
+    use crate::close_flow::SaveOutcome;
+
+    let directory = WindowSaveDir::create("aline-close-flow-stop-feedback")?;
+    let paths = ["a.md", "b.md", "c.md"];
+    for name in paths {
+        std::fs::write(directory.0.join(name), name)?;
+    }
+
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    open_window_document(&mut state, &directory.0.join(paths[0]), b"a\n")?;
+    let a_tab = state.active_tab().ok_or("缺少 A 标签")?;
+    assert!(state.prepare_open_target());
+    open_window_document(&mut state, &directory.0.join(paths[1]), b"b\n")?;
+    let b_tab = state.active_tab().ok_or("缺少 B 标签")?;
+    let b_owner = state.owner();
+    dirty_window_document(&mut state, b_owner)?;
+    assert!(state.prepare_open_target());
+    open_window_document(&mut state, &directory.0.join(paths[2]), b"c\n")?;
+    let c_tab = state.active_tab().ok_or("缺少 C 标签")?;
+
+    assert!(state.begin_close_flow(CloseScope::All, None));
+    let progress = state.advance_close_flow(false, |_, _| {});
+    assert_eq!(progress.closed[0].tab(), a_tab);
+    let progress = state
+        .resolve_close_flow(CloseChoice::Save, false, |_, _| {})
+        .ok_or("应请求保存 B")?;
+    assert!(matches!(progress.action, CloseFlowAction::Save { tab, .. } if tab == b_tab));
+    let progress = state
+        .close_flow_save_result(b_owner, SaveOutcome::Failed, false, |_, _| {})
+        .ok_or("保存失败应停止序列")?;
+    let CloseFlowAction::Stopped(stopped) = &progress.action else {
+        return Err(format!("应停止：{:?}", progress.action).into());
+    };
+    assert_eq!(stopped.reason(), StopReason::SaveFailed);
+    assert_eq!(stopped.focus(), Some(c_tab));
+
+    // 实窗的保存步骤会先把保存目标 B 激活；停止后要再切回聚焦标签 C。
+    // `activate_tab` 会清掉旧反馈，所以停止原因必须在切换之后才落下。
+    assert!(state.force_activate_tab(b_tab));
+    assert_eq!(state.active_tab(), Some(b_tab));
+    state.settle_close_flow_stop(stopped);
+
+    assert_eq!(state.active_tab(), Some(c_tab));
+    assert_eq!(state.feedback_key(), Some("document.save_failed"));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn close_flow_blocks_tab_changes_and_a_second_close_sequence() -> Result<(), Box<dyn Error>> {
+    use super::CloseScope;
+
+    let directory = WindowSaveDir::create("aline-close-flow-single-queue")?;
+    let a_path = directory.0.join("a.md");
+    let b_path = directory.0.join("b.md");
+    std::fs::write(&a_path, b"a\n")?;
+    std::fs::write(&b_path, b"b\n")?;
+
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    open_window_document(&mut state, &a_path, b"a\n")?;
+    let a_tab = state.active_tab().ok_or("缺少 A 标签")?;
+    assert!(state.prepare_open_target());
+    open_window_document(&mut state, &b_path, b"b\n")?;
+    let b_tab = state.active_tab().ok_or("缺少 B 标签")?;
+    let b_owner = state.owner();
+    dirty_window_document(&mut state, b_owner)?;
+    assert!(state.activate_tab(a_tab));
+
+    assert!(state.begin_close_flow(CloseScope::Current, Some(b_tab)));
+    assert_eq!(
+        state.tab_change_blocker(),
+        Some("document.tab_busy"),
+        "关闭序列是单队列，询问期间禁止切换或再开标签"
+    );
+    assert!(
+        !state.begin_close_flow(CloseScope::All, None),
+        "不得并行第二个关闭序列"
+    );
+    assert!(!state.activate_tab(b_tab), "询问期间不得切换标签");
+    assert_eq!(state.feedback_key(), Some("document.tab_busy"));
+    assert!(state.open_tab().is_none(), "询问期间不得新建标签");
+
+    assert!(matches!(
+        state.advance_close_flow(false, |_, _| {}).action(),
+        super::CloseFlowAction::Prompt
+    ));
+    state
+        .resolve_close_flow(super::CloseChoice::Cancel, false, |_, _| {})
+        .ok_or("取消应结束询问")?;
+    assert_eq!(state.tab_change_blocker(), None, "取消后恢复标签切换");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn finalize_release_retires_clean_sessions_and_keeps_dirty_documents() -> Result<(), Box<dyn Error>>
+{
+    use super::CloseScope;
+
+    let directory = WindowSaveDir::create("aline-finalize-release")?;
+    let a_path = directory.0.join("a.md");
+    let b_path = directory.0.join("b.md");
+    std::fs::write(&a_path, b"a\n")?;
+    std::fs::write(&b_path, b"b\n")?;
+
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    open_window_document(&mut state, &a_path, b"a\n")?;
+    let a_owner = state.owner();
+    assert!(state.prepare_open_target());
+    open_window_document(&mut state, &b_path, b"b\n")?;
+    let b_owner = state.owner();
+    dirty_window_document(&mut state, b_owner)?;
+
+    state.finalize_release();
+    assert!(state.closed, "平台释放必须结算协调器");
+    assert!(
+        state
+            .session_at(a_owner)
+            .and_then(ReadonlySession::document)
+            .is_none(),
+        "干净文档可安全退役恢复材料"
+    );
+    assert!(
+        state
+            .session_at(b_owner)
+            .and_then(ReadonlySession::document)
+            .is_some(),
+        "未保存文档必须原样保留给下次启动恢复"
+    );
+    assert!(!state.close_flow_active(), "释放时丢弃未完成的关闭序列");
+    assert!(
+        !state.begin_close_flow(CloseScope::Current, None),
+        "已结算窗口不得再开始关闭序列"
+    );
     Ok(())
 }
 
@@ -4845,11 +5246,141 @@ fn closing_the_active_image_tab_needs_no_session_and_focuses_the_document()
     Ok(())
 }
 
+/// 关闭序列读取的标签状态：每个标签按自己的内容类别与会话就绪度分级，
+/// 组合优先于未保存差异，未知标签不产生状态。
+#[test]
+fn tab_condition_reads_each_tabs_own_close_state() -> Result<(), Box<dyn Error>> {
+    use crate::TabCondition;
+
+    let mut state = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
+    let document_tab = state.owner().tab();
+    assert_eq!(
+        state.tab_condition_at(document_tab),
+        Some(TabCondition::Clean),
+        "空 Markdown 标签没有文档，直接可关"
+    );
+
+    open_memory_document(&mut state, Path::new("fixture.md"), b"ab")?;
+    assert_eq!(
+        state.tab_condition_at(document_tab),
+        Some(TabCondition::Clean),
+        "刚打开的文档与基线一致"
+    );
+
+    // 组合输入优先于未保存差异：等待组合结束，而不是弹询问。
+    {
+        let document = state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+            .ok_or("应存在文档")?;
+        document
+            .edit_core()?
+            .open_block(0..2, SelectionSpec::new(0, 0))?;
+        document.edit_core()?.type_text(1, "x", 0)?;
+    }
+    assert_eq!(
+        state.tab_condition_at(document_tab),
+        Some(TabCondition::NeedsDecision)
+    );
+    state
+        .session_mut()
+        .and_then(|session| session.document_mut())
+        .ok_or("应存在文档")?
+        .edit_core()?
+        .composition_start("候", 1)?;
+    assert_eq!(
+        state.tab_condition_at(document_tab),
+        Some(TabCondition::Composing),
+        "组合优先于未保存差异"
+    );
+    {
+        let document = state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+            .ok_or("应存在组合文档")?;
+        document.edit_core()?.composition_cancel(2)?;
+        document.checked_undo()?;
+    }
+    assert_eq!(
+        state.tab_condition_at(document_tab),
+        Some(TabCondition::Clean),
+        "取消组合并撤销后重新可关"
+    );
+
+    // 让文档带未保存差异，再打开图片标签：非活动文档仍按自己的会话分级。
+    {
+        let document = state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+            .ok_or("应存在文档")?;
+        document.edit_core()?.type_text(1, "y", 0)?;
+    }
+    let image = state
+        .open_image_tab(PathBuf::from("photo.png"))
+        .ok_or("应可打开图片标签")?;
+    assert_eq!(state.active_tab(), Some(image));
+    assert_eq!(
+        state.tab_condition_at(image),
+        Some(TabCondition::Clean),
+        "图片标签没有草稿与恢复材料"
+    );
+    assert_eq!(
+        state.tab_condition_at(document_tab),
+        Some(TabCondition::NeedsDecision),
+        "非活动文档仍按自己的会话分级"
+    );
+    assert_eq!(
+        state.tab_condition_at(TabId::from_value(9_999)),
+        None,
+        "未知标签不产生状态"
+    );
+    let empty = state.open_tab().ok_or("应可再建空标签")?;
+    assert_eq!(
+        state.tab_condition_at(empty.tab()),
+        Some(TabCondition::Clean),
+        "空标签没有文档，直接可关"
+    );
+    Ok(())
+}
+
+/// 在途保存属于会话级“未结算”，关闭序列必须等待而不是询问或直接关闭。
 #[cfg(target_os = "macos")]
 #[test]
-fn close_all_precheck_reports_the_first_blocked_tab_before_closing_anything()
+fn tab_condition_reports_an_in_flight_save_as_unsettled() -> Result<(), Box<dyn Error>> {
+    let directory = WindowSaveDir::create("aline-tab-condition-save")?;
+    let target = directory.0.join("a.md");
+    std::fs::write(&target, b"x\n")?;
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    open_window_document(&mut state, &target, b"x\n")?;
+    let owner = state.owner();
+
+    let job = state.request_save().ok_or("干净文档应可发起保存")?;
+    assert_eq!(
+        state.tab_condition_at(owner.tab()),
+        Some(crate::TabCondition::Unsettled),
+        "在途保存先等结算"
+    );
+    assert_eq!(
+        state.settle_save(owner, job.run()).feedback,
+        Some("document.save_saved")
+    );
+    assert_eq!(
+        state.tab_condition_at(owner.tab()),
+        Some(crate::TabCondition::Clean),
+        "保存结算后重新可关"
+    );
+    Ok(())
+}
+
+/// 关闭序列执行的标签动作：就绪走常规关闭，未保存差异按已选的放弃处理，
+/// 组合或未结算状态保持标签不动。
+#[cfg(target_os = "macos")]
+#[test]
+fn close_flow_discards_dirty_inactive_and_waits_for_composition_before_closing_active()
 -> Result<(), Box<dyn Error>> {
-    let directory = WindowSaveDir::create("aline-tab-close-all")?;
+    use super::{CloseChoice, CloseFlowAction, CloseScope};
+
+    let directory = WindowSaveDir::create("aline-flow-close-tab")?;
     let a_path = directory.0.join("a.md");
     let b_path = directory.0.join("b.md");
     std::fs::write(&a_path, b"a\n")?;
@@ -4857,15 +5388,11 @@ fn close_all_precheck_reports_the_first_blocked_tab_before_closing_anything()
 
     let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
     open_window_document(&mut state, &a_path, b"a\n")?;
+    let a_tab = state.active_tab().ok_or("缺少首个标签")?;
     assert!(state.prepare_open_target());
     open_window_document(&mut state, &b_path, b"b\n")?;
+    let b_tab = state.active_tab().ok_or("缺少第二个标签")?;
     let b_owner = state.owner();
-    assert_eq!(
-        state.close_all_blocker(),
-        None,
-        "全部干净且就绪时应允许一键关闭"
-    );
-
     {
         let document = state
             .session_mut_at(b_owner)
@@ -4877,11 +5404,194 @@ fn close_all_precheck_reports_the_first_blocked_tab_before_closing_anything()
             .open_block(0..len, SelectionSpec::new(0, 0))?;
         document.edit_core()?.type_text(1, "x", 0)?;
     }
-    assert_eq!(
-        state.close_all_blocker(),
-        Some("document.close_pending_changes"),
-        "任一标签有未保存编辑时不得部分关闭"
+    assert!(state.activate_tab(a_tab));
+
+    assert!(state.begin_close_flow(CloseScope::Current, Some(b_tab)));
+    assert!(matches!(
+        state.advance_close_flow(false, |_, _| {}).action(),
+        CloseFlowAction::Prompt
+    ));
+    let progress = state
+        .resolve_close_flow(CloseChoice::Discard, false, |_, _| {})
+        .ok_or("放弃后应有推进结果")?;
+    assert_eq!(progress.closed().len(), 1);
+    assert_eq!(progress.closed()[0].tab(), b_tab);
+    assert!(!progress.closed()[0].was_active());
+    assert!(matches!(progress.action(), CloseFlowAction::Finished(_)));
+    assert_eq!(state.tab_count(), 1);
+    assert_eq!(state.active_tab(), Some(a_tab), "关闭其它标签不改变活动项");
+    assert!(
+        state.session_at(b_owner).is_none(),
+        "关闭后迟到回执不得命中"
     );
-    assert_eq!(state.tab_count(), 2, "预检不得移除任何标签");
+
+    // 活动组合标签必须先等组合结束；结束后同一序列完成关闭。
+    {
+        let document = state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+            .ok_or("缺少活动文档")?;
+        document
+            .edit_core()?
+            .open_block(0..2, SelectionSpec::new(0, 0))?;
+        document.edit_core()?.composition_start("候", 1)?;
+    }
+    assert!(state.begin_close_flow(CloseScope::Current, None));
+    assert!(matches!(
+        state.advance_close_flow(false, |_, _| {}).action(),
+        CloseFlowAction::Wait
+    ));
+    assert_eq!(state.tab_count(), 1, "组合未结算时不得关闭");
+    state
+        .session_mut()
+        .and_then(|session| session.document_mut())
+        .ok_or("缺少活动文档")?
+        .edit_core()?
+        .composition_cancel(2)?;
+    let progress = state.advance_close_flow(false, |_, _| {});
+    assert_eq!(progress.closed().len(), 1);
+    assert_eq!(progress.closed()[0].tab(), a_tab);
+    assert!(progress.closed()[0].was_active());
+    assert_eq!(state.tab_count(), 0, "最后一个标签关闭后仍是可再建的空窗口");
+    assert!(state.open_tab().is_some(), "最后一个标签关闭后仍可新建");
+
+    // 图片标签没有会话，直接移除。
+    let image = state
+        .open_image_tab(PathBuf::from("photo.png"))
+        .ok_or("应可打开图片标签")?;
+    assert!(state.begin_close_flow(CloseScope::Current, Some(image)));
+    let progress = state.advance_close_flow(false, |_, _| {});
+    assert_eq!(progress.closed().len(), 1);
+    assert_eq!(progress.closed()[0].tab(), image);
+    assert!(!state.has_tab(image), "图片标签关闭后不得残留");
+    assert_eq!(state.tab_count(), 1, "先前新建的空标签仍在");
+    Ok(())
+}
+
+/// 保存结算到关闭序列的分类映射，以及停止原因的反馈键。
+#[test]
+fn save_settlement_maps_to_close_outcomes_and_stop_feedback() {
+    use crate::close_flow::{SaveOutcome, StopReason};
+    use crate::document::SaveResult;
+
+    assert_eq!(
+        super::save_outcome_for(SaveResult::Saved),
+        SaveOutcome::Saved
+    );
+    assert_eq!(
+        super::save_outcome_for(SaveResult::SavedUncertain),
+        SaveOutcome::Failed,
+        "无法确认的写入不得按已保存处理"
+    );
+    assert_eq!(
+        super::save_outcome_for(SaveResult::Conflict),
+        SaveOutcome::Conflict
+    );
+    assert_eq!(
+        super::save_outcome_for(SaveResult::Failed),
+        SaveOutcome::Failed
+    );
+    assert_eq!(
+        super::save_outcome_for(SaveResult::Cancelled),
+        SaveOutcome::SelectorCancelled
+    );
+    assert_eq!(
+        super::save_outcome_for(SaveResult::Stale),
+        SaveOutcome::Failed,
+        "迟到回执不得让关闭序列误以为已保存"
+    );
+
+    assert_eq!(super::save_stop_feedback(StopReason::Cancelled), None);
+    assert_eq!(
+        super::save_stop_feedback(StopReason::SaveFailed),
+        Some("document.save_failed")
+    );
+    assert_eq!(
+        super::save_stop_feedback(StopReason::SaveConflict),
+        Some("document.save_conflict")
+    );
+    assert_eq!(
+        super::save_stop_feedback(StopReason::PermissionDenied),
+        Some("document.save_unavailable")
+    );
+    assert_eq!(
+        super::save_stop_feedback(StopReason::SelectorCancelled),
+        Some("document.save_cancelled")
+    );
+}
+
+#[test]
+fn quit_sequence_starts_ready_windows_in_order_and_quits_at_the_end() {
+    use super::{QuitSequence, QuitStep, QuitWindowState};
+
+    let mut sequence = QuitSequence::new(vec![
+        QuitWindowState::Ready,
+        QuitWindowState::Empty,
+        QuitWindowState::Closed,
+        QuitWindowState::Ready,
+        QuitWindowState::Empty,
+    ]);
+    assert_eq!(sequence.advance(), QuitStep::Start(0));
+    assert_eq!(sequence.advance(), QuitStep::Start(3));
+    assert_eq!(sequence.advance(), QuitStep::Quit);
+}
+
+#[test]
+fn quit_sequence_cancels_when_a_window_is_busy() {
+    use super::{QuitSequence, QuitStep, QuitWindowState};
+
+    let mut sequence = QuitSequence::new(vec![QuitWindowState::Ready, QuitWindowState::Busy]);
+    assert_eq!(sequence.advance(), QuitStep::Start(0));
+    assert_eq!(sequence.advance(), QuitStep::Cancel);
+
+    let mut busy_first = QuitSequence::new(vec![QuitWindowState::Busy, QuitWindowState::Ready]);
+    assert_eq!(busy_first.advance(), QuitStep::Cancel);
+}
+
+#[test]
+fn quit_sequence_without_ready_windows_quits_immediately() {
+    use super::{QuitSequence, QuitStep, QuitWindowState};
+
+    let mut skipped = QuitSequence::new(vec![QuitWindowState::Empty, QuitWindowState::Closed]);
+    assert_eq!(skipped.advance(), QuitStep::Quit);
+
+    let mut empty = QuitSequence::new(Vec::new());
+    assert_eq!(empty.advance(), QuitStep::Quit);
+}
+
+#[test]
+fn quit_scope_finish_leaves_window_release_to_the_platform() -> Result<(), Box<dyn Error>> {
+    use super::{CloseFlowAction, CloseFlowFinish, CloseScope};
+
+    let mut quitting = super::NativeOpenCoordinator::for_test(super::open_limits());
+    assert!(quitting.begin_close_flow(CloseScope::Quit, None));
+    let progress = quitting.advance_close_flow(false, |_, _| {});
+    let finished = match progress.action() {
+        CloseFlowAction::Finished(finished) => finished.clone(),
+        other => return Err(format!("空窗退出范围应直接完成：{other:?}").into()),
+    };
+    assert_eq!(finished.scope(), CloseScope::Quit);
+    assert_eq!(
+        quitting.finish_close_flow_scope(finished.scope()),
+        CloseFlowFinish::QuitApplication
+    );
+    assert!(
+        !quitting.closed,
+        "退出范围不得提前结算窗口，平台退出通知仍要收尾"
+    );
+
+    let mut closing = super::NativeOpenCoordinator::for_test(super::open_limits());
+    assert!(closing.begin_close_flow(CloseScope::Window, None));
+    let progress = closing.advance_close_flow(false, |_, _| {});
+    let finished = match progress.action() {
+        CloseFlowAction::Finished(finished) => finished.clone(),
+        other => return Err(format!("空窗整窗范围应直接完成：{other:?}").into()),
+    };
+    assert_eq!(finished.scope(), CloseScope::Window);
+    assert_eq!(
+        closing.finish_close_flow_scope(finished.scope()),
+        CloseFlowFinish::CloseWindow
+    );
+    assert!(closing.closed, "整窗范围完成后窗口必须结算");
     Ok(())
 }

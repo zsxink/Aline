@@ -25,6 +25,7 @@ mod statistics;
 
 pub use composition::CompositionView;
 pub use doc_core::{CommitOutcome, DocCore, DocError, DocLimits};
+pub(crate) use persistence::CloseStatus;
 
 /// 原生窗口后台输入任务；仅 macOS 窗口适配消费。
 #[cfg(target_os = "macos")]

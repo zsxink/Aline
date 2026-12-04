@@ -2167,8 +2167,15 @@ impl NativeDocumentWindow {
                 .state
                 .finish_save_wait_intent(outcome, self.input_millis())
             {
-                Some(SaveIntent::Save(job)) => self.start_save(job, window, cx),
-                Some(SaveIntent::Migrate(job)) => self.start_association(job, window, cx),
+                Some(intent @ (SaveIntent::Save(_) | SaveIntent::Migrate(_))) => {
+                    // 结算入口只持有 `&Window`；保存分派在事件结束后取可变窗口执行。
+                    let weak = cx.entity().downgrade();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.run_save_intent(intent, window, cx);
+                        });
+                    });
+                }
                 Some(SaveIntent::ChooseTarget(kind)) => {
                     if let Some(request) = self.state.ready_target() {
                         let weak = cx.entity().downgrade();
@@ -2184,6 +2191,23 @@ impl NativeDocumentWindow {
                 // 等待已由协调器按拒绝/取消路径结算，保留其反馈。
                 None => {}
             }
+        }
+        // 关闭保存进行期间的新编辑必须让序列在写盘结算后重新询问，不能直接丢弃。
+        if changed
+            && let Some((tab, owner, true)) = self.state.close_flow_pending_save()
+            && owner == self.state.owner()
+        {
+            self.state.close_flow_edited(tab);
+        }
+        // 输入屏障解除后推进等待中的关闭序列；无序列时这是空操作。
+        // 结算入口只持有 `&Window`，用 defer 在本次事件结束后取可变窗口推进。
+        if self.state.close_flow_active() {
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.pump_close_flow(window, cx);
+                });
+            });
         }
         cx.notify();
     }

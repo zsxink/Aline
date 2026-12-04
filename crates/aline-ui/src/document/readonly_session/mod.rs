@@ -1484,11 +1484,6 @@ impl ReadonlyDocument {
         }
     }
 
-    /// 关闭是否就绪；与关闭流程使用同一判定，供批量预检不碰文档。
-    pub(crate) fn close_ready(&mut self) -> bool {
-        self.close_status() == CloseStatus::Ready
-    }
-
     /// 捕获清理任务所需的恢复引用上下文；不移动资源目录，供替换在
     /// `prepare` 成功后再退役旧文档资源。
     pub(crate) fn recovery_cleanup_context(&self) -> Option<(RecoveryStore, RecoveryDocumentId)> {
@@ -2991,10 +2986,41 @@ impl ReadonlySession {
         &mut self,
         before_close: impl FnOnce(&ReadonlyDocument) -> T,
     ) -> Result<Option<T>, CloseDisposition> {
+        if self
+            .document
+            .as_mut()
+            .is_some_and(|document| document.close_status() != CloseStatus::Ready)
+        {
+            return Err(CloseDisposition::Refused);
+        }
+        Ok(self.release_document_with(before_close))
+    }
+
+    /// 放弃未保存差异并关闭；只拒绝仍在等待结算的文档。
+    ///
+    /// 与 [`Self::close_document_with`] 共用资源退役序列；区别只在允许
+    /// `NeedsDecision`（未保存编辑、保存失败/冲突/不确定）。`Waiting`
+    /// （关联、组合、在途写）必须先结算，不能直接丢弃。
+    pub(crate) fn discard_document_with<T>(
+        &mut self,
+        before_close: impl FnOnce(&ReadonlyDocument) -> T,
+    ) -> Result<Option<T>, CloseDisposition> {
+        if self
+            .document
+            .as_mut()
+            .is_some_and(|document| document.close_status() == CloseStatus::Waiting)
+        {
+            return Err(CloseDisposition::Refused);
+        }
+        Ok(self.release_document_with(before_close))
+    }
+
+    /// 释放已判定可关闭的文档：先退役恢复谱系与资源，再让关闭回调看到已收口的文档。
+    fn release_document_with<T>(
+        &mut self,
+        before_close: impl FnOnce(&ReadonlyDocument) -> T,
+    ) -> Option<T> {
         let close_value = if let Some(document) = self.document.as_mut() {
-            if document.close_status() != CloseStatus::Ready {
-                return Err(CloseDisposition::Refused);
-            }
             // 释放准备（W4-53）：先取消计时与关联、捕获恢复上下文并退役谱系、
             // 构造资源清理任务，最后才让证据回调看到已收口的文档。
             document.cancel_autosave();
@@ -3015,7 +3041,7 @@ impl ReadonlySession {
         self.document = None;
         #[cfg(any(test, target_os = "macos"))]
         self.downgrades.clear();
-        Ok(close_value)
+        close_value
     }
 
     /// 关闭当前文档并取消在途候选；未结算编辑时保留文档。
@@ -3599,6 +3625,169 @@ mod tests {
                 .resources
                 .is_none()
         );
+        Ok(())
+    }
+
+    /// 打开一个挂接恢复存储的可编辑会话；用于谱系退役断言。
+    #[cfg(target_os = "macos")]
+    fn recovery_session(
+        home: &Path,
+        path: &Path,
+        config: RecoveryConfig,
+        bytes: &'static [u8],
+    ) -> Result<ReadonlySession, Box<dyn Error>> {
+        let max = 4096;
+        let limits = ReadonlyOpenLimits::new(
+            StorageBudget::new(max),
+            DocLimits::new(
+                TextBudget::new(max),
+                LineIndexBudget::new(128),
+                HistoryBudget::new(16, max),
+            ),
+            ParseConfig::m0(),
+            ParseBudget::m0(),
+        )
+        .with_editing();
+        let mut session = ReadonlySession::new(limits);
+        session.configure_temp_root(Some(
+            TempRoot::open_or_create(home).map_err(|error| format!("{error:?}"))?,
+        ));
+        session
+            .configure_recovery(Some(config))
+            .map_err(|error| format!("{error:?}"))?;
+        let request = session.request_open()?;
+        let job = session
+            .accept_selection(&request, Some(vec![path.to_path_buf()]))?
+            .ok_or("missing open job")?;
+        assert!(matches!(
+            session.accept_open(job.read_with(&Files(bytes))),
+            OpenDisposition::Applied
+        ));
+        Ok(session)
+    }
+
+    /// 布防并走完一次恢复准备与发布；返回失败时带出阶段。
+    #[cfg(target_os = "macos")]
+    fn publish_recovery(session: &mut ReadonlySession, now: u64) -> Result<(), Box<dyn Error>> {
+        let document = session.document_mut().ok_or("missing document")?;
+        document.recovery_arm(0);
+        assert!(matches!(
+            document.recovery_poll(now),
+            Some(RecoveryAction::Fire)
+        ));
+        let job = match document.recovery_start(now) {
+            Some(RecoveryStart::Prepare(job)) => job,
+            other => return Err(format!("期望恢复准备，实际 {other:?}").into()),
+        };
+        let prepared = job.run();
+        let job = match document.recovery_prepared(prepared, now) {
+            Some(RecoveryStart::Publish(job)) => job,
+            other => return Err(format!("期望恢复发布，实际 {other:?}").into()),
+        };
+        let settlement = job.run();
+        assert_eq!(document.recovery_settled(settlement, now), None);
+        Ok(())
+    }
+
+    /// 放弃关闭允许未保存差异，但只退役本文档的恢复谱系。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn discard_closes_a_dirty_document_and_retires_only_its_recovery_lineage()
+    -> Result<(), Box<dyn Error>> {
+        use crate::document::{
+            RecoveryConfig, RecoveryRoot, RecoveryStore, RetireOutcome, UnavailableResources,
+        };
+        use std::sync::Arc;
+
+        let home = TempHome::create("discard-lineage")?;
+        let root_path = home.path().join("recovery");
+        std::fs::create_dir(&root_path)?;
+        let root = RecoveryRoot::open(&root_path).map_err(|error| format!("{error:?}"))?;
+        let store = RecoveryStore::open(root).map_err(|error| format!("{error:?}"))?;
+        let config = RecoveryConfig {
+            store: store.clone(),
+            resources: Arc::new(UnavailableResources),
+        };
+
+        let mut first =
+            recovery_session(home.path(), Path::new("first.md"), config.clone(), b"first")?;
+        {
+            let document = first.document_mut().ok_or("first document")?;
+            document
+                .edit_core()?
+                .open_block(0..5, SelectionSpec::new(0, 0))?;
+            document.edit_core()?.type_text(1, "甲", 0)?;
+        }
+        publish_recovery(&mut first, 10_000)?;
+        let scan = store.scan().map_err(|error| format!("{error:?}"))?;
+        assert_eq!(scan.lineages.len(), 1);
+        let first_lineage = scan.lineages[0].document;
+
+        let mut second = recovery_session(home.path(), Path::new("second.md"), config, b"second")?;
+        {
+            let document = second.document_mut().ok_or("second document")?;
+            document
+                .edit_core()?
+                .open_block(0..6, SelectionSpec::new(0, 0))?;
+            document.edit_core()?.type_text(1, "乙", 0)?;
+        }
+        publish_recovery(&mut second, 20_000)?;
+        let scan = store.scan().map_err(|error| format!("{error:?}"))?;
+        assert_eq!(scan.lineages.len(), 2);
+        let second_lineage = scan
+            .lineages
+            .iter()
+            .map(|lineage| lineage.document)
+            .find(|document| *document != first_lineage)
+            .ok_or("缺少第二文档谱系")?;
+        assert!(first.document().is_some(), "第一文档仍在");
+
+        assert_eq!(
+            first.discard_document_with(|_| ()),
+            Ok(Some(())),
+            "未保存差异允许放弃关闭"
+        );
+        assert!(first.document().is_none());
+        let retired = first.take_retired_recoveries();
+        assert_eq!(retired.len(), 1, "只退役本文档的谱系");
+        for job in retired {
+            assert!(matches!(job.run(), RetireOutcome::Retired { .. }));
+        }
+        assert!(
+            first.take_retired_cleanups().is_empty(),
+            "无资源目录时不应产生清理任务"
+        );
+
+        let scan = store.scan().map_err(|error| format!("{error:?}"))?;
+        assert_eq!(scan.lineages.len(), 1, "另一文档的恢复谱系必须保留");
+        assert_eq!(scan.lineages[0].document, second_lineage);
+        assert!(
+            scan.recoverable_lineages().len() == 1,
+            "保留的谱系仍应可恢复"
+        );
+        assert!(second.document().is_some());
+        Ok(())
+    }
+
+    /// 组合等待期间放弃关闭必须拒绝；组合结束后才可释放。
+    #[test]
+    fn discard_refuses_a_composing_document_until_composition_ends() -> Result<(), Box<dyn Error>> {
+        let mut session = editable_session(b"base")?;
+        let document = session.document_mut().ok_or("document")?;
+        document
+            .edit_core()?
+            .open_block(0..4, SelectionSpec::new(0, 0))?;
+        document.edit_core()?.composition_start("候", 1)?;
+        assert_eq!(
+            session.discard_document_with(|_| ()),
+            Err(CloseDisposition::Refused),
+            "组合等待属于未结算状态"
+        );
+        assert!(session.document().is_some(), "拒绝后文档保留");
+        let document = session.document_mut().ok_or("document")?;
+        document.edit_core()?.composition_cancel(2)?;
+        assert!(session.discard_document_with(|_| ()).is_ok());
+        assert!(session.document().is_none());
         Ok(())
     }
 }
