@@ -17,6 +17,9 @@ mod readonly_session;
 mod recovery;
 mod resource;
 mod resources;
+/// 可寻址的多标签文档会话槽；原生多窗接线前只由 crate 内测试驱动。
+#[cfg_attr(not(test), allow(dead_code))]
+mod session_slots;
 mod snapshot;
 mod statistics;
 
@@ -103,3 +106,6 @@ pub use readonly_session::{
     ReadonlyOpenPhase, ReadonlySession,
 };
 pub use resource::{ResourceReference, WeakResourceReference};
+/// 可寻址的多标签文档会话槽；原生多窗接线（3.x）前只由 crate 内测试驱动。
+#[allow(unused_imports)]
+pub(crate) use session_slots::{MarkdownSessions, SessionInsertError};
