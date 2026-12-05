@@ -46,6 +46,7 @@ from drive_m5_multiwindow import (  # noqa: E402
     STARTUP_TIMEOUT,
     DriverError,
     PANEL_TITLES,
+    matches_phrase,
     normalize_ocr,
     real_cua_socket,
     sha256,
@@ -110,13 +111,17 @@ class Driver(ShellDriver):
             f"树里没有 {label!r}：{json.dumps(self.tree_labels(state), ensure_ascii=False)}")
 
     def find_label(self, state, label, role=None):
-        for element in state.get("elements") or []:
+        # 纯几何元素（如 AXSplitter）只出现在 observations 里，没有元素令牌；
+        # 查找时合并两类节点，点击仍走像素坐标。
+        nodes = (list(state.get("elements") or [])
+                 + list(state.get("observations") or []))
+        for element in nodes:
             if element.get("label") != label:
                 continue
             if role is not None and element.get("role") != role:
                 continue
             return element
-        labels = [element.get("label") or "" for element in state.get("elements") or []]
+        labels = [element.get("label") or "" for element in nodes]
         raise DriverError(f"找不到 {label!r}（角色 {role}）："
                           + json.dumps(labels, ensure_ascii=False))
 
@@ -135,15 +140,41 @@ class Driver(ShellDriver):
         self.click_element(window_id, self.find_label(state, label, role), note,
                            pixel=pixel)
 
+    def ensure_tree_row_visible(self, window_id, label, attempts=12):
+        """滚到目标行进入列表可视区；像素点击只对屏幕上可见的行有效。
+
+        树行无障碍帧是屏幕坐标，长列表里首屏外的行帧会落到窗口下方，
+        直接按帧点击会打到窗口外。可视上界取视图页签下方，下界取底部
+        「打开文件夹…」按钮上方。
+        """
+        window = self.window_by_id(window_id)
+        bounds = window["bounds"]
+        top = bounds["y"] + 150.0
+        for _ in range(attempts):
+            state = self.elements(window_id, f"确认树行 {label} 可见")
+            row = self.tree_item(state, label)
+            bottom = self.find_label(
+                state, "打开文件夹…", "AXButton")["frame"]["y"] - 4.0
+            frame = row["frame"]
+            if top <= frame["y"] and frame["y"] + frame["h"] <= bottom:
+                return state
+            anchor_y = (top + bottom) / 2.0
+            # 向下滚 delta_y 为负，向上滚为正（与第 4 步的滚轮方向一致）。
+            delta = -300.0 if frame["y"] > bottom else 300.0
+            self.scroll_at(window_id, frame["x"] + 20.0, anchor_y, 0, delta,
+                           f"滚动列表露出 {label}")
+        raise DriverError(f"滚动后仍看不到树行 {label!r}")
+
     def click_tree_item(self, window_id, label, note):
         """树行按像素点击：鼠标按下要经过真实命中测试才会转移焦点。"""
-        state = self.elements(window_id, f"查找树行 {label}")
+        state = self.ensure_tree_row_visible(window_id, label)
         self.click_element(window_id, self.tree_item(state, label), note, pixel=True)
 
     def press_shift_tab(self, window_id, note):
-        self.cua.call("press_key", {
+        # 组合键走 hotkey；press_key 只适合单键（与其余 M5 驱动一致）。
+        self.cua.call("hotkey", {
             "pid": self.pid, "window_id": window_id, "session": SESSION,
-            "key": "tab", "modifiers": ["shift"],
+            "keys": ["shift", "tab"],
             "delivery_mode": "foreground"}, note)
         time.sleep(0.4)
 
@@ -308,12 +339,12 @@ class Driver(ShellDriver):
         time.sleep(0.8)
 
     def drag_resize_handle(self, window_id, state, note):
-        """从侧栏右缘手柄向右拖动；使用窗口局部点坐标乘系统缩放。"""
-        desktop = self.cua.json("get_desktop_state", {
-            "screenshot_out_file": str(self.evidence / "desktop-for-drag.png"),
-            "max_image_dimension": 200,
-        }, "读取拖拽坐标缩放")
-        scale = desktop.get("scale_factor") or 2.0
+        """从侧栏右缘手柄向右拖动。
+
+        drag 的坐标空间是窗口截图像素，而 AX 帧是屏幕点；每轮用刚截下的
+        窗口图宽度除以窗口点宽度得到本轮的像素缩放，不能拿 Retina 的
+        backing scale 代替（截图会被 max_image_dimension 缩小）。
+        """
         window = self.window_by_id(window_id)
         bounds = window["bounds"]
         splitter = self.find_label(state, "调整侧栏宽度")
@@ -324,12 +355,16 @@ class Driver(ShellDriver):
         attempts = []
         for mode in ("foreground", "background"):
             # 拖拽要求先在同一会话里读过该窗口的截图。
+            screenshot = self.evidence / f"resize-before-{mode}.png"
             self.cua.call("get_window_state", {
                 "pid": self.pid, "window_id": window_id, "session": SESSION,
                 "include_accessibility_tree": False,
                 "include_screenshot": True,
-                "screenshot_out_file": str(self.evidence / f"resize-before-{mode}.png"),
+                "screenshot_out_file": str(screenshot),
             }, "拖拽前建立截图上下文")
+            from PIL import Image
+            with Image.open(screenshot) as image:
+                scale = image.width / float(bounds["width"])
             from_x = local_x * scale
             from_y = local_y * scale
             to_x = (local_x + RESIZE_DELTA) * scale
@@ -394,7 +429,9 @@ def stderr_text(evidence):
 def main():
     evidence = output_directory(CHECK_NAME)
     work_dir = Path(tempfile.mkdtemp(prefix="aline-m5-sidebar-bin-"))
-    home = Path(tempfile.mkdtemp(prefix="aline-m5-sidebar-home-"))
+    # 单实例套接字位于 HOME/Library/Application Support；macOS sun_path 上限
+    # 100 字节，/var/folders 下的临时 HOME 会超过，必须放短路径 /tmp。
+    home = Path(tempfile.mkdtemp(prefix="aline-m5-sidebar-home-", dir="/tmp"))
     (home / "Library" / "Application Support").mkdir(parents=True, exist_ok=True)
     fixture = Path(tempfile.mkdtemp(prefix="aline-m5-sidebar-fixture-"))
     workspace_root = fixture_files(fixture)
@@ -473,7 +510,7 @@ def main():
         lines, text = driver.capture_ocr(main_id, "outline-no-document")
         record("empty_outline_reports_no_document",
                not driver.tree_items(state)
-               and "没有打开的文档" in text.replace(" ", ""),
+               and matches_phrase(text, "没有打开的文档"),
                "文字：" + json.dumps(lines, ensure_ascii=False))
         driver.click_label(main_id, "文件视图", "切回文件视图")
 
@@ -546,24 +583,36 @@ def main():
             main_id, lambda values: "guide.md" in values and "deep.md" in values,
             "等待批量展开完成", timeout=15.0)
         expanded_labels = driver.tree_labels(state)
+        # 翻转的是树头按钮文案，不在树行列表里；分别读取按钮与行。
+        expanded_buttons = driver.button_labels(state)
         driver.click_label(main_id, "收起所有子文件夹", "点按批量收起")
         state = driver.wait_tree_labels(
             main_id, lambda values: "guide.md" not in values and "deep.md" not in values,
             "等待批量收起完成")
+        collapsed_buttons = driver.button_labels(state)
         record("batch_expand_and_collapse_flip_and_hide_rows",
-               "收起所有子文件夹" in expanded_labels and "guide.md" in expanded_labels
-               and "deep.md" in expanded_labels,
+               "收起所有子文件夹" in expanded_buttons
+               and "guide.md" in expanded_labels and "deep.md" in expanded_labels
+               and "展开所有子文件夹" in collapsed_buttons,
                "展开后条目数=" + str(len(expanded_labels))
+               + "；展开后按钮=" + json.dumps(expanded_buttons, ensure_ascii=False)
+               + "；收起后按钮=" + json.dumps(collapsed_buttons, ensure_ascii=False)
                + "；收起后条目：" + json.dumps(driver.tree_labels(state),
                                               ensure_ascii=False))
 
         # 6. 键盘焦点可达：点击 docs 行后 Shift+Tab 回到批量按钮并回车收起。
+        #    第 4 步为了验证树头固定把列表滚下去了，docs 行已在视口上方
+        #    （帧 y 为负），像素点击前先滚回树顶。
+        driver.scroll_at(main_id, anchor_x, anchor_y, 0, 480, "滚回树顶")
         driver.click_tree_item(main_id, "docs", "点击 docs 行展开并取得焦点")
+        driver.state(main_id, "截取点击 docs 后的焦点", screenshot="focus-after-docs.png")
         driver.wait_tree_labels(main_id,
                                 lambda values: "guide.md" in values,
                                 "等待 docs 展开")
         driver.press_shift_tab(main_id, "Shift+Tab 回到树头批量按钮")
+        driver.state(main_id, "截取 Shift+Tab 后的焦点", screenshot="focus-after-shift-tab.png")
         driver.press(main_id, "return", "回车触发批量收起")
+        driver.state(main_id, "截取回车后的界面", screenshot="focus-after-return.png")
         state = driver.wait_tree_labels(
             main_id, lambda values: "guide.md" not in values,
             "等待键盘批量收起生效")

@@ -212,7 +212,9 @@ def fixture_files(directory):
 def main():
     evidence = output_directory(CHECK_NAME)
     work_dir = Path(tempfile.mkdtemp(prefix="aline-m5-shell-bin-"))
-    home = Path(tempfile.mkdtemp(prefix="aline-m5-shell-home-"))
+    # 单实例套接字位于 HOME/Library/Application Support；macOS sun_path 上限
+    # 100 字节，/var/folders 下的临时 HOME 会超过，必须放短路径 /tmp。
+    home = Path(tempfile.mkdtemp(prefix="aline-m5-shell-home-", dir="/tmp"))
     (home / "Library" / "Application Support").mkdir(parents=True, exist_ok=True)
     fixture = Path(tempfile.mkdtemp(prefix="aline-m5-shell-fixture-"))
     socket = real_cua_socket()

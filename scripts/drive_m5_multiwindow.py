@@ -73,6 +73,12 @@ def normalize_ocr(value):
     return "".join(ch for ch in value if not ch.isspace() and ch not in ".。·")
 
 
+def matches_phrase(text, phrase):
+    """OCR 容错包含：Vision 偶尔漏读结构助词「的」（与 M4 驱动同一处理）。"""
+    return (normalize_ocr(phrase).replace("的", "")
+            in normalize_ocr(text).replace("的", ""))
+
+
 def real_cua_socket():
     """隔离 HOME 后仍指向真实守护进程套接字。"""
     explicit = os.environ.get(SOCKET_ENV)

@@ -1230,12 +1230,6 @@ impl NativeDocumentWindow {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.set_sidebar_view(view, window, cx);
             }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                    this.set_sidebar_view(view, window, cx);
-                    cx.stop_propagation();
-                }
-            }))
             .child(label)
             .when(selected, |tab| {
                 tab.child(
@@ -1424,12 +1418,6 @@ impl NativeDocumentWindow {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.sidebar_header_action(action, window, cx);
-                    }))
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                            this.sidebar_header_action(action, window, cx);
-                            cx.stop_propagation();
-                        }
                     }))
             })
             .child(glyph)
@@ -2200,12 +2188,6 @@ impl NativeDocumentWindow {
             .focus(move |style| style.border_color(rgb(colors.accent)))
             .hover(move |style| style.bg(rgba(colors.hover)))
             .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    action(this, window, cx);
-                    cx.stop_propagation();
-                }
-            }))
             .child(label)
             .into_any_element()
     }
@@ -2253,7 +2235,6 @@ impl NativeDocumentWindow {
             ROW_FILE_SPACER
         };
         let click_path = path.clone();
-        let key_path = path.clone();
         let menu_path = path.clone();
         let drag = path_actions::TreeDrag::new(self.state.window(), path.clone());
         let keyboard_context_path = path.clone();
@@ -2291,9 +2272,8 @@ impl NativeDocumentWindow {
             }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
-                    "enter" | "space" => {
-                        this.activate_sidebar_row(key_path.clone(), directory, window, cx);
-                    }
+                    // enter/space 是 Div 内建的键盘点击（按键抬起时触发 on_click），
+                    // 这里不能再激活一次。
                     "menu" | "f10"
                         if event.keystroke.key == "menu" || event.keystroke.modifiers.shift =>
                     {
@@ -2413,12 +2393,6 @@ impl NativeDocumentWindow {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_workspace_folder(&OpenFolder, window, cx);
                     }))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                            this.open_workspace_folder(&OpenFolder, window, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
                     .child(label),
             )
     }
@@ -2533,12 +2507,6 @@ impl NativeDocumentWindow {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.jump_to_outline_offset(offset, cx);
             }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                    this.jump_to_outline_offset(offset, cx);
-                    cx.stop_propagation();
-                }
-            }))
             .child(div().w_full().min_w_0().truncate().child(title))
             .into_any_element()
     }
@@ -2576,12 +2544,6 @@ impl NativeDocumentWindow {
             .focus(move |style| style.border_color(rgb(accent)))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_sidebar(&ToggleSidebar, window, cx);
-            }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                    this.toggle_sidebar(&ToggleSidebar, window, cx);
-                    cx.stop_propagation();
-                }
             }))
             .child(SIDEBAR_TOGGLE_GLYPH)
             .into_any_element()
