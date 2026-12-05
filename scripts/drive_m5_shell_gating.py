@@ -88,7 +88,10 @@ class Driver(TabDriver):
         time.sleep(0.8)
 
     # 菜单项归属：AppKit 只在菜单打开时逐项校验可用性；折叠状态下的
-    # enabled 是上一次校验的缓存，不能代表当前分派路径。
+    # enabled 是上一次校验的缓存，不能代表当前分派路径。逐菜单按 Escape
+    # 会与菜单自身的收起竞态，迟到的按键落到窗口上会关掉设置页，后续
+    # 读数就测到了编辑器页；所以菜单之间直接切下一个标题，全部读完只
+    # 收一次。
     MENUS = [
         (["文件"], ["保存", "关闭文档", "新建窗口"]),
         (["编辑"], ["查找…"]),
@@ -118,8 +121,18 @@ class Driver(TabDriver):
         previous = path.read_text(encoding="utf-8") if path.exists() else ""
         write_text(path, previous + f"{label}: {self.frontmost_app()}\n")
 
-    def menu_states(self, window_id, note):
-        """逐个打开菜单读取校验后的启用状态，读完按 Escape 收起。"""
+    def settings_page_open(self, window_id):
+        """设置页以「返回编辑器」按钮为在屏标志。"""
+        state = self.elements(window_id, "读取设置页控件")
+        return "返回编辑器" in self.button_labels(state)
+
+    def menu_states(self, window_id, note, expect_settings_page=False):
+        """依次打开菜单读取校验后的启用状态，末尾一次收起菜单。
+
+        expect_settings_page 时在每个菜单读数后确认设置页仍在屏，读数
+        才归属设置页；否则读数归属当前编辑器页。菜单必须真的收起，
+        否则后续键盘输入会先被菜单吃掉。
+        """
         states = {}
         for path, labels in self.MENUS:
             opened = note + "：" + "›".join(path)
@@ -130,18 +143,49 @@ class Driver(TabDriver):
                 "query": "|".join(labels), "tree_format": "elements",
                 "include_screenshot": False, "max_elements": 800,
             }, "读取菜单 " + opened)
+            # 只有真正打开的菜单才逐项校验；折叠菜单会给出上一次的缓存
+            # 状态。查询项带帧才说明菜单在屏，否则读数不可用。
+            missing = [
+                label for label in labels
+                if not any(element.get("role") == "AXMenuItem"
+                           and element.get("label") == label
+                           and element.get("frame")
+                           for element in result.get("elements") or [])
+            ]
+            if missing:
+                raise DriverError(
+                    "菜单未在屏上：" + opened + "；缺少 "
+                    + json.dumps(missing, ensure_ascii=False))
             for element in result.get("elements") or []:
                 label = element.get("label")
                 if (element.get("role") == "AXMenuItem"
                         and label in labels and label not in states):
                     states[label] = bool(element.get("enabled", True))
             write_json(self.evidence / "menu-states.json", states)
-            self.cua.call("press_key", {
+            if expect_settings_page and not self.settings_page_open(window_id):
+                raise DriverError("读取菜单期间设置页被意外关闭：" + opened)
+        self.press(window_id, "escape", "收起菜单 " + note)
+        last_labels = self.MENUS[-1][1]
+        on_screen = None
+        for attempt in range(3):
+            result = self.cua.json("get_window_state", {
                 "pid": self.pid, "window_id": window_id, "session": SESSION,
-                "key": "escape", "delivery_mode": "foreground",
-            }, "收起菜单 " + opened)
-            time.sleep(0.4)
-        return states
+                "query": "|".join(last_labels), "tree_format": "elements",
+                "include_screenshot": False, "max_elements": 800,
+            }, "确认菜单已收起")
+            on_screen = [
+                element.get("label")
+                for element in result.get("elements") or []
+                if element.get("role") == "AXMenuItem"
+                and element.get("label") in last_labels
+                and element.get("frame")
+            ]
+            if not on_screen:
+                return states
+            self.press(window_id, "escape",
+                       f"再次收起菜单（第 {attempt + 1} 次）")
+        raise DriverError(
+            "菜单未能收起：" + json.dumps(on_screen, ensure_ascii=False))
 
     def capture_ocr(self, window_id, name):
         lines = self.capture_text(window_id, name)
@@ -345,8 +389,9 @@ def main():
                f"标题 {driver.window_by_id(main_id).get('title')!r}")
 
         # 4. Tab 到达工具栏导出开关，Enter 展开再收起。
+        # 工具栏最左的侧栏开关是首个焦点站，故比无侧栏时多按一次 Tab。
         driver.focus_window(main_id)
-        for step in range(1, 4):
+        for step in range(1, 5):
             driver.press(main_id, "tab", f"第 {step} 次 Tab")
             driver.state(main_id, f"截图第 {step} 次 Tab 焦点",
                          screenshot=f"keyboard-tab-{step}.png")
@@ -428,7 +473,8 @@ def main():
                 break
             except DriverError:
                 time.sleep(0.3)
-        states = driver.menu_states(main_id, "读取设置页菜单状态")
+        states = driver.menu_states(main_id, "读取设置页菜单状态",
+                                    expect_settings_page=True)
         disabled = [label for label in DOCUMENT_COMMANDS if states.get(label) is not False]
         enabled = [label for label in SETTINGS_COMMANDS if states.get(label) is not True]
         record("settings_page_disables_document_commands",
