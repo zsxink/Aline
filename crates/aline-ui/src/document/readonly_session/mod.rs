@@ -342,8 +342,6 @@ impl RebindPathError {
             SaveError::ForeignDocument | SaveError::StaleAssociation | SaveError::NoQueuedWrite => {
                 Self::Busy
             }
-            #[cfg(test)]
-            SaveError::InconsistentBaseline => Self::Busy,
         }
     }
 }
@@ -452,7 +450,6 @@ impl ReadonlyDocument {
     /// 恢复材料，暂停自动保存；脏文档同时标记持久化冲突。回收站操作已经
     /// 完成，因此不再排队后台观察。无法建立呈现时仍保守地暂停写入，避免
     /// 自动保存把内容写回已移走的目标。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn note_workspace_path_missing(&mut self) -> ExternalApplyResult {
         // 移动作业已结算为成功；后续暂停由缺失呈现与协调器冲突状态接管。
         self.trash_in_flight = false;
@@ -483,7 +480,6 @@ impl ReadonlyDocument {
 
     /// 移动发布后的重绑前置检查：只读文档恒可；可编辑文档由保存协调器守卫。
     /// 不读时钟、不改状态，供跨文档整体预检。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn check_rebind_after_move(&self) -> Result<(), RebindPathError> {
         // 首次保存/另存为的关联或资源迁移在途时，目标路径由该操作决定，
         // 不能与移动重绑并发；与显式保存的既有拒绝保持一致。
@@ -504,7 +500,6 @@ impl ReadonlyDocument {
     ///
     /// 保留文档身份、读盘基线、当前文本、历史与保存基线；只替换路径并递增
     /// 路径代次，不写盘、不伪造保存。拒绝时不改变任何状态。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn rebind_path_after_move(&mut self, path: PathBuf) -> Result<(), RebindPathError> {
         self.check_rebind_after_move()?;
         if !path.is_absolute() {

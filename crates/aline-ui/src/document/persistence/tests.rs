@@ -120,12 +120,7 @@ fn persistence_publication_waits_for_latest_confirmed_or_cancelled_input() -> Te
         );
         assert_eq!(doc.undo_depth(), 0);
         assert_eq!(
-            state.replace_association(
-                state.path_generation(),
-                fixture_path("unrelated.md"),
-                &candidate,
-                baseline(b"x\n", 0)?,
-            ),
+            state.rebind_path(fixture_path("unrelated.md")),
             Err(SaveError::Busy)
         );
 
@@ -180,7 +175,7 @@ fn persistence_publication_waits_for_latest_confirmed_or_cancelled_input() -> Te
 }
 
 #[test]
-fn persistence_waiting_save_rejects_reassociation() -> TestResult {
+fn persistence_waiting_save_rejects_path_rebind() -> TestResult {
     let (mut doc, mut state) = fixture(b"x\n")?;
     doc.composition_start("候", 0)?;
     let SaveRequest::Waiting(handle) = state
@@ -189,14 +184,8 @@ fn persistence_waiting_save_rejects_reassociation() -> TestResult {
     else {
         return Err("活动组合应等待平台结果".into());
     };
-    let before = doc.current_snapshot(TEXT)?;
     assert_eq!(
-        state.replace_association(
-            state.path_generation(),
-            fixture_path("other.md"),
-            &before,
-            baseline(b"x\n", 0)?,
-        ),
+        state.rebind_path(fixture_path("other.md")),
         Err(SaveError::Busy),
         "等待期间目标不得改变"
     );
@@ -498,26 +487,14 @@ fn persistence_state_rejects_path_change_in_flight_and_foreign_late_failure() ->
     assert_eq!(active.path(), stale.path());
     let target = fixture_path("other.md");
     let generation = state.path_generation();
-    assert_eq!(
-        state.replace_association(generation, target.clone(), &initial, baseline(b"x\n", 0)?),
-        Err(SaveError::Busy)
-    );
+    assert_eq!(state.rebind_path(target.clone()), Err(SaveError::Busy));
     let success = state.reconcile(published(active, b"x\n", 1, true)?);
     assert!(success.adopted);
-    assert_eq!(
-        state.replace_association(generation, target.clone(), &initial, baseline(b"y\n", 0)?),
-        Err(SaveError::InconsistentBaseline)
-    );
     state
-        .replace_association(generation, target.clone(), &initial, baseline(b"x\n", 0)?)
+        .rebind_path(target.clone())
         .map_err(|error| format!("{error:?}"))?;
     assert_eq!(
-        state.replace_association(
-            generation,
-            fixture_path("late-open.md"),
-            &initial,
-            baseline(b"x\n", 0)?
-        ),
+        state.adopt_external_baseline(generation, baseline(b"x\n", 0)?),
         Err(SaveError::StaleAssociation)
     );
     let rejected = state.reconcile(stale.stop_before_write(PrepareError::Conflict));
@@ -685,16 +662,13 @@ fn macos_save_fixture() -> Result<
     let owned = TempSaveDir::create("aline-save")?;
     let target = owned.0.join("notes.md");
     std::fs::write(&target, b"x\n")?;
-    let (mut doc, mut state) = fixture(b"x\n")?;
-    let initial = doc.current_snapshot(TEXT)?;
-    state
-        .replace_association(
-            state.path_generation(),
-            target.clone(),
-            &initial,
-            baseline(b"x\n", 1)?,
-        )
-        .map_err(|error| format!("{error:?}"))?;
+    let (mut doc, _) = fixture(b"x\n")?;
+    let mut state = PersistenceCoordinator::new(
+        doc.document_id().clone(),
+        target.clone(),
+        baseline(b"x\n", 1)?,
+    )
+    .map_err(|error| format!("{error:?}"))?;
     doc.type_text(1, "a", 0)?;
     queue(&mut state, &mut doc)?;
     let work = start(&mut state)?;

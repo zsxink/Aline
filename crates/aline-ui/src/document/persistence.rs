@@ -110,9 +110,6 @@ impl PathGeneration {
 pub(super) enum SaveError {
     ForeignDocument,
     InvalidPath,
-    /// 仅关联测试覆盖的基线一致性拒绝。
-    #[cfg(test)]
-    InconsistentBaseline,
     StaleAssociation,
     Busy,
     Closing,
@@ -979,8 +976,9 @@ impl PersistenceCoordinator {
     }
 
     /// 采纳用户刚确认的完整磁盘观察为保存基线（确认覆盖 / 载入磁盘）。
-    /// 守卫与 `replace_association` 相同，但绝不改路径、不 bump 代次、不做内容等价检查，
-    /// 也不得替换出更晚的磁盘事实（调用方已按 `BaselineId` 复验）。成功后状态回 Idle。
+    /// 守卫覆盖在途写入、排队写入、组合等待、关闭与路径代次；绝不改路径、
+    /// 不 bump 代次、不做内容等价检查，也不得替换出更晚的磁盘事实
+    /// （调用方已按 `BaselineId` 复验）。成功后状态回 Idle。
     pub(super) fn adopt_external_baseline(
         &mut self,
         expected: PathGeneration,
@@ -1005,7 +1003,6 @@ impl PersistenceCoordinator {
 
     /// 移动发布后的重绑前置检查：在途写入、排队写入、组合等待、关闭中或
     /// 不确定发布都拒绝。不改任何状态，供跨文档整体预检。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn can_rebind(&self) -> Result<(), SaveError> {
         if self.active.is_some() || self.queued.is_some() || self.waiting.is_some() {
             return Err(SaveError::Busy);
@@ -1021,7 +1018,6 @@ impl PersistenceCoordinator {
 
     /// 移动发布成功后把保存目标重绑到新路径：保留保存基线与逻辑视图，
     /// 只替换路径并递增路径代次；不写盘、不伪造保存。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn rebind_path(&mut self, path: PathBuf) -> Result<(), SaveError> {
         self.can_rebind()?;
         if !path.is_absolute() {
@@ -1039,54 +1035,6 @@ impl PersistenceCoordinator {
         self.target.creating = false;
         // 侧目标路径缓存随移动失效：旧路径不再可信，重试资格按新目标重新判定。
         self.partial_association = None;
-        Ok(())
-    }
-
-    /// 显式建立已完成的路径关联。调用者须先在 DocCore 统一提交重载/引用修改，
-    /// 并提供同一读盘结果的文本和存储基线。生产接线前仅 crate 测试调用。
-    #[cfg(test)]
-    pub(super) fn replace_association(
-        &mut self,
-        expected: PathGeneration,
-        path: PathBuf,
-        current_saved: &CurrentSnapshot,
-        baseline: SourceBaseline,
-    ) -> Result<(), SaveError> {
-        if self.active.is_some() || self.queued.is_some() || self.waiting.is_some() {
-            return Err(SaveError::Busy);
-        }
-        if self.closing {
-            return Err(SaveError::Closing);
-        }
-        if !path.is_absolute() {
-            return Err(SaveError::InvalidPath);
-        }
-        if current_saved.document_id() != &self.document {
-            return Err(SaveError::ForeignDocument);
-        }
-        if self.target.generation != expected {
-            return Err(SaveError::StaleAssociation);
-        }
-        let saved = SavedBaseline {
-            logical: None,
-            storage: baseline,
-        };
-        if !saved.equivalent(current_saved.text()).unwrap_or(false) {
-            return Err(SaveError::InconsistentBaseline);
-        }
-        let next = self
-            .target
-            .generation
-            .0
-            .checked_add(1)
-            .ok_or(SaveError::Exhausted)?;
-        self.target = Target {
-            path,
-            generation: PathGeneration(next),
-            saved,
-            creating: false,
-        };
-        self.status = SaveStatus::Idle;
         Ok(())
     }
 

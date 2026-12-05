@@ -711,7 +711,6 @@ impl PreviewSlot {
     ///
     /// 加载中的请求随即作废并换发新请求（返回新编号），旧读取结果会被拒绝；
     /// 就绪、失败与停用状态只替换路径：移动不改变文件字节与版本。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn rebind_path(&mut self, new_path: PathBuf) -> Option<u64> {
         let state = std::mem::replace(&mut self.state, PreviewState::Closed);
         let mut reload = None;
