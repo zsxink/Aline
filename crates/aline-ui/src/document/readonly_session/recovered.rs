@@ -155,6 +155,7 @@ impl ReadonlyDocument {
             storage_budget: limits.storage,
             external: None,
             external_pause: false,
+            trash_in_flight: false,
             reload_pause: false,
             reload_mark: None,
             autosave: AutosaveScheduler::default(),

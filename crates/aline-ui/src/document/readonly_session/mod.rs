@@ -366,6 +366,8 @@ pub struct ReadonlyDocument {
     external: Option<ExternalConflictView>,
     /// 外部删除/不可读/未解码或脏冲突期间的粘性自动保存暂停。
     external_pause: bool,
+    /// 工作区回收站在途期间的保存暂停；结算失败/取消时清除，成功由缺失呈现接管。
+    trash_in_flight: bool,
     /// 撤销越过重载边界的粘性暂停。
     reload_pause: bool,
     /// 最近一次 Changed 重载后的 `undo_depth()`。
@@ -423,6 +425,18 @@ impl ReadonlyDocument {
         Ok(&mut self.core)
     }
 
+    /// 回收站在途：暂停自动保存并拒绝显式保存，避免与平台移动作业竞写。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn begin_workspace_trash(&mut self) {
+        self.trash_in_flight = true;
+    }
+
+    /// 回收站失败或取消：恢复保存入口；成功路径由缺失呈现接管暂停。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn cancel_workspace_trash(&mut self) {
+        self.trash_in_flight = false;
+    }
+
     /// 移动结果未确认时停止自动保存，直到重新观察原路径。
     #[cfg(target_os = "macos")]
     pub(crate) fn note_workspace_path_uncertain(&mut self) {
@@ -440,6 +454,8 @@ impl ReadonlyDocument {
     /// 自动保存把内容写回已移走的目标。
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn note_workspace_path_missing(&mut self) -> ExternalApplyResult {
+        // 移动作业已结算为成功；后续暂停由缺失呈现与协调器冲突状态接管。
+        self.trash_in_flight = false;
         if !self.editable || self.persistence.is_none() {
             return ExternalApplyResult::Stale;
         }
@@ -472,6 +488,10 @@ impl ReadonlyDocument {
         // 首次保存/另存为的关联或资源迁移在途时，目标路径由该操作决定，
         // 不能与移动重绑并发；与显式保存的既有拒绝保持一致。
         if self.association.is_some() || self.pending_migration.is_some() {
+            return Err(RebindPathError::Busy);
+        }
+        // 回收站在途时目标路径随时可能消失，禁止并发重绑。
+        if self.trash_in_flight {
             return Err(RebindPathError::Busy);
         }
         match self.persistence.as_ref() {
@@ -1955,7 +1975,7 @@ impl ReadonlyDocument {
 
     /// 自动保存计时器消费此查询；外部冲突或重载撤销暂停时不自动写盘。
     pub(crate) fn autosave_paused(&self) -> bool {
-        self.reload_pause || self.external_pause
+        self.reload_pause || self.external_pause || self.trash_in_flight
     }
 
     /// 记录一次输入结算或内容变更。组合活动时只清除到期时刻；
@@ -2266,6 +2286,10 @@ impl ReadonlyDocument {
         }
         // 关联/迁移期间不得绕过引用迁移直接写目标。
         if self.association.is_some() || self.pending_migration.is_some() {
+            return SaveCommand::Rejected(SaveRejection::Busy);
+        }
+        // 回收站在途时不得写回即将被移走的目标；结算失败/取消后恢复。
+        if self.trash_in_flight {
             return SaveCommand::Rejected(SaveRejection::Busy);
         }
         let Some(coordinator) = self.persistence.as_ref() else {

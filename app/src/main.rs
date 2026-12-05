@@ -121,12 +121,16 @@ fn run_macos_application(
     let timing = InstanceTiming::default();
     match instance_host::start_host(&paths, timing, &requests) {
         Ok(InstanceLaunch::Primary(host)) => {
-            let result = aline_ui::run_application_with_host(
+            let services = aline_ui::PlatformServices::new(std::sync::Arc::new(
+                aline::platform::dialogs::MacTrashService,
+            ));
+            let result = aline_ui::run_application_with_host_and_services(
                 selection.locale,
                 selection.fallback_used,
                 settings.as_deref(),
                 &inputs,
                 &requests,
+                services,
             );
             drop(host);
             result

@@ -1841,6 +1841,56 @@ fn workspace_trash_missing_marks_dirty_conflict_and_keeps_text() -> TestResult {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn workspace_trash_in_flight_pauses_autosave_and_rejects_save_until_cancelled() -> TestResult {
+    use std::fs;
+
+    let directory = TempSaveDir::create("aline-trash-in-flight")?;
+    let target = directory.0.join("notes.md");
+    fs::write(&target, b"x\n")?;
+    let mut session = editable_absolute_session(&target)?;
+    open_editing_block(&mut session)?;
+    session
+        .document_mut()
+        .ok_or("应存在可编辑文档")?
+        .edit_core()?
+        .type_text(1, "a", 0)?;
+
+    let document = session.document_mut().ok_or("应存在可编辑文档")?;
+    document.begin_workspace_trash();
+    assert!(document.autosave_paused(), "回收站在途期间必须暂停自动保存");
+    assert!(
+        matches!(
+            document.request_save_command(),
+            SaveCommand::Rejected(SaveRejection::Busy)
+        ),
+        "回收站在途期间必须拒绝显式保存"
+    );
+    assert!(
+        document.check_rebind_after_move().is_err(),
+        "回收站在途期间必须拒绝并发重绑"
+    );
+    document.cancel_workspace_trash();
+    assert!(
+        !document.autosave_paused(),
+        "回收站失败/取消后必须恢复自动保存"
+    );
+
+    let document = session.document_mut().ok_or("应存在可编辑文档")?;
+    let SaveCommand::Run(job) = document.request_save_command() else {
+        return Err("取消回收站后显式保存应恢复生成后台工作".into());
+    };
+    let completion = job.run();
+    let result = session
+        .document_mut()
+        .ok_or("应存在可编辑文档")?
+        .settle_save_command(completion);
+    assert_eq!(result, SaveResult::Saved, "取消后保存必须成功");
+    assert_eq!(fs::read(&target)?, b"xa\n");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn external_missing_target_keeps_memory_and_offers_retry_without_overwrite() -> TestResult {
     use std::fs;
 

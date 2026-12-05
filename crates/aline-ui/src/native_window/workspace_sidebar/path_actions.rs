@@ -628,6 +628,57 @@ impl NativeDocumentWindow {
         documents
     }
 
+    /// 标记/清除本窗口内受影响文档的回收站在途暂停。
+    fn set_workspace_trash_in_flight(
+        &mut self,
+        source: &Path,
+        documents: &[PathBuf],
+        case: CaseSensitivity,
+        in_flight: bool,
+    ) {
+        let owners: Vec<_> = self.state.sessions.owners().collect();
+        for owner in owners {
+            let Some(document) = self
+                .state
+                .sessions
+                .session_mut(owner)
+                .and_then(|session| session.document_mut())
+            else {
+                continue;
+            };
+            let path = document.path().to_path_buf();
+            if !documents.iter().any(|expected| expected == &path) {
+                continue;
+            }
+            if rebase_path(&path, source, source, case).is_none() {
+                continue;
+            }
+            if in_flight {
+                document.begin_workspace_trash();
+            } else {
+                document.cancel_workspace_trash();
+            }
+        }
+    }
+
+    /// 跨窗口标记/清除回收站在途暂停；与候选收集使用同一路径判定。
+    fn set_workspace_trash_in_flight_across_windows(
+        &mut self,
+        source: &Path,
+        documents: &[PathBuf],
+        case: CaseSensitivity,
+        in_flight: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        for handle in Self::other_path_windows(window, cx) {
+            let _ = handle.update(cx, |this, _, _| {
+                this.set_workspace_trash_in_flight(source, documents, case, in_flight);
+            });
+        }
+        self.set_workspace_trash_in_flight(source, documents, case, in_flight);
+    }
+
     fn publish_sidebar_trash(
         &mut self,
         prepared: TrashConfirmation,
@@ -654,6 +705,11 @@ impl NativeDocumentWindow {
         };
         let source = fresh.source().to_path_buf();
         let documents = fresh.documents().to_vec();
+        // 平台移动作业与后续编辑/保存/重绑互斥：先覆盖全部窗口标记在途，
+        // 结算失败或取消时再统一清除。
+        self.set_workspace_trash_in_flight_across_windows(
+            &source, &documents, case, true, window, cx,
+        );
         let service = trash_service(cx);
         let target = source.clone();
         let work = cx
@@ -689,9 +745,17 @@ impl NativeDocumentWindow {
                 self.path_feedback("sidebar.trash_done", cx);
             }
             TrashSettlement::Unavailable => {
+                self.set_workspace_trash_in_flight_across_windows(
+                    source, documents, case, false, window, cx,
+                );
                 self.path_feedback("sidebar.trash_unavailable", cx);
             }
-            TrashSettlement::Failed => self.path_feedback("sidebar.trash_failed", cx),
+            TrashSettlement::Failed => {
+                self.set_workspace_trash_in_flight_across_windows(
+                    source, documents, case, false, window, cx,
+                );
+                self.path_feedback("sidebar.trash_failed", cx);
+            }
         }
     }
 

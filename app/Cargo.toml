@@ -12,3 +12,7 @@ aline-ui.workspace = true
 aline-app-core.workspace = true
 aline-source.workspace = true
 sys_locale.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true

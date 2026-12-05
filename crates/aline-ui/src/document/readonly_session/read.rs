@@ -242,6 +242,7 @@ impl ReadonlyOpenJob {
                 storage_budget: self.limits.storage,
                 external: None,
                 external_pause: false,
+                trash_in_flight: false,
                 reload_pause: false,
                 reload_mark: None,
                 autosave: super::AutosaveScheduler::default(),
