@@ -1544,3 +1544,13 @@ M5 任务 6.3 要求移动含脏文档、已打开图片和另一窗根的目录
 **树、预览与恢复：** 树的根、展开项与选区按同一映射重绑，缓存记录与未完成扫描全部失效并返回新根扫描请求，迟到结果被丢弃；移动范围外的路径保持不变。预览就绪/失败/停用只换路径并保留视图，加载中换发新请求使旧读取结果失效。恢复记录不重写：在途准备因路径代次变化在 `accept_prepared` 被丢弃并静默结算；已成功发布且内容未变的记录由 `ReadonlyDocument::rebind_path_after_move` 调用 `RecoverySession::invalidate_published` 丢弃“最近成功发布身份”，否则下一次捕获会按 `RecoverySkip::Unchanged` 跳过，存储仍关联旧路径与旧代次；失效后下一次捕获以新路径与递增代次重新发布。`OpenRegistry` 以文件身份为键，同卷移动保留身份，无需改写；跨卷复制删除不在此路径内。相对资源路径与图片目录集合本就相对文档解析，随文档移动，无需改写。
 
 **证据：** `workspace/path_update.rs` 端到端用例（脏 Markdown、已打开图片、另一窗根、移动前恢复准备、继续编辑并保存）、已发布恢复记录按新路径重新发布用例与在途保存整体拒绝用例；`image_preview` 3 条、`workspace/tree.rs` 3 条、`document/persistence` 3 条组件用例。变异核对：去掉代次递增、加载中换发请求、不确定发布守卫、关联在途守卫，对应测试均先红后绿；恢复发布失效用例在实现前先红（返回 `Settled` 跳过）。门禁：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（1665 通过／0 失败／4 忽略）、`scripts/check_engineering.py` 与 `scripts/check_safety.py` 通过。`check_public_api.py` 仍因登记的隔离 Cargo 缓存缺失无法运行（与任务 8.4 同一阻塞，未绕过）。实窗拖动/键盘入口与界面反馈属 6.4，未取证；本决定不追认实窗通过。
+
+## 51. 2026-12-05 M5 6.5 macOS 系统回收站服务与在途保存互斥
+
+M5 任务 6.5 要求删除入口接通平台回收站。实现新增 `app/src/platform/dialogs.rs` 的 `MacTrashService`，只经 objc2 0.6.5 与 objc2-foundation 0.3.2 的安全封装调用 `NSFileManager::trashItemAtURL_resultingItemURL_error`：进入平台 API 前拒绝非绝对路径与非 UTF-8 路径；调用包在 `autoreleasepool` 内；成功返回系统给出的 resulting path（缺失按未确认处理）；拒绝或失败一律返回 `TrashOutcome::Failed`，绝不回退为永久删除。本实现不含 `unsafe`，也不新增平台 crate。
+
+**依赖准入：** `objc2 =0.6.5` 与 `objc2-foundation =0.3.2` 原本已由 `gpui-pre-macos` 的 `gpui-macos-backend` 闭包锁定并传递使用；本次只把二者提升为 `app` 在 `cfg(target_os = "macos")` 下的直接依赖以调用系统回收站，不新增包、版本、来源、许可证或 `unsafe`。启用特性限于 `NSFileManager`、`NSError`、`NSObject`、`NSString`、`NSURL` 与 `std`；`scripts/check_engineering.py` 复核通过。独立只读安全评审判定该用法不扩大既有依赖准入边界。
+
+**在途互斥（I1）：** 独立安全评审发现脏/忙检查只在确认决策时进行，异步平台移动期间编辑器仍可编辑并保存，可能重建源路径，使移动作业作用在非预期文件上或结算错误。修复为 `ReadonlyDocument::trash_in_flight`：spawn 平台移动前跨全部窗口对受影响文档标记，自动保存暂停，显式保存与移动后重绑以 Busy 拒绝；失败、不可用或取消时跨窗口清除，成功路径由缺失呈现接管。RED→GREEN 用例 `workspace_trash_in_flight_pauses_autosave_and_rejects_save_until_cancelled`。
+
+**边界与证据：** 平台服务只负责移动与结果回报，不实现删除确认、影响清单或失败呈现；确认、`TrashOutcome::settle` 的失败关闭与缺失呈现沿用 aline-ui 既有路径。符号链接来源预检（M1）、后台二次身份复核（M2）、同步调用无超时（M3）及与本改动无关的既有告警（M5）记为 Minor 延后。I2 要求的真实平台成功/拒绝测试由 `scripts/drive_m5_trash.py` 端到端覆盖（临时 APFS 卷隔离回收站、脏文档拦截、取消、拒绝、目录多文档、原件/回收位置身份、内存与恢复材料、仅清理本次条目）。真窗取证结果见任务 6.5 台账；本决定不追认未执行的实窗通过。
