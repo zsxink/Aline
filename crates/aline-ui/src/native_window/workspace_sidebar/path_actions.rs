@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use aline_source::fs::{FileIdentity, file_identity};
 use aline_source::{ExclusiveMoveError, ExclusiveMoveOutcome, PublishedMove};
 use gpui::{
-    Context, Div, PathPromptOptions, PromptButton, PromptLevel, Render, SharedString, Stateful,
-    Window, WindowHandle, div, prelude::*, px, rgb,
+    AnyWindowHandle, App, Context, Div, PathPromptOptions, PromptButton, PromptLevel, Render,
+    SharedString, Stateful, Window, WindowHandle, div, prelude::*, px, rgb,
 };
 
 use super::{CreateKind, FileMenuAction, NativeDocumentWindow, tokens};
-use crate::application::trash_service::{TrashOutcome, TrashSettlement, trash_service};
+use crate::application::trash_service::{TrashSettlement, trash_service};
 use crate::document::{CaseSensitivity, ExternalCheckIntent, volume_case_sensitivity};
 use crate::workspace::{
     MoveError, MovePlan, MoveRequest, TrackedPath, TrashConfirmation, TrashDocument,
@@ -44,6 +44,14 @@ pub(super) const PATH_MESSAGE_KEYS: [&str; 20] = [
 pub(super) struct TreeDrag {
     pub(super) origin: crate::WindowId,
     pub(super) source: PathBuf,
+}
+
+/// 回收站结算反馈的落点：优先发起窗口，发起窗口已关闭时退回第一个存活文档窗口。
+fn preferred_feedback_index<T: PartialEq>(items: &[T], preferred: &T) -> Option<usize> {
+    items
+        .iter()
+        .position(|item| item == preferred)
+        .or_else(|| (!items.is_empty()).then_some(0))
 }
 
 impl TreeDrag {
@@ -427,7 +435,6 @@ impl NativeDocumentWindow {
             published,
             case,
             &mut self.state.sessions,
-            &mut [],
             std::slice::from_mut(&mut self.sidebar.tree),
         ) else {
             self.recheck_moved_source(published.source(), case, window, cx);
@@ -712,51 +719,73 @@ impl NativeDocumentWindow {
         );
         let service = trash_service(cx);
         let target = source.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { service.trash(&target) });
-        self.sidebar.file_task = Some(cx.spawn_in(window, async move |weak, cx| {
-            let outcome = work.await;
-            let _ = weak.update_in(cx, |this, window, cx| {
-                this.sidebar.file_task = None;
-                this.finish_sidebar_trash(outcome, &source, &documents, case, window, cx);
+        let origin = window.window_handle();
+        let work = cx.background_executor().spawn(async move {
+            let outcome = service.trash(&target);
+            outcome.settle(&target)
+        });
+        self.sidebar.file_task = Some(cx.spawn_in(window, async move |_, cx| {
+            let settlement = work.await;
+            let app = &mut **cx;
+            app.update(|cx| {
+                Self::settle_sidebar_trash_across_windows(
+                    settlement, &source, &documents, case, origin, cx,
+                );
             });
         }));
         cx.notify();
     }
 
-    fn finish_sidebar_trash(
-        &mut self,
-        outcome: TrashOutcome,
+    /// 回收站结算不依赖发起窗口是否仍存活：对每个仍存在的文档窗口应用结果，
+    /// 成功时进入缺失呈现，拒绝或不可用时清除全部窗口的在途标记。
+    fn settle_sidebar_trash_across_windows(
+        settlement: TrashSettlement,
         source: &Path,
         documents: &[PathBuf],
         case: CaseSensitivity,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        origin: AnyWindowHandle,
+        cx: &mut App,
     ) {
-        match outcome.settle(source) {
-            TrashSettlement::Applied => {
-                for handle in Self::other_path_windows(window, cx) {
-                    let _ = handle.update(cx, |this, window, cx| {
-                        this.apply_sidebar_trash(source, documents, case, window, cx);
-                    });
-                }
-                self.apply_sidebar_trash(source, documents, case, window, cx);
-                self.path_feedback("sidebar.trash_done", cx);
-            }
-            TrashSettlement::Unavailable => {
-                self.set_workspace_trash_in_flight_across_windows(
-                    source, documents, case, false, window, cx,
-                );
-                self.path_feedback("sidebar.trash_unavailable", cx);
-            }
-            TrashSettlement::Failed => {
-                self.set_workspace_trash_in_flight_across_windows(
-                    source, documents, case, false, window, cx,
-                );
-                self.path_feedback("sidebar.trash_failed", cx);
+        let mut windows = Vec::new();
+        for handle in cx.windows() {
+            let Some(typed) = handle.downcast::<Self>() else {
+                continue;
+            };
+            windows.push((handle == origin, typed));
+        }
+        let mut delivered = Vec::new();
+        for (is_origin, handle) in windows {
+            if handle
+                .update(cx, |this, window, cx| {
+                    if is_origin {
+                        this.sidebar.file_task = None;
+                    }
+                    match settlement {
+                        TrashSettlement::Applied => {
+                            this.apply_sidebar_trash(source, documents, case, window, cx);
+                        }
+                        TrashSettlement::Unavailable | TrashSettlement::Failed => {
+                            this.set_workspace_trash_in_flight(source, documents, case, false);
+                        }
+                    }
+                })
+                .is_ok()
+            {
+                delivered.push((is_origin, handle));
             }
         }
+        let origins: Vec<bool> = delivered.iter().map(|(is_origin, _)| *is_origin).collect();
+        let Some(index) = preferred_feedback_index(&origins, &true) else {
+            return;
+        };
+        let key = match settlement {
+            TrashSettlement::Applied => "sidebar.trash_done",
+            TrashSettlement::Unavailable => "sidebar.trash_unavailable",
+            TrashSettlement::Failed => "sidebar.trash_failed",
+        };
+        let _ = delivered[index]
+            .1
+            .update(cx, |this, _, cx| this.path_feedback(key, cx));
     }
 
     /// 回收站成功后：相关文档进入缺失呈现，树回落到源父目录。
@@ -823,5 +852,29 @@ impl NativeDocumentWindow {
         self.pump_sidebar_scans(window, cx);
         self.update_menu(cx);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preferred_feedback_index;
+
+    #[test]
+    fn trash_feedback_prefers_the_origin_and_falls_back_to_a_surviving_window() {
+        assert_eq!(
+            preferred_feedback_index(&[false, true, false], &true),
+            Some(1),
+            "发起窗口仍存在时反馈留在发起窗口"
+        );
+        assert_eq!(
+            preferred_feedback_index(&[false, false], &true),
+            Some(0),
+            "发起窗口已关闭时反馈退回第一个存活文档窗口"
+        );
+        assert_eq!(
+            preferred_feedback_index::<bool>(&[], &true),
+            None,
+            "没有文档窗口时没有反馈目标"
+        );
     }
 }
