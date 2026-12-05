@@ -196,6 +196,11 @@ impl OpenRequestQueue {
 impl Global for OpenRequestQueue {}
 
 /// 规划一批路径的落点，输出与输入等长且同序。
+///
+/// 本函数是基于当前窗口快照的同步检查：从采集 [`WindowDocuments`] 到执行落点
+/// 必须在同一主线程回调内完成，不得插入 await 或后台往返。若未来打开或另存为
+/// 出现异步间隙，必须改用 `OpenRegistry` 的 reserve/confirm 预留式身份，
+/// 否则同一文件的两条路径别名可能同时通过检查而形成双写者。
 pub(crate) fn plan_open_routes(
     source: OpenRequestSource,
     current: WindowId,
