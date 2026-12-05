@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use aline_source::PublishedMove;
 
 use crate::document::{CaseSensitivity, MarkdownSessions, RebindPathError, SessionOwner};
-use crate::image_preview::PreviewSlot;
 
 use super::move_plan::rebase_path;
 use super::tree::{ScanRequest, WorkspaceTree};
@@ -21,8 +20,6 @@ use super::tree::{ScanRequest, WorkspaceTree};
 #[derive(Debug, Default)]
 pub(crate) struct PathUpdateReport {
     documents: Vec<SessionOwner>,
-    previews: Vec<usize>,
-    preview_reloads: Vec<(usize, u64)>,
     scans: Vec<(usize, ScanRequest)>,
 }
 
@@ -30,18 +27,6 @@ impl PathUpdateReport {
     /// 已重绑路径的文档会话，按会话插入顺序。
     pub(crate) fn documents(&self) -> &[SessionOwner] {
         &self.documents
-    }
-
-    /// 已重绑路径的预览槽下标；原生接线（6.4）前只由 crate 内测试读取。
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn previews(&self) -> &[usize] {
-        &self.previews
-    }
-
-    /// 需要重新加载的预览槽下标及新请求编号；就绪预览只换路径不重载。
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn preview_reloads(&self) -> &[(usize, u64)] {
-        &self.preview_reloads
     }
 
     /// 需要重扫的树下标及新根扫描请求。
@@ -72,16 +57,15 @@ impl fmt::Display for PathUpdateError {
 
 impl Error for PathUpdateError {}
 
-/// 用已确认的移动事实更新所有窗口的文档、预览与文件树。
+/// 用已确认的移动事实更新所有窗口的文档与文件树。
 ///
 /// 先对所有受影响文档做重绑预检，任一拒绝即整体返回错误且不改动任何状态；
 /// 预检通过后逐项应用。文档只换路径并递增路径代次，保留身份、读盘基线、
-/// 当前文本、历史与 dirty；预览与树按同一映射重绑并让旧缓存/请求失效。
+/// 当前文本、历史与 dirty；树按同一映射重绑并让旧缓存/请求失效。
 pub(crate) fn apply_published_move(
     published: &PublishedMove,
     case: CaseSensitivity,
     sessions: &mut MarkdownSessions,
-    previews: &mut [PreviewSlot],
     trees: &mut [WorkspaceTree],
 ) -> Result<PathUpdateReport, PathUpdateError> {
     let source = published.source();
@@ -119,19 +103,6 @@ pub(crate) fn apply_published_move(
         report.documents.push(owner);
     }
 
-    for (index, preview) in previews.iter_mut().enumerate() {
-        let Some(path) = preview.path() else {
-            continue;
-        };
-        let Some(new_path) = rebase_path(path, source, destination, case) else {
-            continue;
-        };
-        if let Some(request) = preview.rebind_path(new_path) {
-            report.preview_reloads.push((index, request));
-        }
-        report.previews.push(index);
-    }
-
     for (index, tree) in trees.iter_mut().enumerate() {
         if let Some(request) = tree.rebase_after_move(source, destination, case) {
             report.scans.push((index, request));
@@ -158,9 +129,6 @@ mod tests {
         ReadonlyOpenLimits, ReadonlySession, RebindPathError, RecoveredPath, RecoveryConfig,
         RecoveryRoot, RecoveryStart, RecoveryStore, SaveCommand, SaveResult, SessionOwner, TabId,
         UnavailableResources, WindowId,
-    };
-    use crate::image_preview::{
-        FileVersion, ImageSize, PreviewPhase, PreviewSlot, PreviewViewport,
     };
 
     use super::super::move_plan::{MoveRequest, TrackedPath, plan_move};
@@ -280,8 +248,8 @@ mod tests {
     }
 
     #[test]
-    fn moving_a_directory_rebinds_documents_previews_and_trees_across_windows()
-    -> Result<(), Box<dyn Error>> {
+    fn moving_a_directory_rebinds_documents_and_trees_across_windows() -> Result<(), Box<dyn Error>>
+    {
         let workspace = TempWorkspace::create("path-update")?;
         let project = workspace.path().join("project");
         let archive = workspace.path().join("archive");
@@ -340,22 +308,6 @@ mod tests {
             }
         };
 
-        let version = FileVersion::new(9, None);
-        let mut preview = PreviewSlot::new();
-        let request = preview
-            .open(
-                picture.clone(),
-                version,
-                3,
-                PreviewViewport::new(640.0, 480.0),
-            )
-            .ok_or("不同路径应开始加载")?;
-        if !preview.accept_loaded(request, 3, ImageSize::new(4, 3).ok_or("尺寸非零")?, version)
-        {
-            return Err("预览应就绪".into());
-        }
-        let view_before = *preview.view().ok_or("就绪预览应有视图")?;
-
         // 窗口 1 的根在工作区根，选中位于被移动目录内的文档。
         let mut tree_workspace = WorkspaceTree::new();
         let request = tree_workspace
@@ -392,7 +344,6 @@ mod tests {
         let stale = tree_project.expand(&sub).ok_or("展开子目录应产生扫描")?;
         tree_project.select(Some(picture.clone()));
 
-        let mut previews = [preview];
         let mut trees = [tree_workspace, tree_project];
 
         let new_project = archive.join("project");
@@ -415,15 +366,11 @@ mod tests {
             &published,
             CaseSensitivity::Sensitive,
             &mut sessions,
-            &mut previews,
             &mut trees,
         )?;
 
         if report.documents() != [owner_a, owner_b] {
             return Err(format!("受影响文档应只有 A/B，实际 {:?}", report.documents()).into());
-        }
-        if report.previews() != [0] || !report.preview_reloads().is_empty() {
-            return Err(format!("预览更新结果不符: {report:?}").into());
         }
         if report.scans().len() != 2 {
             return Err(format!("两棵树都应重扫，实际 {:?}", report.scans()).into());
@@ -460,13 +407,6 @@ mod tests {
         }
 
         let new_picture = new_project.join("pic.png");
-        if previews[0].path() != Some(new_picture.as_path())
-            || previews[0].phase() != PreviewPhase::Ready
-            || previews[0].view() != Some(&view_before)
-        {
-            return Err("已就绪预览应只替换路径并保留视图".into());
-        }
-
         if trees[0].root() != Some(workspace.path())
             || trees[0].selected() != Some(new_notes.as_path())
         {
@@ -634,13 +574,11 @@ mod tests {
             ExclusiveMoveOutcome::Published(published) => published,
             other => return Err(format!("预期已发布，实际 {other:?}").into()),
         };
-        let mut previews: [PreviewSlot; 0] = [];
         let mut trees: [WorkspaceTree; 0] = [];
         apply_published_move(
             &published,
             CaseSensitivity::Sensitive,
             &mut sessions,
-            &mut previews,
             &mut trees,
         )?;
 
@@ -725,21 +663,6 @@ mod tests {
             }
         };
 
-        let mut preview = PreviewSlot::new();
-        let version = FileVersion::new(9, None);
-        let request = preview
-            .open(
-                picture.clone(),
-                version,
-                1,
-                PreviewViewport::new(640.0, 480.0),
-            )
-            .ok_or("应开始加载")?;
-        if !preview.accept_loaded(request, 1, ImageSize::new(4, 3).ok_or("尺寸非零")?, version)
-        {
-            return Err("预览应就绪".into());
-        }
-        let mut previews = [preview];
         let mut tree = WorkspaceTree::new();
         let request = tree.set_root(Some(project.clone())).ok_or("项目根扫描")?;
         if !tree.apply_scan(
@@ -768,7 +691,6 @@ mod tests {
             &published,
             CaseSensitivity::Sensitive,
             &mut sessions,
-            &mut previews,
             &mut trees,
         ) {
             Err(PathUpdateError::Document {
@@ -785,9 +707,6 @@ mod tests {
             .ok_or("应存在可编辑文档")?;
         if document.path() != notes {
             return Err("被拒绝的更新不得改动文档路径".into());
-        }
-        if previews[0].path() != Some(picture.as_path()) {
-            return Err("被拒绝的更新不得改动预览路径".into());
         }
         if trees[0].root() != Some(project.as_path())
             || trees[0].selected() != Some(notes.as_path())
