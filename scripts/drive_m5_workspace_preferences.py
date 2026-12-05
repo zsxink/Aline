@@ -39,16 +39,21 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from drive_m5_close_quit import lock, recovery_snapshot, unlock  # noqa: E402
+from drive_m5_close_quit import (  # noqa: E402
+    lock,
+    recovery_snapshot,
+    unlock,
+    wait_exit,
+)
 from drive_m5_multiwindow import (  # noqa: E402
     BINARY,
     CHECK_NAME,
     STARTUP_TIMEOUT,
     DriverError,
+    matches_phrase,
     normalize_ocr,
     real_cua_socket,
     sha256,
-    wait_process,
 )
 from drive_m5_settings import type_text  # noqa: E402
 from drive_m5_settings_recovery import contains_near, within_edits  # noqa: E402
@@ -83,7 +88,10 @@ def now():
 
 def isolated_home(*, autosave=True):
     # macOS 域套接字有路径长度上限，显式使用短的隔离配置目录。
-    directory = Path(tempfile.mkdtemp(prefix="aline-prefs-", dir="/tmp"))
+    # 必须解析 /tmp 符号链接：主题安装根用 O_NOFOLLOW 逐级打开目录，
+    # /tmp → private/tmp 的链接会让启动主题扫描以磁盘错误告终，
+    # 由此产生的「无法刷新主题。」会覆盖本任务要验证的工作区提示。
+    directory = Path(tempfile.mkdtemp(prefix="aline-prefs-", dir="/tmp")).resolve()
     (prepare_home(directory) / "settings.toml").write_text(
         '[general]\nlanguage = "zh-CN"\n'
         f'autosave = {str(autosave).lower()}\n', encoding="utf-8")
@@ -141,6 +149,14 @@ def has_root(preferences, root):
 
 class Driver(SidebarDriver):
     """侧栏驱动与偏好重启所需的读法。"""
+
+    def open_folder(self, window_id, folder):
+        # 新窗口首帧可能还没有侧栏按钮；等到「打开文件夹…」可见后再交给
+        # 侧栏驱动，避免把渲染竞态误报成找不到入口。
+        self.wait_labels(
+            window_id, lambda labels: "打开文件夹…" in labels,
+            "等待侧栏打开文件夹入口", timeout=20.0)
+        return super().open_folder(window_id, folder)
 
     def view_tab(self, state, label):
         for element in state.get("elements") or []:
@@ -224,7 +240,9 @@ class Driver(SidebarDriver):
             attempt += 1
             lines, text = self.capture_ocr(
                 window_id, f"{prefix}-{attempt:02d}")
-            if needle in text or contains_near(text, needle, distance):
+            # Vision 偶尔漏读结构助词「的」，与 M4 驱动同样按去「的」比对。
+            if (needle in text or contains_near(text, needle, distance)
+                    or matches_phrase(text, needle)):
                 return lines, text, attempt
             time.sleep(0.4)
         raise DriverError(
@@ -288,10 +306,12 @@ class App:
 
     def quit(self, timeout=20.0):
         self.driver.hotkey(self.main_id, ["cmd", "q"], "退出 Aline")
-        if not wait_process(self.process.pid, timeout):
+        # 必须轮询并回收子进程：wait_process 用 os.kill(pid, 0) 判定存活，
+        # 看不到尚未 wait 的僵尸子进程，会在应用已退出时误报「进程仍在」。
+        code = wait_exit(self.process, timeout)
+        if code is None:
             raise DriverError(f"{self.tag}：Cmd+Q 后进程仍在")
-        self.process.wait(timeout=5)
-        return self.process.returncode
+        return code
 
     def kill(self):
         if self.process is not None and self.process.poll() is None:
@@ -302,9 +322,9 @@ class App:
     def dispose(self):
         if self.process is not None and self.process.poll() is None:
             self.process.terminate()
-            if not wait_process(self.process.pid, 8.0):
+            if wait_exit(self.process, 8.0) is None:
                 self.process.kill()
-                wait_process(self.process.pid, 5.0)
+                wait_exit(self.process, 5.0)
         for handle in (self.stdout, self.stderr):
             if handle is not None:
                 handle.close()
@@ -425,8 +445,8 @@ def normal_and_close_workspace_phase(evidence, socket, ocr, clicker, wheel,
         bounds = driver.window_by_id(main_id)["bounds"]
         driver.focus_window(main_id)
         screen_click(clicker, evidence,
-                     bounds["x"] + bounds["width"] * 0.55,
-                     bounds["y"] + bounds["height"] * 0.55,
+                     bounds["x"] + bounds["width"] / 2,
+                     bounds["y"] + bounds["height"] * 0.45,
                      "点击正文准备键入")
         type_text(driver, second_app.process.pid, MARKER)
         driver.wait_dirty(main_id, "notes.md")
@@ -573,8 +593,8 @@ def recovery_phase(evidence, socket, ocr, clicker, wheel, record):
         bounds = driver.window_by_id(main_id)["bounds"]
         driver.focus_window(main_id)
         screen_click(clicker, evidence,
-                     bounds["x"] + bounds["width"] * 0.55,
-                     bounds["y"] + bounds["height"] * 0.55,
+                     bounds["x"] + bounds["width"] / 2,
+                     bounds["y"] + bounds["height"] * 0.45,
                      "点击恢复用例正文")
         type_text(driver, seed_app.process.pid, MARKER)
         driver.wait_dirty(main_id, "seed.md")
