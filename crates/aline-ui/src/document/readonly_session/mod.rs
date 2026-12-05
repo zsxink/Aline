@@ -432,6 +432,39 @@ impl ReadonlyDocument {
         }
     }
 
+    /// 已确认工作区路径被移入回收站后，直接进入“磁盘缺失”呈现。
+    ///
+    /// 与 `apply_external_check` 的 `Missing` 分支同义：保留内存全文、历史与
+    /// 恢复材料，暂停自动保存；脏文档同时标记持久化冲突。回收站操作已经
+    /// 完成，因此不再排队后台观察。无法建立呈现时仍保守地暂停写入，避免
+    /// 自动保存把内容写回已移走的目标。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn note_workspace_path_missing(&mut self) -> ExternalApplyResult {
+        if !self.editable || self.persistence.is_none() {
+            return ExternalApplyResult::Stale;
+        }
+        let Ok(snapshot) = self.current_snapshot() else {
+            return ExternalApplyResult::Failed;
+        };
+        let dirty = self
+            .persistence
+            .as_ref()
+            .is_some_and(|coordinator| coordinator.is_dirty(&snapshot));
+        let Ok(text) = snapshot.full_text(self.limits.text()) else {
+            return ExternalApplyResult::Failed;
+        };
+        match self.present_external(ExternalDiskState::Missing, dirty, preview(&text)) {
+            ExternalApplyResult::Stale | ExternalApplyResult::Failed => {
+                self.external_pause = true;
+                if let Some(persistence) = self.persistence.as_mut() {
+                    persistence.mark_external_conflict();
+                }
+                ExternalApplyResult::Presented(ExternalDiskState::Missing)
+            }
+            presented => presented,
+        }
+    }
+
     /// 移动发布后的重绑前置检查：只读文档恒可；可编辑文档由保存协调器守卫。
     /// 不读时钟、不改状态，供跨文档整体预检。
     #[cfg_attr(not(test), allow(dead_code))]

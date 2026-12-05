@@ -10,12 +10,14 @@ use gpui::{
 };
 
 use super::{CreateKind, FileMenuAction, NativeDocumentWindow, tokens};
+use crate::application::trash_service::{TrashOutcome, TrashSettlement, trash_service};
 use crate::document::{CaseSensitivity, ExternalCheckIntent, volume_case_sensitivity};
 use crate::workspace::{
-    MoveError, MovePlan, MoveRequest, TrackedPath, apply_published_move, plan_move, rebase_path,
+    MoveError, MovePlan, MoveRequest, TrackedPath, TrashConfirmation, TrashDocument,
+    apply_published_move, plan_move, rebase_path, trash_detail,
 };
 
-pub(super) const PATH_MESSAGE_KEYS: [&str; 17] = [
+pub(super) const PATH_MESSAGE_KEYS: [&str; 20] = [
     "sidebar.rename",
     "sidebar.move_to",
     "sidebar.move_confirm",
@@ -29,10 +31,13 @@ pub(super) const PATH_MESSAGE_KEYS: [&str; 17] = [
     "sidebar.trash",
     "sidebar.trash_confirm",
     "sidebar.trash_impact",
+    "sidebar.trash_impact_open",
     "sidebar.trash_done",
     "sidebar.trash_failed",
     "sidebar.trash_unavailable",
     "sidebar.trash_dirty",
+    "sidebar.trash_busy",
+    "sidebar.trash_changed",
 ];
 
 #[derive(Clone)]
@@ -516,7 +521,243 @@ impl NativeDocumentWindow {
         self.refresh_sidebar_tree(window, cx);
     }
 
-    fn confirm_sidebar_trash(&mut self, _source: PathBuf, _: &mut Window, cx: &mut Context<Self>) {
-        self.path_feedback("sidebar.trash_unavailable", cx);
+    fn confirm_sidebar_trash(
+        &mut self,
+        source: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog_task.is_some()
+            || self.sidebar.path_prompt.is_some()
+            || self.sidebar.file_task.is_some()
+            || window.has_active_prompt()
+        {
+            return;
+        }
+        let Some(root) = self.sidebar.tree.root().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some(parent) = source.parent().map(Path::to_path_buf) else {
+            self.path_feedback("sidebar.error_no_path", cx);
+            return;
+        };
+        let case = volume_case_sensitivity(&parent);
+        let documents = self.collect_trash_candidates(&source, case, window, cx);
+        let prepared = match TrashConfirmation::prepare(&root, &source, case, &documents) {
+            Ok(prepared) => prepared,
+            Err(key) => {
+                self.path_feedback(key, cx);
+                return;
+            }
+        };
+        let impact = self.path_message("sidebar.trash_impact");
+        let open_documents = self.path_message("sidebar.trash_impact_open");
+        let detail = trash_detail(
+            &impact,
+            &open_documents,
+            prepared.source(),
+            prepared.documents(),
+        );
+        let response = window.prompt(
+            PromptLevel::Warning,
+            &self.path_message("sidebar.trash_confirm"),
+            Some(&detail),
+            &[
+                PromptButton::cancel(self.copy.sidebar.create_cancel.clone()),
+                PromptButton::new(self.path_message("sidebar.trash_confirm")),
+            ],
+            cx,
+        );
+        let return_focus = window.focused(cx);
+        self.sidebar.path_prompt = Some(cx.spawn_in(window, async move |weak, cx| {
+            let choice = response.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.sidebar.path_prompt = None;
+                if let Some(focus) = return_focus {
+                    focus.focus(window, cx);
+                }
+                if choice == Ok(1) {
+                    this.publish_sidebar_trash(prepared, case, window, cx);
+                }
+            });
+        }));
+    }
+
+    /// 收集本窗口内位于删除源之下的已打开文档及其脏/在途状态。
+    fn append_trash_candidates(
+        &mut self,
+        source: &Path,
+        case: CaseSensitivity,
+        documents: &mut Vec<TrashDocument>,
+    ) {
+        let owners: Vec<_> = self.state.sessions.owners().collect();
+        for owner in owners {
+            let Some(document) = self
+                .state
+                .sessions
+                .session_mut(owner)
+                .and_then(|session| session.document_mut())
+            else {
+                continue;
+            };
+            let path = document.path().to_path_buf();
+            if rebase_path(&path, source, source, case).is_none() {
+                continue;
+            }
+            let busy = document.check_rebind_after_move().is_err();
+            let dirty = document.tab_modified();
+            documents.push(TrashDocument::new(path, dirty, busy));
+        }
+    }
+
+    /// 跨窗口收集受影响文档；同一文件在两个窗口打开时由预检去重。
+    fn collect_trash_candidates(
+        &mut self,
+        source: &Path,
+        case: CaseSensitivity,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<TrashDocument> {
+        let mut documents = Vec::new();
+        self.append_trash_candidates(source, case, &mut documents);
+        for handle in Self::other_path_windows(window, cx) {
+            let _ = handle.update(cx, |this, _, _| {
+                this.append_trash_candidates(source, case, &mut documents);
+            });
+        }
+        documents
+    }
+
+    fn publish_sidebar_trash(
+        &mut self,
+        prepared: TrashConfirmation,
+        case: CaseSensitivity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.sidebar.tree.root().map(Path::to_path_buf) else {
+            self.path_feedback("sidebar.trash_changed", cx);
+            return;
+        };
+        let documents = self.collect_trash_candidates(prepared.source(), case, window, cx);
+        let fresh = TrashConfirmation::prepare(&root, prepared.source(), case, &documents)
+            .and_then(|fresh| {
+                prepared.revalidate(&fresh)?;
+                Ok(fresh)
+            });
+        let fresh = match fresh {
+            Ok(fresh) => fresh,
+            Err(key) => {
+                self.path_feedback(key, cx);
+                return;
+            }
+        };
+        let source = fresh.source().to_path_buf();
+        let documents = fresh.documents().to_vec();
+        let service = trash_service(cx);
+        let target = source.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { service.trash(&target) });
+        self.sidebar.file_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            let outcome = work.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.sidebar.file_task = None;
+                this.finish_sidebar_trash(outcome, &source, &documents, case, window, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    fn finish_sidebar_trash(
+        &mut self,
+        outcome: TrashOutcome,
+        source: &Path,
+        documents: &[PathBuf],
+        case: CaseSensitivity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome.settle(source) {
+            TrashSettlement::Applied => {
+                for handle in Self::other_path_windows(window, cx) {
+                    let _ = handle.update(cx, |this, window, cx| {
+                        this.apply_sidebar_trash(source, documents, case, window, cx);
+                    });
+                }
+                self.apply_sidebar_trash(source, documents, case, window, cx);
+                self.path_feedback("sidebar.trash_done", cx);
+            }
+            TrashSettlement::Unavailable => {
+                self.path_feedback("sidebar.trash_unavailable", cx);
+            }
+            TrashSettlement::Failed => self.path_feedback("sidebar.trash_failed", cx),
+        }
+    }
+
+    /// 回收站成功后：相关文档进入缺失呈现，树回落到源父目录。
+    ///
+    /// 另一窗口的根位于被删目录之内时关闭该窗口的工作区；其余窗口刷新树。
+    /// 文档内容、历史与恢复材料不被改写或删除。
+    fn apply_sidebar_trash(
+        &mut self,
+        source: &Path,
+        documents: &[PathBuf],
+        case: CaseSensitivity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owners: Vec<_> = self.state.sessions.owners().collect();
+        for owner in owners {
+            let Some(document) = self
+                .state
+                .sessions
+                .session_mut(owner)
+                .and_then(|session| session.document_mut())
+            else {
+                continue;
+            };
+            let path = document.path().to_path_buf();
+            if !documents.iter().any(|expected| expected == &path) {
+                continue;
+            }
+            if rebase_path(&path, source, source, case).is_none() {
+                continue;
+            }
+            let _ = document.note_workspace_path_missing();
+        }
+        let root_gone = self
+            .sidebar
+            .tree
+            .root()
+            .is_some_and(|root| rebase_path(root, source, source, case).is_some());
+        if root_gone {
+            self.set_workspace_root(None, window, cx);
+            self.record_workspace_root(None, cx);
+            self.update_menu(cx);
+            cx.notify();
+            return;
+        }
+        if let Some(parent) = source.parent().map(Path::to_path_buf).filter(|parent| {
+            self.sidebar
+                .tree
+                .root()
+                .is_some_and(|root| parent.starts_with(root))
+        }) {
+            self.sidebar.synced = self
+                .sidebar
+                .tree
+                .root()
+                .map(|root| (root.to_path_buf(), parent.clone()));
+            self.sidebar.tree.select(Some(parent.clone()));
+            self.sidebar.reveal = Some(parent);
+        }
+        self.sidebar.scan_queue.clear();
+        self.sidebar.scan_task = None;
+        self.refresh_sidebar_tree(window, cx);
+        self.drive_sidebar_reveal();
+        self.pump_sidebar_scans(window, cx);
+        self.update_menu(cx);
+        cx.notify();
     }
 }

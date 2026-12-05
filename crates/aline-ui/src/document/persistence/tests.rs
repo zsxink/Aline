@@ -1767,6 +1767,80 @@ fn external_overwrite_conflicts_again_when_disk_changes_before_publish() -> Test
 
 #[cfg(target_os = "macos")]
 #[test]
+fn workspace_trash_missing_keeps_clean_memory_and_pauses_autosave() -> TestResult {
+    use std::fs;
+
+    let directory = TempSaveDir::create("aline-trash-missing-clean")?;
+    let target = directory.0.join("notes.md");
+    fs::write(&target, b"x\n")?;
+    let mut session = editable_absolute_session(&target)?;
+
+    assert_eq!(
+        session
+            .document_mut()
+            .ok_or("应存在可编辑文档")?
+            .note_workspace_path_missing(),
+        ExternalApplyResult::Presented(ExternalDiskState::Missing)
+    );
+    let document = session.document_mut().ok_or("应存在可编辑文档")?;
+    assert_eq!(
+        document.current_snapshot()?.full_text(TEXT)?,
+        "x\n",
+        "移入回收站后内存全文必须保留"
+    );
+    let view = document.external_view().ok_or("应呈现缺失视图")?;
+    assert_eq!(view.state, ExternalDiskState::Missing);
+    assert!(view.disk.is_none(), "缺失目标不得提供磁盘预览");
+    assert_eq!(&*view.baseline, "x\n");
+    assert!(document.autosave_paused(), "缺失路径必须暂停自动保存");
+    assert!(!document.tab_modified(), "干净文档不应被标成有修改");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn workspace_trash_missing_marks_dirty_conflict_and_keeps_text() -> TestResult {
+    use std::fs;
+
+    let directory = TempSaveDir::create("aline-trash-missing-dirty")?;
+    let target = directory.0.join("notes.md");
+    fs::write(&target, b"x\n")?;
+    let mut session = editable_absolute_session(&target)?;
+    open_editing_block(&mut session)?;
+    session
+        .document_mut()
+        .ok_or("应存在可编辑文档")?
+        .edit_core()?
+        .type_text(1, "a", 0)?;
+
+    assert_eq!(
+        session
+            .document_mut()
+            .ok_or("应存在可编辑文档")?
+            .note_workspace_path_missing(),
+        ExternalApplyResult::Presented(ExternalDiskState::Missing)
+    );
+    let document = session.document_mut().ok_or("应存在可编辑文档")?;
+    assert_eq!(
+        document.current_snapshot()?.full_text(TEXT)?,
+        "xa\n",
+        "冲突呈现不得丢弃输入"
+    );
+    assert!(document.external_view().is_some());
+    assert!(document.autosave_paused());
+    assert_eq!(document.persistence_status(), Some(SaveStatus::Conflict));
+    assert!(
+        matches!(
+            document.request_save_command(),
+            SaveCommand::Rejected(SaveRejection::Conflict)
+        ),
+        "脏文档在缺失呈现后必须拒绝直接写回旧路径"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn external_missing_target_keeps_memory_and_offers_retry_without_overwrite() -> TestResult {
     use std::fs;
 

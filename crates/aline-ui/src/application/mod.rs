@@ -11,6 +11,8 @@ pub(crate) mod recovery_owner;
 /// 模块后，本所有者随之解除门控。
 #[cfg(target_os = "macos")]
 pub(crate) mod settings_owner;
+/// 平台回收站服务注入点；未注入时失败关闭。
+pub(crate) mod trash_service;
 /// 窗口身份分配器；原生多窗（3.1）前只由首个窗口使用。
 pub(crate) mod window_identity;
 /// 工作区偏好单一写入口；跨窗口合并最后工作区根与侧栏三项。

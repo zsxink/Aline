@@ -462,10 +462,13 @@ move_cross_volume = "仅支持在同一卷内移动。"
 trash = "移到回收站"
 trash_confirm = "移到回收站"
 trash_impact = "所选条目及其内容将移到回收站。"
+trash_impact_open = "受影响的已打开文档："
 trash_done = "已移到回收站。"
 trash_failed = "无法移到回收站。"
 trash_unavailable = "当前平台暂不支持移到回收站。"
 trash_dirty = "文档有未保存修改，保存后才能移到回收站。"
+trash_busy = "仍有保存或资源任务在途，暂时无法移到回收站。"
+trash_changed = "文件在确认前已变化，请重新检查。"
 
 [diagram]
 menu = "图表"

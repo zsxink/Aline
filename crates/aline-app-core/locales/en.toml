@@ -462,10 +462,13 @@ move_cross_volume = "Moving is only supported within the same volume."
 trash = "Move to Trash"
 trash_confirm = "Move to Trash"
 trash_impact = "The selected item and its contents will move to the Trash."
+trash_impact_open = "Affected open documents:"
 trash_done = "Moved to the Trash."
 trash_failed = "Could not move the item to the Trash."
 trash_unavailable = "Moving to the Trash is not available on this platform."
 trash_dirty = "The document has unsaved changes; save it before moving it to the Trash."
+trash_busy = "A save or asset task is still in progress; try again shortly."
+trash_changed = "The file changed before confirmation; review it again."
 
 [diagram]
 menu = "Diagrams"

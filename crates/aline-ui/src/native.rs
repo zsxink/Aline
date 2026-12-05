@@ -7,10 +7,12 @@ use std::time::Duration;
 use aline_app_core::{LanguagePreference, Locale, SettingsIssue, Translator};
 use gpui::{App, Application, Platform, QuitMode};
 
+use crate::PlatformServices;
 use crate::application::open_route::{OpenRequestQueue, OpenRequestSource};
 use crate::application::open_service::HostOpenRequests;
 use crate::application::recovery_owner::{RecoveryGlobal, RecoveryOwner};
 use crate::application::settings_owner::{SettingsGlobal, SettingsOwner};
+use crate::application::trash_service::TrashGlobal;
 use crate::application::window_identity::WindowIdentity;
 use crate::application::workspace_preferences_owner::WorkspacePreferencesGlobal;
 use crate::native_window::{
@@ -29,6 +31,7 @@ pub(super) fn run(
     settings_path: Option<&Path>,
     inputs: &[std::ffi::OsString],
     host: Option<&HostOpenRequests>,
+    services: PlatformServices,
 ) -> Result<(), String> {
     let theme_root = settings_path
         .and_then(Path::parent)
@@ -114,6 +117,8 @@ pub(super) fn run(
         cx.set_global(workspace_global);
         // 恢复扫描与认领同样跨窗口共享；首个窗口发起扫描，其余窗口采纳结果。
         cx.set_global(RecoveryGlobal::new(RecoveryOwner::new()));
+        // 平台回收站由宿主注入；未注入时全局回退为不可用，绝不永久删除。
+        cx.set_global(TrashGlobal::new(services.trash_service()));
         // 后端诊断只用于判断成败，不拼进用户可见文案（铁律 7）。
         let preferences = preferences::Preferences::new(
             window_settings,

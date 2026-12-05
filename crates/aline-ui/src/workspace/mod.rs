@@ -11,6 +11,8 @@ mod path_update;
 mod preferences;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(target_os = "macos")]
+mod trash_confirmation;
 mod tree;
 
 pub use file_actions::{
@@ -37,3 +39,5 @@ pub(crate) use file_actions::validate_name;
 pub(crate) use move_plan::rebase_path;
 #[cfg(target_os = "macos")]
 pub(crate) use path_update::apply_published_move;
+#[cfg(target_os = "macos")]
+pub(crate) use trash_confirmation::{TrashConfirmation, TrashDocument, trash_detail};
