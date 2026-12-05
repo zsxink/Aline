@@ -112,3 +112,6 @@ pub use resource::{ResourceReference, WeakResourceReference};
 /// 可寻址的多标签文档会话槽；原生多窗接线（3.x）前只由 crate 内测试驱动。
 #[allow(unused_imports)]
 pub(crate) use session_slots::{MarkdownSessions, SessionInsertError};
+
+#[cfg(target_os = "macos")]
+pub(crate) use open_registry::volume_case_sensitivity;

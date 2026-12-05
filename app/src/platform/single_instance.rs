@@ -180,6 +180,18 @@ impl InstanceAck {
         }
     }
 
+    /// 已激活既有窗口但没有具体标签。
+    ///
+    /// 协议沿用 `Focused` 结果并以标志位省略标签，用于纯激活请求。
+    pub fn activated(window: u64) -> Self {
+        Self {
+            outcome: AckOutcome::Focused,
+            window: Some(window),
+            tab: None,
+            detail: String::new(),
+        }
+    }
+
     /// 拒绝请求并附可诊断说明；说明不直接作为用户文案。
     pub fn rejected(detail: impl Into<String>) -> Self {
         Self {
@@ -453,23 +465,23 @@ impl InstanceService {
 }
 
 fn prepare_directory(directory: &Path) -> Result<(), InstanceError> {
-    match fs::symlink_metadata(directory) {
-        Ok(metadata) => {
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(InstanceError::EndpointInvalid);
-            }
-            if metadata.permissions().mode() & 0o077 != 0 {
-                fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
-                    .map_err(map_io)?;
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::DirBuilder::new()
-            .mode(0o700)
-            .create(directory)
-            .map_err(map_io),
-        Err(error) => Err(map_io(error)),
+    if let Some(parent) = directory.parent() {
+        fs::create_dir_all(parent).map_err(map_io)?;
     }
+    match fs::DirBuilder::new().mode(0o700).create(directory) {
+        Ok(()) => {}
+        // 冷启动的另一方可能刚创建此目录。两方均核对真实条目后再竞选。
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(map_io(error)),
+    }
+    let metadata = fs::symlink_metadata(directory).map_err(map_io)?;
+    if !metadata.is_dir() {
+        return Err(InstanceError::EndpointInvalid);
+    }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).map_err(map_io)?;
+    }
+    Ok(())
 }
 
 fn open_lock(path: &Path) -> Result<File, InstanceError> {

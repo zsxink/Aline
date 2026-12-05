@@ -210,6 +210,16 @@ impl WindowTabs {
         Ok(id)
     }
 
+    /// 已确认移动后的图片路径；标签编号与顺序保持原样。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn rebind_image_path(&mut self, id: TabId, path: PathBuf) {
+        if let Some(entry) = self.tabs.iter_mut().find(|entry| entry.id == id)
+            && let TabContent::Image(current) = &mut entry.content
+        {
+            *current = path;
+        }
+    }
+
     /// 激活现存标签；未知 ID 返回 `false` 且不改动活动项。
     pub(crate) fn activate(&mut self, id: TabId) -> bool {
         if self.entry(id).is_none() {

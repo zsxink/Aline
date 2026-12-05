@@ -24,6 +24,9 @@ mod window_sessions;
 mod window_tabs;
 mod workspace;
 
+pub use application::open_service::{
+    HostOpenAck, HostOpenError, HostOpenOutcome, HostOpenRequest, HostOpenRequests,
+};
 pub use plugins::{
     BUILT_IN_CAPABILITIES, BUILT_IN_SETTINGS, PluginGate, PluginGateError, PluginTaskKey,
     capability_for_setting, enabled_capabilities, setting_for_capability,
@@ -91,13 +94,50 @@ pub fn run_application_with_settings(
     fallback_used: bool,
     settings_path: Option<&std::path::Path>,
 ) -> Result<(), String> {
+    run_application_with_open_inputs(locale, fallback_used, settings_path, &[])
+}
+
+/// 与 `run_application_with_settings` 相同，并接收平台原始编码的命令行打开输入。
+///
+/// 输入在创建首个窗口前按调用方工作目录归一化；被拒绝的参数由窗口显示原因，
+/// 合法文件按全应用身份路由定位或打开。
+pub fn run_application_with_open_inputs(
+    locale: Locale,
+    fallback_used: bool,
+    settings_path: Option<&std::path::Path>,
+    inputs: &[std::ffi::OsString],
+) -> Result<(), String> {
+    run_application_internal(locale, fallback_used, settings_path, inputs, None)
+}
+
+/// 与 `run_application_with_open_inputs` 相同，并由应用宿主注入实例转交端口。
+///
+/// 平台服务线程持有同一 [`HostOpenRequests`]，窗口轮询队列并回执；没有窗口
+/// 消费时提交会按超时返回未确认。
+pub fn run_application_with_host(
+    locale: Locale,
+    fallback_used: bool,
+    settings_path: Option<&std::path::Path>,
+    inputs: &[std::ffi::OsString],
+    host: &HostOpenRequests,
+) -> Result<(), String> {
+    run_application_internal(locale, fallback_used, settings_path, inputs, Some(host))
+}
+
+fn run_application_internal(
+    locale: Locale,
+    fallback_used: bool,
+    settings_path: Option<&std::path::Path>,
+    inputs: &[std::ffi::OsString],
+    host: Option<&HostOpenRequests>,
+) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        native::run(locale, fallback_used, settings_path)
+        native::run(locale, fallback_used, settings_path, inputs, host)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (fallback_used, settings_path);
+        let _ = (fallback_used, settings_path, inputs, host);
         let translator = Translator::embedded(locale).map_err(|error| error.to_string())?;
         Err(translator
             .t("app.platform_unavailable")

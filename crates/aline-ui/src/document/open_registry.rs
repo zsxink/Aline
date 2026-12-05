@@ -284,7 +284,7 @@ fn resolve_target_unix(path: &Path) -> Result<OpenTarget, TargetError> {
 /// 或探测失败时保守返回不敏感，使误判方向落在「多拦一次」而不是「多开一个
 /// 写者」。
 #[cfg(unix)]
-fn volume_case_sensitivity(parent: &Path) -> CaseSensitivity {
+pub(crate) fn volume_case_sensitivity(parent: &Path) -> CaseSensitivity {
     use std::os::unix::fs::MetadataExt;
 
     let mut cursor = Some(parent);

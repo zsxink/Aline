@@ -219,6 +219,39 @@ fn document_command_feedback_keys_are_renderable() -> Result<(), Box<dyn Error>>
 }
 
 #[test]
+fn open_input_rejections_have_renderable_feedback_keys() -> Result<(), Box<dyn Error>> {
+    use std::io;
+
+    use crate::OpenInputError;
+
+    let errors = [
+        OpenInputError::EmptyPath,
+        OpenInputError::InvalidPath,
+        OpenInputError::InvalidCwd,
+        OpenInputError::UnsupportedUrl,
+        OpenInputError::RemoteHost,
+        OpenInputError::InvalidUrl,
+        OpenInputError::InvalidUtf8Url,
+        OpenInputError::Missing,
+        OpenInputError::NotAFile,
+        OpenInputError::PermissionDenied,
+        OpenInputError::Io(io::ErrorKind::Other),
+    ];
+    for locale in [aline_app_core::Locale::ZhCn, aline_app_core::Locale::En] {
+        let translator = aline_app_core::Translator::embedded(locale)?;
+        let copy = super::NativeWindowCopy::new(translator)?;
+        for error in errors {
+            let key = super::open_input_error_key(error);
+            assert!(
+                copy.errors.contains_key(key),
+                "打开输入拒绝 {error:?} 的反馈键 {key} 不在状态栏文案表里"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn close_prompt_copy_interpolates_the_file_name() -> Result<(), Box<dyn Error>> {
     for locale in [aline_app_core::Locale::ZhCn, aline_app_core::Locale::En] {
         let translator = aline_app_core::Translator::embedded(locale)?;
@@ -725,6 +758,50 @@ fn find_panel_catalogs_cover_controls_status_and_count() -> Result<(), Box<dyn E
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn advanced_preferences_show_markdown_association_guidance() -> Result<(), Box<dyn Error>> {
+    let keys = super::preferences::advanced_guidance_keys();
+    assert_eq!(
+        keys,
+        &[
+            "settings.markdown_association",
+            "settings.markdown_association_hint"
+        ],
+        "macOS 高级分区应只显示 Markdown 关联标题与指引"
+    );
+    for locale in [aline_app_core::Locale::ZhCn, aline_app_core::Locale::En] {
+        let translator = aline_app_core::Translator::embedded(locale)?;
+        for key in keys {
+            assert!(
+                !translator.t(key)?.trim().is_empty(),
+                "{locale:?} 缺少 {key}"
+            );
+        }
+        let hint = translator.t("settings.markdown_association_hint")?;
+        let route: &[&str] = match locale {
+            aline_app_core::Locale::ZhCn => &["显示简介", "打开方式", "全部更改"],
+            aline_app_core::Locale::En => &["Get Info", "Open With", "Change All"],
+        };
+        for part in route {
+            assert!(
+                hint.contains(part),
+                "{locale:?} 指引必须说明系统选择路径中的「{part}」"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn advanced_preferences_keep_placeholder_without_macos_guidance() {
+    assert!(
+        super::preferences::advanced_guidance_keys().is_empty(),
+        "非 macOS 平台没有系统关联指引，应保留「无高级设置」占位"
+    );
+}
+
 /// 本文件内的临时保存目录；不跨模块导出，Drop 时递归清理。
 #[cfg(target_os = "macos")]
 struct WindowSaveDir(PathBuf);
@@ -774,6 +851,46 @@ fn open_window_document(
     assert_eq!(prepared, Some(()));
     // 打开成功本身会请求回焦；先消费，保存用例只验证保存处理器不新增。
     assert!(state.take_focus_return(), "打开成功应请求回焦");
+    Ok(())
+}
+
+/// 后台标签及设置发布后新建的标签都使用同一个生效图片目录。
+#[cfg(target_os = "macos")]
+#[test]
+fn image_directory_publication_updates_background_and_new_tabs() -> Result<(), Box<dyn Error>> {
+    let directory = WindowSaveDir::create("aline-window-image-settings")?;
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let mut owners = Vec::new();
+    for name in ["a", "b", "c"] {
+        if name == "c" {
+            state.publish_image_settings(
+                super::preferences::image_settings("media").ok_or("图片目录必须有效")?,
+            );
+        }
+        if name != "a" {
+            state.open_tab().ok_or("应创建空标签")?;
+        }
+        let parent = directory.0.join(name);
+        std::fs::create_dir(&parent)?;
+        let path = parent.join("notes.md");
+        std::fs::write(&path, b"x\n")?;
+        open_window_document(&mut state, &path, b"x\n")?;
+        owners.push((state.owner(), parent));
+    }
+
+    let png = include_bytes!("../../../../scripts/fixtures/m4-v03/samples/plain.png");
+    for (owner, parent) in owners {
+        assert!(state.activate_tab(owner.tab()));
+        let document = state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+            .ok_or("应切到对应 Markdown 文档")?;
+        document
+            .insert_image("pasted.png", png, 64 * 1024, 1)
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(std::fs::read(parent.join("media/pasted.png"))?, png);
+        assert!(!parent.join("assets").exists());
+    }
     Ok(())
 }
 
@@ -2104,6 +2221,18 @@ fn synthetic_scan(lineages: Vec<RecoveryLineageScan>) -> RecoveryScan {
         lineages,
         defects: Vec::new(),
     }
+}
+
+#[test]
+fn installed_startup_scan_preserves_existing_feedback_when_panel_has_none() {
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    state.feedback = Some("workspace.preference.root_unavailable");
+    assert!(state.install_startup_scan(1, &synthetic_scan(Vec::new())));
+    assert_eq!(
+        state.feedback_key(),
+        Some("workspace.preference.root_unavailable"),
+        "成功的空扫描不得清掉启动工作区反馈"
+    );
 }
 
 #[test]
@@ -4555,6 +4684,99 @@ fn locating_an_open_document_returns_its_tab_owner() -> Result<(), Box<dyn Error
     );
     assert_eq!(state.owner_for_path(Path::new("b.md")), None);
     Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn save_target_claim_covers_missing_target_and_pending_read_alias() -> Result<(), Box<dyn Error>> {
+    let workspace = crate::workspace::test_support::TempWorkspace::create("save-claim")?;
+    let mut state = super::NativeOpenCoordinator::for_test(coordinator_limits(true));
+    open_synthetic_recovered(&mut state, "x")?;
+    let target = workspace.join("first.md");
+    let missing = crate::document::resolve_target(&target)?;
+    assert!(!state.save_target_taken(missing.key(), None));
+    assert!(matches!(
+        state.accept_save_target(WriteKind::Create, Ok(Some(target)), 0),
+        Some(super::SaveIntent::Migrate(_))
+    ));
+    assert!(state.save_target_taken(missing.key(), None));
+
+    let original = workspace.join("another.md");
+    let alias = workspace.join("alias.md");
+    std::fs::write(&original, "A")?;
+    std::fs::hard_link(&original, &alias)?;
+    state.queue_open_paths([original]);
+    assert!(state.save_target_taken(crate::document::resolve_target(&alias)?.key(), None));
+    Ok(())
+}
+
+#[test]
+fn initial_open_keeps_accepted_paths_and_first_rejection() -> Result<(), Box<dyn Error>> {
+    let workspace = crate::workspace::test_support::TempWorkspace::create("initial-open")?;
+    std::fs::write(workspace.join("ok.md"), b"x")?;
+    let inputs = vec![
+        std::ffi::OsString::from("missing.md"),
+        std::ffi::OsString::from("ok.md"),
+    ];
+    let initial = super::InitialOpen::from_inputs(&inputs, workspace.path());
+    assert_eq!(initial.paths(), [workspace.join("ok.md")].as_slice());
+    assert_eq!(initial.first_notice(), Some("open_error.input_missing"));
+    Ok(())
+}
+
+#[test]
+fn initial_open_skips_later_hard_link_aliases() -> Result<(), Box<dyn Error>> {
+    let workspace = crate::workspace::test_support::TempWorkspace::create("initial-alias")?;
+    let original = workspace.join("note.md");
+    std::fs::write(&original, b"x")?;
+    let alias = workspace.join("alias.md");
+    std::fs::hard_link(&original, &alias)?;
+    let inputs = vec![
+        std::ffi::OsString::from("note.md"),
+        std::ffi::OsString::from("alias.md"),
+    ];
+    let initial = super::InitialOpen::from_inputs(&inputs, workspace.path());
+    assert_eq!(
+        initial.paths(),
+        [original].as_slice(),
+        "同批命令行中的硬链接别名必须按文件身份合并为首个路径"
+    );
+    Ok(())
+}
+
+#[test]
+fn window_documents_snapshot_covers_document_and_image_tabs() -> Result<(), Box<dyn Error>> {
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let document_tab = state.active_tab().ok_or("缺少首标签")?;
+    let request = state.request_open()?;
+    let job = state
+        .accept_dialog(&request, Ok(Some(vec![PathBuf::from("note.md")])))
+        .ok_or("missing read job")?;
+    let (next, _) = state.read_finished(job.read_with(&Files(b"note")), false, |_| Ok(()));
+    assert!(next.is_none());
+    let image = PathBuf::from("picture.png");
+    let image_tab = state
+        .open_image_tab(image.clone())
+        .ok_or("图片标签应可建立")?;
+
+    assert_eq!(state.window(), WindowId::from_value(0));
+    assert_eq!(
+        state.open_documents(),
+        [(document_tab, PathBuf::from("note.md")), (image_tab, image),],
+        "窗口快照必须同时覆盖文档与图片标签，空标签不参与身份比较"
+    );
+    Ok(())
+}
+
+#[test]
+fn pending_open_paths_preserve_order_and_requeue_to_front() {
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    state.queue_open_paths([PathBuf::from("a.md"), PathBuf::from("b.md")]);
+    assert_eq!(state.next_pending_open(), Some(PathBuf::from("a.md")));
+    state.requeue_pending_open(PathBuf::from("a.md"));
+    assert_eq!(state.next_pending_open(), Some(PathBuf::from("a.md")));
+    assert_eq!(state.next_pending_open(), Some(PathBuf::from("b.md")));
+    assert_eq!(state.next_pending_open(), None);
 }
 
 #[test]

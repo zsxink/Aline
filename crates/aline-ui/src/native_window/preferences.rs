@@ -8,7 +8,7 @@ use aline_app_core::{
 };
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Role, ScrollHandle, SharedString,
-    Stateful, Subscription, Task, Window, auto, div, prelude::*, px, rgb, rgba,
+    Stateful, Subscription, Window, auto, div, prelude::*, px, rgb, rgba,
 };
 
 use super::geometry::TOOLBAR_HEIGHT;
@@ -35,7 +35,7 @@ pub(crate) struct Preferences {
     language_fallback: bool,
     /// 本窗已采纳的发布代次；提交候选时交回应用级所有者校验。
     generation: u64,
-    task: Option<Task<()>>,
+    awaiting_save: bool,
     page: Option<SettingsPage>,
     appearance_controls: appearance::AppearanceControls,
     /// 写入在途期间每个主题维度的最后一次选择。
@@ -109,7 +109,7 @@ impl Preferences {
             startup_issues,
             language_fallback,
             generation,
-            task: None,
+            awaiting_save: false,
             page: None,
             appearance_controls: appearance::AppearanceControls::new(),
             deferred: DeferredChoices::default(),
@@ -170,7 +170,7 @@ impl Preferences {
     }
 
     pub(super) fn writing(&self) -> bool {
-        self.task.is_some()
+        self.awaiting_save
     }
 
     /// 记下写入在途期间的单项选择，结算后重放。
@@ -255,6 +255,24 @@ impl PreferenceSection {
             Self::Math => "formula.menu",
             Self::Highlight => "settings.highlight",
         }
+    }
+}
+
+/// 高级分区在 macOS 上显示 Markdown 候选关联与系统选择指引。
+///
+/// 指引只说明 Finder「显示简介 → 打开方式 → 全部更改」这条系统路径，
+/// 不提供应用内设默认按钮；其它平台没有对应系统入口，保留占位说明。
+pub(super) fn advanced_guidance_keys() -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    {
+        &[
+            "settings.markdown_association",
+            "settings.markdown_association_hint",
+        ]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        &[]
     }
 }
 
@@ -458,7 +476,7 @@ impl NativeDocumentWindow {
         };
         let text = |key| label(&self.copy.translator, key);
         let general = self.preferences.settings.effective().general;
-        let busy = self.preferences.task.is_some();
+        let busy = self.preferences.writing();
         let rows = [
             ("settings.language_system", LanguagePreference::FollowSystem),
             ("settings.language_chinese", LanguagePreference::ZhCn),
@@ -697,13 +715,32 @@ impl NativeDocumentWindow {
                                     PreferenceSection::Images => {
                                         self.render_image_directory(page, cx)
                                     }
-                                    PreferenceSection::Advanced => section_panel(
-                                        self.appearance.chrome("border", tokens::BORDER),
-                                        "settings-advanced",
-                                        text("settings.advanced"),
-                                    )
-                                    .child(text("settings.no_advanced_options"))
-                                    .into_any_element(),
+                                    PreferenceSection::Advanced => {
+                                        let panel = section_panel(
+                                            self.appearance.chrome("border", tokens::BORDER),
+                                            "settings-advanced",
+                                            text("settings.advanced"),
+                                        );
+                                        let keys = advanced_guidance_keys();
+                                        if keys.is_empty() {
+                                            panel
+                                                .child(text("settings.no_advanced_options"))
+                                                .into_any_element()
+                                        } else {
+                                            keys.iter()
+                                                .enumerate()
+                                                .fold(panel, |panel, (index, key)| {
+                                                    panel.child(
+                                                        div()
+                                                            .when(index == 0, |row| row.mt_3())
+                                                            .when(index > 0, |row| row.mt_2())
+                                                            .text_sm()
+                                                            .child(text(key)),
+                                                    )
+                                                })
+                                                .into_any_element()
+                                        }
+                                    }
                                     PreferenceSection::Plugins => {
                                         self.render_plugin_preferences(cx)
                                     }
@@ -1246,7 +1283,7 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.preferences.task.is_some() {
+        if self.preferences.writing() {
             // 写入在途时不能并发写盘；主题与外观类选择已由延迟重放覆盖，
             // 其余字段本次不写入，并明确告知用户稍后重试，不静默丢弃。
             self.state.feedback = Some("settings.save_busy");
@@ -1286,13 +1323,21 @@ impl NativeDocumentWindow {
             }
             Ok(SettingsBegin::Prepared(change)) => {
                 let worker = cx.background_executor().spawn(async move { change.save() });
-                self.preferences.task = Some(cx.spawn_in(window, async move |weak, cx| {
+                self.preferences.awaiting_save = true;
+                cx.spawn_in(window, async move |weak, cx| {
                     let save = worker.await;
-                    let _ = weak.update_in(cx, |this, window, cx| {
-                        this.preferences.task = None;
-                        let settled = cx
-                            .global_mut::<SettingsGlobal>()
+                    // 发起窗口可先关闭，磁盘回执仍须归还应用级写入资格。
+                    let settled = gpui::AsyncApp::update(cx, |app| {
+                        let settled = app
+                            .global::<SettingsGlobal>()
                             .with_mut(|owner| owner.settle(save));
+                        if matches!(settled, SettingsSettle::Published { .. }) {
+                            app.refresh_windows();
+                        }
+                        settled
+                    });
+                    let _ = weak.update_in(cx, |this, window, cx| {
+                        this.preferences.awaiting_save = false;
                         match settled {
                             SettingsSettle::Published { generation } => {
                                 this.preferences.generation = generation;
@@ -1301,9 +1346,6 @@ impl NativeDocumentWindow {
                                 if is_settings_write_feedback(this.state.feedback) {
                                     this.state.feedback = None;
                                 }
-                                // 其它窗口在下一帧按代次采纳同一份设置；
-                                // 原本静止的窗口也由此拿到重绘机会。
-                                cx.refresh_windows();
                             }
                             other => {
                                 let key = settings_failure_key(&other);
@@ -1315,7 +1357,8 @@ impl NativeDocumentWindow {
                         this.apply_deferred_choices(window, cx);
                         cx.notify();
                     });
-                }));
+                })
+                .detach();
                 cx.notify();
             }
         }
@@ -1432,10 +1475,8 @@ impl NativeDocumentWindow {
             cx.set_window_appearance(super::platform_appearance(effective.appearance.mode));
         }
         if effective.images != previous.images {
-            if let Some(settings) = image_settings(&effective.images.directory)
-                && let Some(session) = self.state.session_mut()
-            {
-                let _ = session.configure_image_settings(settings);
+            if let Some(settings) = image_settings(&effective.images.directory) {
+                self.state.publish_image_settings(settings);
             }
             self.refresh_image_directory_field(cx);
         }

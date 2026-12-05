@@ -13,12 +13,13 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aline::platform::instance_host::{InstanceLaunch, request_for_inputs, start};
 use aline::platform::single_instance::{
-    AckOutcome, InstanceAck, InstanceAcquisition, InstanceError, InstancePaths, InstanceRequest,
-    InstanceService, InstanceTiming, ProtocolError, acquire, next_request_id, send_request,
+    AckOutcome, InstanceAck, InstanceError, InstancePaths, InstanceRequest, InstanceTiming,
+    ProtocolError, next_request_id, send_request,
 };
 use aline_source::fs::try_lock_exclusive;
 
@@ -454,7 +455,21 @@ fn run_role(role: &str) -> Result<(), Box<dyn Error>> {
         wait_for_path(Path::new(&go), Duration::from_secs(10))?;
     }
 
-    let acquisition = match acquire(&paths, timing) {
+    let log = env::var_os(LOG_ENV).map(PathBuf::from);
+    let acquisition = match start(&paths, timing, move |request| {
+        if let InstanceRequest::Open { paths } = request {
+            if let Some(log) = &log
+                && let Ok(mut file) = OpenOptions::new().append(true).create(true).open(log)
+            {
+                for path in paths {
+                    let _ = writeln!(file, "{}", path.display());
+                }
+            }
+            InstanceAck::routed(1, 1)
+        } else {
+            InstanceAck::focused(1, 1)
+        }
+    }) {
         Ok(acquisition) => acquisition,
         Err(InstanceError::Unconfirmed) => {
             println!("UNCONFIRMED");
@@ -465,35 +480,19 @@ fn run_role(role: &str) -> Result<(), Box<dyn Error>> {
     };
 
     match acquisition {
-        InstanceAcquisition::Primary(primary) => {
+        InstanceLaunch::Primary(_host) => {
             println!("PRIMARY");
             io::stdout().flush()?;
-            let log = env::var_os(LOG_ENV).map(PathBuf::from);
-            let stop = AtomicBool::new(false);
-            let mut service = InstanceService::default();
-            service.serve_until(primary.listener(), &stop, timing, |request| {
-                if let InstanceRequest::Open { paths } = request {
-                    if let Some(log) = &log
-                        && let Ok(mut file) = OpenOptions::new().append(true).create(true).open(log)
-                    {
-                        for path in paths {
-                            let _ = writeln!(file, "{}", path.display());
-                        }
-                    }
-                    InstanceAck::routed(1, 1)
-                } else {
-                    InstanceAck::focused(1, 1)
-                }
-            })?;
+            // 服务线程在后台运行；保持主实例进程存活直到测试回收。
+            std::thread::sleep(Duration::from_secs(30));
             Ok(())
         }
-        InstanceAcquisition::Contender(mut stream) => {
-            let request = match env::var_os(FILE_ENV) {
-                Some(file) => InstanceRequest::Open {
-                    paths: vec![PathBuf::from(file)],
-                },
-                None => InstanceRequest::Activate,
-            };
+        InstanceLaunch::Contender(mut stream) => {
+            let cwd = std::env::current_dir()?;
+            let inputs = env::var_os(FILE_ENV)
+                .map(|file| vec![file])
+                .unwrap_or_default();
+            let request = request_for_inputs(&inputs, &cwd)?;
             let request_id = env_u64(ID_ENV).unwrap_or_else(next_request_id);
             match send_request(&mut stream, request_id, &request, timing.io_timeout) {
                 Ok(ack) => {

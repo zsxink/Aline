@@ -486,7 +486,7 @@ impl fmt::Display for WorkspacePreferenceError {
 impl Error for WorkspacePreferenceError {}
 
 /// 偏好文件的磁盘适配；调用方保证同一时刻只有一个写入口。
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct WorkspacePreferenceStore {
     path: PathBuf,
 }
@@ -565,13 +565,14 @@ impl WorkspacePreferenceStore {
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "宽度先检查为有限正数且不超过 f32 上界，再转为布局使用的 f32"
+    reason = "宽度先检查为有限正数且不超过 f32 上界，并拒绝转换后归零的值"
 )]
 fn width_from_f64(width: f64) -> Option<f32> {
     if !width.is_finite() || width <= 0.0 || width > f64::from(f32::MAX) {
         return None;
     }
-    Some(width as f32)
+    let width = width as f32;
+    (width > 0.0).then_some(width)
 }
 
 /// 把字符串写成 TOML 基本字符串；偏好字段只可能是路径与固定标识。
@@ -769,6 +770,7 @@ sidebar_view = "grid"
         for source in [
             "sidebar_width = 0.0\n",
             "sidebar_width = -1.0\n",
+            "sidebar_width = 1e-100\n",
             "sidebar_width = nan\n",
             "sidebar_width = inf\n",
             "sidebar_width = \"250\"\n",

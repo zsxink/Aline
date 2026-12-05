@@ -65,6 +65,12 @@ FORMAT_TEXT = normalize_ocr("当前编辑操作无法应用")
 SAVE_TEXT = normalize_ocr("当前文档不可保存")
 DOCUMENT_COMMANDS = ["保存", "关闭文档", "新建窗口", "查找…", "粗体", "设置"]
 SETTINGS_COMMANDS = ["设置页边距…", "关于 Aline"]
+FILE_EXPORT_MENU = ["文件", "正文导出"]
+FILE_MENU_LABELS = [
+    "新建文档", "新建窗口", "打开 Markdown 文档…", "打开文件夹…",
+    "保存", "另存为…", "关闭文档", "关闭其他标签", "全部关闭", "关闭工作区",
+    "正文导出",
+]
 
 
 def now():
@@ -88,7 +94,7 @@ class Driver(TabDriver):
         (["编辑"], ["查找…"]),
         (["格式"], ["粗体"]),
         (["Aline"], ["设置", "关于 Aline"]),
-        (["正文导出", "PDF"], ["设置页边距…"]),
+        ([*FILE_EXPORT_MENU, "PDF"], ["设置页边距…"]),
     ]
 
     def open_menu(self, window_id, path, note):
@@ -277,8 +283,23 @@ def main():
                and "源码" not in labels,
                "空窗按钮：" + json.dumps(labels, ensure_ascii=False))
 
+        driver.open_menu(main_id, ["文件"], "打开文件菜单核对分组")
+        state = driver.cua.json("get_window_state", {
+            "pid": driver.pid, "window_id": main_id, "session": SESSION,
+            "query": "|".join(FILE_MENU_LABELS), "tree_format": "elements",
+            "include_screenshot": False, "max_elements": 800,
+        }, "读取文件菜单项目顺序")
+        file_menu = [element.get("label") for element in state.get("elements") or []
+                     if element.get("role") == "AXMenuItem"
+                     and element.get("label") in FILE_MENU_LABELS]
+        write_json(evidence / "file-menu-order.json", file_menu)
+        driver.press(main_id, "escape", "收起文件菜单")
+        record("file_menu_orders_create_open_save_close_and_export",
+               file_menu == FILE_MENU_LABELS,
+               "文件菜单：" + json.dumps(file_menu, ensure_ascii=False))
+
         # 2. 空窗菜单：导出、查找、格式化都给出明确说明且无面板。
-        driver.invoke(main_id, ["正文导出", "PDF", "导出 PDF…"], "空窗经菜单导出")
+        driver.invoke(main_id, [*FILE_EXPORT_MENU, "PDF", "导出 PDF…"], "空窗经菜单导出")
         lines, text = driver.capture_ocr(main_id, "empty-export")
         record("export_on_empty_window_explains_without_dialog",
                EXPORT_TEXT in text and len(driver.doc_windows()) == 1,
@@ -291,7 +312,7 @@ def main():
                FIND_TEXT in text and not driver.find_fields(state),
                f"文字 {json.dumps(lines, ensure_ascii=False)}")
 
-        driver.invoke(main_id, ["格式", "粗体"], "空窗经菜单格式化")
+        driver.invoke(main_id, ["编辑", "格式化 Markdown"], "空窗经菜单格式化")
         lines, text = driver.capture_ocr(main_id, "empty-format")
         record("format_on_empty_window_refuses_explicitly",
                FORMAT_TEXT in text,
@@ -388,7 +409,7 @@ def main():
         state = driver.elements(main_id, "重新读取侧栏开关")
         toggle = next((element for element in driver.buttons(state)
                        if element.get("label") == "切换侧栏"), None)
-        driver.click_token(main_id, toggle["element_token"], "点按侧栏开关展开")
+        driver.invoke(main_id, ["视图", "切换侧栏"], "经同一菜单动作展开侧栏")
         state = driver.elements(main_id, "读取展开后的侧栏")
         labels = [element.get("label") or "" for element in state.get("elements") or []]
         record("sidebar_toggle_restores_sidebar",
@@ -452,13 +473,13 @@ def main():
                FIND_TEXT in text and not driver.find_fields(state),
                f"文字 {json.dumps(lines, ensure_ascii=False)}")
 
-        driver.invoke(main_id, ["正文导出", "PDF", "导出 PDF…"], "图片标签经菜单导出")
+        driver.invoke(main_id, [*FILE_EXPORT_MENU, "PDF", "导出 PDF…"], "图片标签经菜单导出")
         lines, text = driver.capture_ocr(main_id, "image-export")
         record("export_on_image_tab_explains_without_dialog",
                EXPORT_TEXT in text and len(driver.doc_windows()) == 1,
                f"文字 {json.dumps(lines, ensure_ascii=False)}")
 
-        driver.invoke(main_id, ["格式", "粗体"], "图片标签经菜单格式化")
+        driver.invoke(main_id, ["编辑", "格式化 Markdown"], "图片标签经菜单格式化")
         lines, text = driver.capture_ocr(main_id, "image-format")
         record("format_on_image_tab_refuses_explicitly",
                FORMAT_TEXT in text,

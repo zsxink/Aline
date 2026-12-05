@@ -173,7 +173,7 @@ pub fn reveal_request(path: Option<&Path>) -> Result<PathBuf, FileActionError> {
     }
 }
 
-fn validate_name(name: &str) -> Result<(), FileActionError> {
+pub(crate) fn validate_name(name: &str) -> Result<(), FileActionError> {
     if name.contains('\0') {
         return Err(FileActionError::InvalidName);
     }

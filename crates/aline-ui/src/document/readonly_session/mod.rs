@@ -423,6 +423,15 @@ impl ReadonlyDocument {
         Ok(&mut self.core)
     }
 
+    /// 移动结果未确认时停止自动保存，直到重新观察原路径。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn note_workspace_path_uncertain(&mut self) {
+        self.external_pause = true;
+        if let Some(persistence) = self.persistence.as_mut() {
+            persistence.mark_external_conflict();
+        }
+    }
+
     /// 移动发布后的重绑前置检查：只读文档恒可；可编辑文档由保存协调器守卫。
     /// 不读时钟、不改状态，供跨文档整体预检。
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1711,6 +1720,18 @@ impl ReadonlyDocument {
             .is_some_and(|pending| pending.prepared.is_some())
     }
 
+    /// 首存或另存为保留的目标，待重试期间仍归原文档使用。
+    pub(crate) fn association_target(&self) -> Option<&Path> {
+        self.association
+            .as_ref()
+            .map(|state| state.target.as_path())
+            .or_else(|| {
+                self.pending_migration
+                    .as_ref()
+                    .map(|pending| pending.target.as_path())
+            })
+    }
+
     /// 关联等待/复制/写盘或待重试迁移是否活动。
     pub(crate) fn association_active(&self) -> bool {
         self.association.is_some() || self.pending_migration.is_some()
@@ -2634,6 +2655,11 @@ pub struct ReadonlyOpenJob {
     limits: ReadonlyOpenLimits,
 }
 impl ReadonlyOpenJob {
+    /// 请求读取的文件路径。未命名文档没有文件目标。
+    pub(crate) fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     /// 返回是否已取消；宿主在实际执行前也可提前释放已取消工作。
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()

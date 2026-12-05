@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M5 任务 3.4 真窗驱动：逐标签图片视口（两图一文）。
+"""M5 任务 3.4/8.1 真窗驱动：逐标签图片视口（两图一文）。
 
 在隔离 HOME 下启动一个真实窗口，按顺序核对：
 
@@ -13,7 +13,12 @@
    面板选择新图片被拦截并给出说明，不新增标签、不替换当前图片；
 7. 插件关闭期间正文内嵌图片仍绘制；
 8. 插件关闭期间把窗口改高，再重新启用：甲图恢复手动 125% 与平移，乙图
-   按新视口重新计算适应百分比。
+   按新视口重新计算适应百分比；
+9. 文件树打开图片等价于文件面板打开，树选中跟随当前标签；关闭甲图后
+   乙图和正文仍可读，正常重启不恢复图片标签。
+
+默认用真实设置页启停插件，无加载延迟。使用 `--late-results` 可单跑
+Debug 加载延迟反例，观察切换、关闭后的迟到图像是否复活。
 
 事实来自窗口标题、无障碍节点（标签角色/名称/几何、按钮名称）、系统文字
 识别与截图颜色统计；动作只经 cua-driver 投递。运行产物写入
@@ -23,6 +28,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -47,7 +53,16 @@ from drive_m5_multiwindow import (  # noqa: E402
     sha256,
     wait_process,
 )
-from drive_m5_tab_strip import Driver  # noqa: E402
+from drive_m5_settings import (  # noqa: E402
+    Driver as SettingsDriver,
+    click_section,
+    click_until,
+    close_settings,
+    settings_file,
+    settings_open,
+)
+from drive_m5_tab_strip import compile_clicker  # noqa: E402
+from drive_m5_workspace_sidebar import Driver  # noqa: E402
 from m4_open_cua import Cua, DriverError as CuaError, windows  # noqa: E402
 from evidence_paths import display_path, write_json, write_text  # noqa: E402
 from validation_output import output_directory  # noqa: E402
@@ -83,6 +98,8 @@ UNSUPPORTED_PHRASE = "不是受支持的图片格式"
 DISABLED_PHRASE = "预览已暂停"
 BLOCKED_PHRASE = "无法打开新的预览"
 LOADING_PHRASE = "正在加载图片"
+DELAY_ENV = "ALINE_M4_PREVIEW_DELAY_MS"
+DELAY_MS = 10000
 
 
 def now():
@@ -278,6 +295,63 @@ def activate_tab(driver, window_id, name, note):
     driver.wait_title(window_id, name, note)
 
 
+def set_preview_enabled(driver, window_id, home, enabled):
+    settings = SettingsDriver(driver.evidence, driver.ocr)
+    settings.pid = driver.pid
+    settings.cua = driver.cua
+    settings_open(settings, window_id)
+    click_section(settings, window_id, "插件")
+    value = "true" if enabled else "false"
+    click_until(settings, window_id, "图片预览", settings_file(home),
+                f"image_preview = {value}", f"图片预览设置为 {value}")
+    close_settings(settings, window_id)
+
+
+def wait_main_window(driver):
+    deadline = now() + STARTUP_TIMEOUT
+    while now() < deadline:
+        candidates = [window for window in windows(driver.cua, driver.pid)
+                      if window.get("is_on_screen")
+                      and (window.get("bounds") or {}).get("width", 0) > 400]
+        if candidates:
+            return candidates[0]
+        time.sleep(0.3)
+    raise DriverError("启动后没有出现主窗口")
+
+
+def wait_tree_selection(driver, window_id, expected):
+    state = driver.wait_tree_item(window_id, expected, "等待活动文件对应树行")
+    deadline = now() + IMAGE_TAB_TIMEOUT
+    while now() < deadline:
+        selected = [row["label"] for row in driver.tree_items(state)
+                    if row.get("selected") is True or row.get("value") == "1"]
+        if selected == [expected]:
+            return selected
+        time.sleep(0.3)
+        state = driver.elements(window_id, "读取真实树选中态")
+    raise DriverError(f"树选中 {selected}，预期仅 {expected}")
+
+
+def check_late_results(driver, window_id, fixture, record):
+    open_and_wait(driver, window_id, fixture / "doc.md", "打开文档")
+    open_and_wait(driver, window_id, fixture / "alpha.png", "打开延迟读取的甲图")
+    loading = capture(driver, window_id, "injected-loading")
+    record("delay_injection_reaches_loading",
+           LOADING_PHRASE in loading["flat"] and not alpha_visible(loading),
+           loading["text"])
+    activate_tab(driver, window_id, "doc.md", "加载期间切回文档")
+    state = driver.elements(window_id, "读取甲图关闭钮")
+    close = driver.close_button(state, "alpha.png")
+    driver.click_token(window_id, close["element_token"], "关闭仍在加载的甲图")
+    driver.wait_tab_count(window_id, 1)
+    time.sleep(DELAY_MS / 1000 + 1.0)
+    after = capture(driver, window_id, "injected-after-close")
+    record("closed_tab_does_not_adopt_its_late_image_result",
+           len(after["tabs"]) == 1 and tab_named(after, "doc.md") is not None
+           and not alpha_visible(after) and after["colors"]["red"]["pixels"] > 100,
+           f"标签 {after['tabs']}，正文红色像素 {after['colors']['red']['pixels']}")
+
+
 def compile_injector(directory):
     """编译仓库内的滚轮注入器；它走系统事件流，坐标是屏幕点。"""
     binary = directory / "inject_scroll_wheel"
@@ -357,11 +431,16 @@ def drag_pan(driver, window_id, state, note):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--late-results", action="store_true", help="仅运行延迟回执反例")
+    parser.add_argument("--binary", type=Path, default=BINARY, help="待验证的构建产物")
+    args = parser.parse_args()
+    binary = args.binary.resolve()
     evidence = output_directory(CHECK_NAME)
-    driver = Driver(evidence, Path("/usr/bin/true"))
-    driver.wheel_serial = 0
-    home = Path(tempfile.mkdtemp(prefix="aline-m5-image-tabs-home-"))
-    (home / "Library" / "Application Support").mkdir(parents=True, exist_ok=True)
+    home = Path(tempfile.mkdtemp(prefix="aline-img-", dir="/tmp"))
+    config = settings_file(home)
+    config.parent.mkdir(parents=True)
+    config.write_text('[general]\nlanguage = "zh-CN"\n', encoding="utf-8")
     fixture = Path(tempfile.mkdtemp(prefix="aline-m5-image-tabs-fixture-"))
     ocr_dir = Path(tempfile.mkdtemp(prefix="aline-m5-image-tabs-ocr-"))
     socket = real_cua_socket()
@@ -374,19 +453,26 @@ def main():
         capture_output=True, text=True, timeout=120)
     if compile_ocr.returncode:
         raise DriverError(f"编译文字识别夹具失败：{compile_ocr.stderr[:400]}")
-    driver.ocr = ocr
-    driver.wheel_injector = compile_injector(ocr_dir)
+    wheel = compile_injector(ocr_dir)
+    driver = Driver(evidence, ocr, compile_clicker(ocr_dir), wheel)
+    driver.wheel_injector = wheel
     env = os.environ.copy()
     env["HOME"] = str(home)
     env["ALINE_CUA_SOCKET"] = socket
+    env.pop(DELAY_ENV, None)
+    env.pop("ALINE_M4_MEDIA_BUDGET", None)
+    if args.late_results:
+        env[DELAY_ENV] = str(DELAY_MS)
     stdout_path = evidence / "app.stdout.log"
     stderr_path = evidence / "app.stderr.log"
-    if not BINARY.is_file():
-        raise DriverError("缺少 target/debug/aline；先运行 cargo build --bin aline")
+    if not binary.is_file():
+        raise DriverError("缺少待核对的 aline；先运行 cargo build --bin aline")
     write_json(evidence / "launch.json", {
-        "binary": display_path(BINARY),
-        "binary_bytes": BINARY.stat().st_size,
-        "binary_sha256": sha256(BINARY),
+        "binary": display_path(binary),
+        "binary_bytes": binary.stat().st_size,
+        "binary_sha256": sha256(binary),
+        "host": subprocess.check_output(["sw_vers"], text=True).strip(),
+        "preview_delay_ms": DELAY_MS if args.late_results else None,
         "home": display_path(home),
         "fixture": display_path(fixture),
         "cua_socket": display_path(socket),
@@ -396,7 +482,7 @@ def main():
     })
     stdout = open(stdout_path, "w", encoding="utf-8")
     stderr = open(stderr_path, "w", encoding="utf-8")
-    process = subprocess.Popen([str(BINARY)], env=env, stdout=stdout, stderr=stderr)
+    process = subprocess.Popen([str(binary)], env=env, stdout=stdout, stderr=stderr)
     checks = []
 
     def record(name, passed, detail):
@@ -408,20 +494,7 @@ def main():
     try:
         driver.pid = process.pid
         driver.cua = Cua(evidence)
-        deadline = now() + STARTUP_TIMEOUT
-        first = None
-        while now() < deadline and first is None:
-            candidates = [
-                window for window in windows(driver.cua, process.pid)
-                if window.get("is_on_screen")
-                and (window.get("bounds") or {}).get("width", 0) > 400
-            ]
-            if candidates:
-                first = candidates[0]
-            else:
-                time.sleep(0.3)
-        if first is None:
-            raise DriverError("启动后没有出现主窗口")
+        first = wait_main_window(driver)
         main_id = first["window_id"]
         time.sleep(0.8)
         state = driver.elements(main_id, "读取首窗标签")
@@ -435,6 +508,10 @@ def main():
         record("window_frame_is_usable",
                window["width"] >= 900 and window["height"] >= 520,
                f"初始窗口 {window}")
+        if args.late_results:
+            check_late_results(driver, main_id, fixture, record)
+            print(f"延迟回执检查全部通过，证据 {display_path(evidence)}")
+            return 0
 
         # 1. 打开文档，再打开甲图。
         open_and_wait(driver, main_id, fixture / "doc.md", "打开文档")
@@ -450,7 +527,8 @@ def main():
         record("alpha_opens_in_its_own_tab_at_fit",
                len(base["tabs"]) == 2
                and tab_named(base, "doc.md") is not None
-               and tab_named(base, "alpha.png") is not None
+               and tab_named(base, "alpha.png") == f"alpha.png — {(fixture / 'alpha.png').resolve()}"
+               and driver.window_by_id(main_id).get("title") == "alpha.png"
                and fit_alpha is not None and fit_alpha < 100,
                f"标签 {json.dumps([label.split(' — ')[0] for label in base['tabs']], ensure_ascii=False)}；"
                f"百分比 {fit_alpha}")
@@ -581,7 +659,7 @@ def main():
                f"左右分界 {alpha_edge}→{edge}")
 
         # 6. 关闭插件：两个图片标签暂停，新图片被拦截。
-        driver.hotkey(main_id, ["cmd", "alt", "p"], "关闭图片预览插件")
+        set_preview_enabled(driver, main_id, home, False)
         state = wait_for(driver, main_id,
                          lambda s: matches_phrase(s["flat"], DISABLED_PHRASE),
                          "等待暂停说明")
@@ -681,7 +759,7 @@ def main():
                window_after["height"] >= height_before + 80,
                f"窗口高 {height_before}→{window_after['height']}")
 
-        driver.hotkey(main_id, ["cmd", "alt", "p"], "重新启用图片预览插件")
+        set_preview_enabled(driver, main_id, home, True)
         state = wait_for(driver, main_id,
                          lambda s: s["percent"] == alpha_percent and alpha_visible(s),
                          "等待甲图恢复手动视口", timeout=40.0)
@@ -719,13 +797,54 @@ def main():
                f"适应百分比 {beta_fit}→{beta_after['percent']}；"
                f"绿色像素 {beta_after['colors']['green']['pixels']}")
 
-        summary_lines = ["M5 任务 3.4 真窗取证：全部检查通过", ""]
+        driver.open_folder(main_id, fixture)
+        selected = wait_tree_selection(driver, main_id, "beta.png")
+        driver.click_tree_item(main_id, "alpha.png", "从文件树定位甲图")
+        driver.wait_title(main_id, "alpha.png", "文件树定位原有甲图标签")
+        selected += wait_tree_selection(driver, main_id, "alpha.png")
+        tree_preview = wait_for(
+            driver, main_id, lambda s: s["percent"] == alpha_percent and alpha_visible(s),
+            "等待从文件树定位的图片保留原视口")
+        activate_tab(driver, main_id, "doc.md", "从标签栏切回文档")
+        selected += wait_tree_selection(driver, main_id, "doc.md")
+        record("tree_selection_follows_image_tabs_and_tree_open_reuses_viewport",
+               len(tree_preview["tabs"]) == 3 and column_edge(tree_preview) == edge,
+               f"树选中顺序 {selected}，标签数 {len(tree_preview['tabs'])}，"
+               f"图片边界 {edge}→{column_edge(tree_preview)}")
+
+        state = driver.elements(main_id, "读取甲图关闭钮")
+        close = driver.close_button(state, "alpha.png")
+        driver.click_token(main_id, close["element_token"], "从正文关闭甲图标签")
+        driver.wait_tab_count(main_id, 2)
+        doc = capture(driver, main_id, "document-after-image-closed")
+        activate_tab(driver, main_id, "beta.png", "关闭甲图后切到乙图")
+        other = capture(driver, main_id, "other-image-after-close")
+        record("closing_one_image_keeps_other_tabs_and_body_image",
+               tab_named(doc, "alpha.png") is None and doc["colors"]["red"]["pixels"] > 100
+               and tab_named(other, "beta.png") is not None and beta_visible(other),
+               f"关闭后标签 {other['tabs']}，正文红色像素 {doc['colors']['red']['pixels']}")
+        driver.hotkey(main_id, ["cmd", "q"], "正常退出")
+        exit_code = process.wait(timeout=20)
+        if exit_code != 0:
+            raise DriverError(f"正常退出状态为 {exit_code}")
+        process = subprocess.Popen([str(binary)], env=env, stdout=stdout, stderr=stderr)
+        driver.pid = process.pid
+        restarted = wait_main_window(driver)["window_id"]
+        driver.wait_title(restarted, "Aline", "等待重启空窗")
+        time.sleep(1.0)
+        state = driver.elements(restarted, "核对重启后无旧标签")
+        labels = driver.tab_labels(state)
+        record("normal_restart_does_not_resurrect_image_tabs",
+               labels == [] and len(driver.doc_windows()) == 1,
+               f"重启后窗口数 {len(driver.doc_windows())}，标签 {labels}")
+
+        summary_lines = ["M5 任务 3.4/8.1 真窗取证：全部检查通过", ""]
         summary_lines += [
             f"- {check['name']}: {check['detail']}" for check in checks]
         write_text(evidence / "summary.txt", "\n".join(summary_lines) + "\n")
         print("\n".join(summary_lines))
         return 0
-    except (DriverError, CuaError) as error:
+    except (DriverError, CuaError, subprocess.TimeoutExpired) as error:
         write_text(evidence / "failure.txt", str(error))
         write_json(evidence / "checks.json", checks)
         print(f"失败：{error}", file=sys.stderr)

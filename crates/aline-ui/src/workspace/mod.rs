@@ -6,12 +6,11 @@
 mod file_actions;
 mod move_plan;
 mod open_input;
-/// 移动发布后的跨窗口路径更新；原生接线（6.4）前只由 crate 内测试驱动。
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 mod path_update;
 mod preferences;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 mod tree;
 
 pub use file_actions::{
@@ -31,3 +30,10 @@ pub use tree::{
     BulkAction, DirectoryState, ScanGeneration, ScanRequest, TreeEntry, TreeEntryKind,
     TreeScanError, WorkspaceTree, scan_directory,
 };
+
+#[cfg(target_os = "macos")]
+pub(crate) use file_actions::validate_name;
+#[cfg(target_os = "macos")]
+pub(crate) use move_plan::rebase_path;
+#[cfg(target_os = "macos")]
+pub(crate) use path_update::apply_published_move;

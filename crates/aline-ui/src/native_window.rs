@@ -62,6 +62,11 @@ use recovery_panel::{
 };
 use recovery_runtime::{RecoveryRuntime, production_recovery};
 
+use crate::application::open_route::{
+    OpenRequestPayload, OpenRequestQueue, OpenRequestSource, OpenRoute, WindowDocuments,
+    plan_open_routes,
+};
+use crate::application::open_service::HostOpenAck;
 use crate::application::recovery_owner::{RecoveryGlobal, RecoveryScanSettle};
 use crate::application::settings_owner::SettingsGlobal;
 use crate::application::window_identity::WindowIdentity;
@@ -70,11 +75,11 @@ use crate::close_flow::{
     CloseTabKind, SaveOutcome, StopReason,
 };
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use aline_app_core::{AppearanceMode, LARGE_SOURCE_REASON_KEY, Translator};
 use aline_buffer::{HistoryBudget, LineIndexBudget, TextBudget};
@@ -92,8 +97,8 @@ use crate::document::{
     AssociationCommand, AssociationOutcome, AssociationStep, AutosaveAction, CloseStatus,
     DocumentStatistics, ExternalApplyResult, ExternalCheckCommand, ExternalCheckCompletion,
     ExternalCheckIntent, ExternalCheckJob, ExternalCheckRejection, ExternalConflictView,
-    ExternalDiskState, MarkdownSessions, PreparedRecovery, RecoveryAction, RecoveryCloseJob,
-    RecoveryConfig, RecoveryConfigError, RecoveryDocumentId, RecoveryPrepareJob,
+    ExternalDiskState, ImageSettings, MarkdownSessions, PreparedRecovery, RecoveryAction,
+    RecoveryCloseJob, RecoveryConfig, RecoveryConfigError, RecoveryDocumentId, RecoveryPrepareJob,
     RecoveryPublishJob, RecoveryRestoreCompletion, RecoveryRestoreJob, RecoveryScan,
     RecoverySettlement, RecoveryStart, RecoveryStore, ResourceCleanupJob, ResourceMigrationJob,
     RestoredRecovery, SaveCommand, SaveJob, SaveRejection, SaveResult, SaveTargetCommand,
@@ -110,7 +115,7 @@ use crate::{
     DocLimits, DocumentId, EditorMode, ModeSwitchOutcome, OpenDisposition, OpenError,
     OpenRequestId, ParseRefreshJob, PluginGate, PublicationKind, PublicationOutcome,
     ReadonlyDocument, ReadonlyOpenCompletion, ReadonlyOpenJob, ReadonlyOpenLimits, ReadonlySession,
-    TabCondition, WaitHandle,
+    TabCondition, WaitHandle, WorkspacePreferences, WorkspaceStartup,
 };
 
 gpui::actions!(
@@ -123,6 +128,7 @@ gpui::actions!(
         PreviousTab,
         OpenDocument,
         OpenFolder,
+        CloseWorkspace,
         ToggleSidebar,
         ShowFilesView,
         ShowOutlineView,
@@ -440,6 +446,8 @@ impl TabView {
 
 /// 无 GPUI 的窗口协调规则；会话继续独占文档与请求资格。
 pub(super) struct NativeOpenCoordinator {
+    /// 宿主分配的稳定窗口编号；身份路由按它区分窗口。
+    window: WindowId,
     /// 本窗口活动 Markdown 标签的会话身份；写盘/外改/恢复回执按它判定归属。
     ///
     /// 只在标签切换、新建与关闭的同一方法内与 `tabs`/`sessions` 一起更新；
@@ -473,6 +481,8 @@ pub(super) struct NativeOpenCoordinator {
     recovery_temp_root: Option<TempRoot>,
     /// 窗口级恢复配置；新建标签的会话必须继承，否则该标签的文档永不产生恢复副本。
     recovery_config: Option<RecoveryConfig>,
+    /// 应用设置发布的图片目录快照，创建新标签时继承。
+    image_settings: ImageSettings,
     /// 生效的大文档阈值（字节）；由设置发布方写入，影响后续打开的初始视图。
     large_document_source_threshold: usize,
     /// 非活动标签关闭后待退役的恢复谱系；由 `take_retired` 与活动会话一并交出。
@@ -481,6 +491,10 @@ pub(super) struct NativeOpenCoordinator {
     retired_closed_cleanups: Vec<ResourceCleanupJob>,
     /// 正在进行的关闭序列；同一时刻至多一个。
     close_flow: Option<CloseFlowHost>,
+    /// 已路由到本窗口、等待串行打开的路径；前一条读取结算后再取下一条。
+    pending_open_paths: VecDeque<PathBuf>,
+    /// 后台读取完成前保留文件目标，供其它窗口检查打开和保存冲突。
+    read_target: Option<PathBuf>,
 }
 
 /// 一次关闭序列的宿主状态：状态机、当前询问与挂起的保存步骤。
@@ -732,6 +746,7 @@ impl NativeOpenCoordinator {
         // 首标签身份唯一，插入不可能失败；若失败也不伪造会话，按空窗口运行。
         let _ = sessions.insert(owner, ReadonlySession::new(limits));
         Self {
+            window,
             owner,
             sessions,
             tabs,
@@ -751,10 +766,13 @@ impl NativeOpenCoordinator {
             recovery_store: None,
             recovery_temp_root: None,
             recovery_config: None,
+            image_settings: ImageSettings::default(),
             large_document_source_threshold: readonly_layout::default_source_threshold(),
             retired_closed_recoveries: Vec::new(),
             retired_closed_cleanups: Vec::new(),
             close_flow: None,
+            pending_open_paths: VecDeque::new(),
+            read_target: None,
         }
     }
 
@@ -762,6 +780,84 @@ impl NativeOpenCoordinator {
     #[cfg(test)]
     pub(super) fn for_test(limits: ReadonlyOpenLimits) -> Self {
         Self::new(WindowId::from_value(0), limits)
+    }
+
+    /// 本窗口的宿主编号。
+    pub(super) const fn window(&self) -> WindowId {
+        self.window
+    }
+
+    /// 追加一批待打开路径；同一批保持输入顺序。
+    pub(super) fn queue_open_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.pending_open_paths.extend(paths);
+    }
+
+    /// 取下一条待打开路径。
+    pub(super) fn next_pending_open(&mut self) -> Option<PathBuf> {
+        self.pending_open_paths.pop_front()
+    }
+
+    /// 把未能立即打开的一条放回队首，后续输入仍按原顺序等待。
+    pub(super) fn requeue_pending_open(&mut self, path: PathBuf) {
+        self.pending_open_paths.push_front(path);
+    }
+
+    /// 排队中或正在读取的文档路径。
+    pub(super) fn pending_read_targets(&self) -> impl Iterator<Item = &Path> {
+        self.read_target
+            .iter()
+            .chain(&self.pending_open_paths)
+            .map(PathBuf::as_path)
+    }
+
+    /// 按标签顺序列出有实体路径的已打开文档；空标签与未命名文档跳过。
+    ///
+    /// 图片标签按其路径参与同一身份比较；`resolve_target` 负责把符号链接与
+    /// 硬链接归并到同一文件身份。
+    pub(super) fn open_documents(&self) -> Vec<(TabId, PathBuf)> {
+        self.tabs
+            .entries()
+            .filter_map(|entry| {
+                let path = match entry.image_path() {
+                    Some(image) => image.to_path_buf(),
+                    None => {
+                        let owner = entry.owner()?;
+                        let path = self
+                            .sessions
+                            .session(owner)?
+                            .document()?
+                            .path()
+                            .to_path_buf();
+                        if path.as_os_str().is_empty() {
+                            return None;
+                        }
+                        path
+                    }
+                };
+                Some((entry.id(), path))
+            })
+            .collect()
+    }
+
+    /// 当前窗口各文档尚未完成的首次保存或另存为。
+    pub(super) fn pending_save_targets(&self) -> impl Iterator<Item = &Path> {
+        self.sessions.owners().filter_map(|owner| {
+            self.sessions
+                .session(owner)?
+                .document()?
+                .association_target()
+        })
+    }
+
+    fn save_target_taken(&self, key: &crate::document::TargetKey, exclude: Option<TabId>) -> bool {
+        let matches = |path: &Path| {
+            crate::document::resolve_target(path).is_ok_and(|target| target.key() == key)
+        };
+        self.open_documents()
+            .iter()
+            .any(|(tab, path)| Some(*tab) != exclude && matches(path))
+            || self.pending_save_targets().any(matches)
+            || self.pending_read_targets().any(matches)
     }
 
     /// 标签数量；空窗口为 0。
@@ -837,7 +933,7 @@ impl NativeOpenCoordinator {
         true
     }
 
-    /// 为新标签建立会话：继承窗口级恢复配置与临时根。
+    /// 为新标签建立会话，继承有效的图片目录、恢复配置和临时根。
     ///
     /// 恢复运行时只在窗口构造时装配一次；若新标签不继承配置，其文档永不布防
     /// 恢复，关闭后也没有谱系可退役。新会话尚无文档，配置注入不可能被拒绝。
@@ -847,6 +943,8 @@ impl NativeOpenCoordinator {
             let _ = session.configure_recovery(Some(config));
         }
         session.configure_temp_root(self.recovery_temp_root.clone());
+        let configured = session.configure_image_settings(self.image_settings.clone());
+        debug_assert!(configured.is_ok());
         session
     }
 
@@ -1430,6 +1528,7 @@ impl NativeOpenCoordinator {
     ///
     /// 同一文件的不同词法写法（相对别名、`.` 段、符号链接目录）按规范形式
     /// 合并；无法读取文件系统时退回逐字比较。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn owner_for_path(&self, path: &Path) -> Option<SessionOwner> {
         if path.as_os_str().is_empty() {
             return None;
@@ -1447,11 +1546,6 @@ impl NativeOpenCoordinator {
                         })
                 })
         })
-    }
-
-    /// 持有该身份的标签；其它窗口或未知身份返回 `None`。
-    pub(super) fn tab_of_owner(&self, owner: SessionOwner) -> Option<TabId> {
-        self.tabs.tab_of_owner(owner)
     }
 
     /// 循环切换的目标标签；只有一个标签或空窗口返回 `None`。
@@ -1568,6 +1662,15 @@ impl NativeOpenCoordinator {
         self.large_document_source_threshold = usize::try_from(bytes).unwrap_or(usize::MAX);
     }
 
+    /// 将受检的设置快照发布到所有已建立的会话，并供后续新标签继承。
+    fn publish_image_settings(&mut self, settings: ImageSettings) {
+        let configured = self.sessions.configure_image_settings(&settings);
+        if configured.is_ok() {
+            self.image_settings = settings;
+        }
+        debug_assert!(configured.is_ok());
+    }
+
     /// 活动标签是否为图片；图片标签没有文档会话。
     fn active_is_image(&self) -> bool {
         self.tabs
@@ -1624,6 +1727,8 @@ impl NativeOpenCoordinator {
         self.feedback
     }
 
+    /// 取走打开失败后的回焦请求；窗口级路由已在同一窗口继续执行。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn take_focus_return(&mut self) -> bool {
         std::mem::take(&mut self.return_focus)
     }
@@ -2074,8 +2179,9 @@ impl NativeOpenCoordinator {
     /// 采纳应用级所有者安装的启动扫描；重复代次不覆盖面板条目。
     pub(super) fn install_startup_scan(&mut self, generation: u64, scan: &RecoveryScan) -> bool {
         let installed = self.panel.install_scan(generation, scan);
-        if installed {
-            self.feedback = self.panel.feedback_key();
+        // 扫描成功本身静默；只在面板给出反馈键时覆盖，避免清掉启动期的工作区诊断。
+        if installed && let Some(key) = self.panel.feedback_key() {
+            self.feedback = Some(key);
         }
         installed
     }
@@ -2932,6 +3038,24 @@ impl NativeOpenCoordinator {
     }
 }
 
+/// 外部打开输入被拒绝的原因到状态栏反馈键的映射。
+pub(crate) fn open_input_error_key(error: crate::OpenInputError) -> &'static str {
+    match error {
+        crate::OpenInputError::EmptyPath => "open_error.input_empty",
+        crate::OpenInputError::InvalidPath => "open_error.input_invalid",
+        crate::OpenInputError::InvalidCwd => "open_error.input_cwd",
+        crate::OpenInputError::UnsupportedUrl
+        | crate::OpenInputError::RemoteHost
+        | crate::OpenInputError::InvalidUrl => "open_error.input_url",
+        crate::OpenInputError::InvalidUtf8Url => "open_error.input_utf8",
+        crate::OpenInputError::Missing => "open_error.input_missing",
+        crate::OpenInputError::NotAFile => "open_error.input_not_file",
+        crate::OpenInputError::PermissionDenied | crate::OpenInputError::Io(_) => {
+            "open_error.input_io"
+        }
+    }
+}
+
 fn open_error_key(error: &OpenError) -> &'static str {
     match error {
         OpenError::SelectionCount => "open_error.selection",
@@ -3236,6 +3360,7 @@ impl NativeWindowCopy {
             "document.save_resources_failed",
             "document.save_migration_retry",
             "document.save_target_failed",
+            "document.save_target_taken",
             "document.resource_insert_failed",
             "document.image_unsupported",
             "document.image_too_large",
@@ -3257,6 +3382,14 @@ impl NativeWindowCopy {
             "open_error.decode",
             "open_error.internal",
             "open_error.dialog",
+            "open_error.input_empty",
+            "open_error.input_invalid",
+            "open_error.input_cwd",
+            "open_error.input_url",
+            "open_error.input_utf8",
+            "open_error.input_missing",
+            "open_error.input_not_file",
+            "open_error.input_io",
             "startup.window_failed",
             LARGE_SOURCE_REASON_KEY,
             "reading.parse_budget_fallback",
@@ -3300,6 +3433,11 @@ impl NativeWindowCopy {
             "settings.save_path",
             "settings.save_busy",
             "settings.saving",
+            "workspace.preference.unreadable",
+            "workspace.preference.invalid_value",
+            "workspace.preference.unsupported_version",
+            "workspace.preference.root_unavailable",
+            "workspace.preference.write_failed",
             "export.image_unavailable",
             "export.target_conflict",
             "export.budget",
@@ -3488,61 +3626,81 @@ impl NativeWindowCopy {
     fn install_menu(
         &self,
         cx: &App,
-        (can_close, can_view): (bool, bool),
+        (can_close, can_view, can_close_workspace): (bool, bool, bool),
         (can_edit, can_edit_table): (bool, bool),
         (can_save_as, can_cancel_save): (bool, bool),
         exits: ConflictExits,
-        additional_menus: [Option<Menu>; 4],
+        (export_menu, additional_menus): (Option<Menu>, [Option<Menu>; 3]),
     ) {
         let [undo, redo, cut, copy, paste, paste_plain, select_all] = &self.edit_actions;
-        let mut application = vec![MenuItem::action(
-            preferences::label(&self.translator, "settings.menu"),
-            preferences::OpenPreferences,
-        )];
-        if cfg!(target_os = "macos") {
-            application.insert(
-                0,
+        let preferences = || {
+            MenuItem::action(
+                preferences::label(&self.translator, "settings.menu"),
+                preferences::OpenPreferences,
+            )
+        };
+        let quit = || MenuItem::action(preferences::label(&self.translator, "settings.quit"), Quit);
+        // 菜单退出与 Cmd+Q 走同一保护序列；平台系统项由系统自行补齐。
+        let application = cfg!(target_os = "macos").then(|| {
+            Menu::new(self.title.clone()).items([
                 MenuItem::action(
                     preferences::label(&self.translator, "settings.about"),
                     preferences::ShowAbout,
                 ),
-            );
-        }
-        // 菜单退出与 Cmd+Q 走同一保护序列；平台系统项由系统自行补齐。
-        application.push(MenuItem::separator());
-        application.push(MenuItem::action(
-            preferences::label(&self.translator, "settings.quit"),
-            Quit,
-        ));
+                preferences(),
+                MenuItem::separator(),
+                quit(),
+            ])
+        });
         let menus = [
-            Menu::new(self.title.clone()).items(application),
-            Menu::new(self.file_menu.clone()).items([
-                MenuItem::action(self.new_window.clone(), NewWindow),
-                MenuItem::action(self.new_document.clone(), NewDocument),
-                MenuItem::action(self.new_tab.clone(), NewTab),
-                MenuItem::action(self.open.clone(), OpenDocument),
-                MenuItem::action(self.sidebar.open_folder.clone(), OpenFolder),
-                MenuItem::action(self.save.clone(), SaveDocument).disabled(!can_edit),
-                MenuItem::action(self.save_as.clone(), SaveAs).disabled(!can_save_as),
-                MenuItem::action(self.close.clone(), CloseDocument).disabled(!can_close),
-                MenuItem::action(self.close_other_tabs.clone(), CloseOtherTabs)
-                    .disabled(!can_close),
-                MenuItem::action(self.close_all_tabs.clone(), CloseAllTabs).disabled(!can_close),
-                MenuItem::separator(),
-                MenuItem::action(self.previous_tab.clone(), PreviousTab),
-                MenuItem::action(self.next_tab.clone(), NextTab),
-                MenuItem::separator(),
-                MenuItem::action(self.cancel_save_wait.clone(), CancelSaveWait)
-                    .disabled(!can_cancel_save),
-                MenuItem::separator(),
-                MenuItem::action(self.load_disk.clone(), LoadDisk).disabled(!exits.load_disk),
-                MenuItem::action(self.confirm_overwrite.clone(), ConfirmOverwrite)
-                    .disabled(!exits.overwrite),
-                MenuItem::action(self.retry_external_check.clone(), RetryExternalCheck)
-                    .disabled(!exits.retry),
-                MenuItem::action(self.dismiss_conflict.clone(), DismissConflict)
-                    .disabled(!exits.dismiss),
-            ]),
+            Menu::new(self.file_menu.clone()).items(
+                [
+                    MenuItem::action(self.new_document.clone(), NewDocument),
+                    MenuItem::action(self.new_window.clone(), NewWindow),
+                    MenuItem::action(self.new_tab.clone(), NewTab),
+                    MenuItem::action(self.open.clone(), OpenDocument),
+                    MenuItem::action(self.sidebar.open_folder.clone(), OpenFolder),
+                    MenuItem::separator(),
+                    MenuItem::action(self.save.clone(), SaveDocument).disabled(!can_edit),
+                    MenuItem::action(self.save_as.clone(), SaveAs).disabled(!can_save_as),
+                    MenuItem::separator(),
+                    MenuItem::action(self.close.clone(), CloseDocument).disabled(!can_close),
+                    MenuItem::action(self.close_other_tabs.clone(), CloseOtherTabs)
+                        .disabled(!can_close),
+                    MenuItem::action(self.close_all_tabs.clone(), CloseAllTabs)
+                        .disabled(!can_close),
+                    MenuItem::action(self.sidebar.close_workspace.clone(), CloseWorkspace)
+                        .disabled(!can_close_workspace),
+                ]
+                .into_iter()
+                .chain(
+                    export_menu
+                        .into_iter()
+                        .flat_map(|menu| [MenuItem::separator(), MenuItem::submenu(menu)]),
+                )
+                .chain([
+                    MenuItem::separator(),
+                    MenuItem::action(self.previous_tab.clone(), PreviousTab),
+                    MenuItem::action(self.next_tab.clone(), NextTab),
+                    MenuItem::separator(),
+                    MenuItem::action(self.cancel_save_wait.clone(), CancelSaveWait)
+                        .disabled(!can_cancel_save),
+                    MenuItem::separator(),
+                    MenuItem::action(self.load_disk.clone(), LoadDisk).disabled(!exits.load_disk),
+                    MenuItem::action(self.confirm_overwrite.clone(), ConfirmOverwrite)
+                        .disabled(!exits.overwrite),
+                    MenuItem::action(self.retry_external_check.clone(), RetryExternalCheck)
+                        .disabled(!exits.retry),
+                    MenuItem::action(self.dismiss_conflict.clone(), DismissConflict)
+                        .disabled(!exits.dismiss),
+                ])
+                .chain(
+                    (!cfg!(target_os = "macos"))
+                        .then(|| [MenuItem::separator(), preferences(), quit()])
+                        .into_iter()
+                        .flatten(),
+                ),
+            ),
             Menu::new(self.edit_menu.clone()).items([
                 MenuItem::action(undo.clone(), Undo).disabled(!can_edit),
                 MenuItem::action(redo.clone(), Redo).disabled(!can_edit),
@@ -3575,11 +3733,67 @@ impl NativeWindowCopy {
             ]),
         ];
         cx.set_menus(
-            menus
+            application
                 .into_iter()
+                .chain(menus)
                 .chain(additional_menus.into_iter().flatten())
                 .chain([preferences::help_menu(&self.translator)]),
         );
+    }
+}
+
+/// 新窗口建立后立即串行打开的输入；命令行与系统 URL 共用同一队列。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct InitialOpen {
+    paths: Vec<PathBuf>,
+    notices: Vec<&'static str>,
+}
+
+impl InitialOpen {
+    /// 按调用方目录解析平台原始参数；接受项保持顺序，拒绝项选首个可展示原因。
+    pub(crate) fn from_inputs(inputs: &[std::ffi::OsString], cwd: &Path) -> Self {
+        let resolved = crate::resolve_open_inputs(inputs, cwd);
+        // 启动首窗尚无已开标签，仍让接受项经过同一身份规划器：同批硬链接/
+        // 符号链接别名只保留首次出现，避免一个文件打开成两个可写标签。
+        let accepted = resolved.accepted();
+        let routes = plan_open_routes(
+            OpenRequestSource::CommandLine,
+            WindowId::from_value(0),
+            &[],
+            accepted,
+        );
+        Self {
+            paths: accepted
+                .iter()
+                .zip(routes)
+                .filter(|(_, route)| !matches!(route, OpenRoute::DuplicateOfEarlier))
+                .map(|(path, _)| path.clone())
+                .collect(),
+            notices: resolved
+                .rejected()
+                .iter()
+                .map(|rejected| open_input_error_key(rejected.error()))
+                .collect(),
+        }
+    }
+
+    /// 指定启动首窗要打开的已解析路径。
+    pub(crate) fn with_paths(paths: Vec<PathBuf>) -> Self {
+        Self {
+            paths,
+            notices: Vec::new(),
+        }
+    }
+
+    /// 启动后依次打开的绝对路径。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
+    /// 第一条被拒绝输入的反馈键；全部有效时为 `None`。
+    pub(crate) fn first_notice(&self) -> Option<&'static str> {
+        self.notices.first().copied()
     }
 }
 
@@ -3588,8 +3802,10 @@ pub(crate) fn open_initial_window(
     copy: NativeWindowCopy,
     preferences: preferences::Preferences,
     theme_root: Option<PathBuf>,
+    workspace: WorkspaceStartup,
     window_id: WindowId,
-) -> Result<(), String> {
+    initial_open: InitialOpen,
+) -> Result<Option<TabId>, String> {
     cx.bind_keys([
         KeyBinding::new("cmd-n", NewDocument, Some("M1Window")),
         KeyBinding::new("cmd-shift-n", NewWindow, Some("M1Window")),
@@ -3672,26 +3888,40 @@ pub(crate) fn open_initial_window(
         )]);
     }
     let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
-    cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            ..WindowOptions::default()
-        },
-        move |window, cx| {
-            window.set_window_title(copy.title.as_ref());
-            let entity = cx.new(|cx| {
-                NativeDocumentWindow::new(copy, preferences, theme_root, window_id, window, cx)
-            });
-            let weak = entity.downgrade();
-            window.on_window_should_close(cx, move |window, cx| {
-                weak.update(cx, |this, cx| this.request_window_close(window, cx))
-                    .unwrap_or(true)
-            });
-            entity
-        },
-    )
-    .map(|_| ())
-    .map_err(|error| error.to_string())
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..WindowOptions::default()
+            },
+            move |window, cx| {
+                window.set_window_title(copy.title.as_ref());
+                let entity = cx.new(|cx| {
+                    NativeDocumentWindow::new(
+                        copy,
+                        preferences,
+                        theme_root,
+                        workspace,
+                        window_id,
+                        initial_open,
+                        window,
+                        cx,
+                    )
+                });
+                let weak = entity.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    weak.update(cx, |this, cx| this.request_window_close(window, cx))
+                        .unwrap_or(true)
+                });
+                entity
+            },
+        )
+        .map_err(|error| error.to_string())?;
+    let tab = handle
+        .read(cx)
+        .ok()
+        .and_then(|window| window.state.active_tab());
+    Ok(tab)
 }
 
 fn effective_content_mode(preference: AppearanceMode, native: WindowAppearance) -> AppearanceMode {
@@ -3750,6 +3980,8 @@ struct NativeDocumentWindow {
     brand: Arc<Image>,
     dialog_task: Option<Task<()>>,
     dialog_return_focus: Option<FocusHandle>,
+    /// 侧栏拖宽的偏好写盘防抖；其余离散变更立即写盘。
+    workspace_write_task: Option<Task<()>>,
     read_task: Option<Task<()>>,
     save_task: Option<Task<()>>,
     autosave_task: Option<Task<()>>,
@@ -3845,11 +4077,17 @@ impl NativeDocumentWindow {
         cx.notify();
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "窗口构造同时装配偏好、启动工作区与待打开队列"
+    )]
     fn new(
         copy: NativeWindowCopy,
         preferences: preferences::Preferences,
         theme_root: Option<PathBuf>,
+        workspace: WorkspaceStartup,
         window_id: WindowId,
+        initial_open: InitialOpen,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -3888,10 +4126,8 @@ impl NativeDocumentWindow {
         state.set_large_document_source_threshold(
             settings.editor.large_document_source_threshold_bytes,
         );
-        if let Some(image_settings) = preferences::image_settings(&settings.images.directory)
-            && let Some(session) = state.session_mut()
-        {
-            let _ = session.configure_image_settings(image_settings);
+        if let Some(image_settings) = preferences::image_settings(&settings.images.directory) {
+            state.publish_image_settings(image_settings);
         }
         state.feedback = match fonts.status() {
             FontStatus::RegisterFailed | FontStatus::Rejected => Some("font.register_failed"),
@@ -3924,6 +4160,7 @@ impl NativeDocumentWindow {
             brand: shell::brand_icon(),
             dialog_task: None,
             dialog_return_focus: None,
+            workspace_write_task: None,
             read_task: None,
             save_task: None,
             autosave_task: None,
@@ -3996,6 +4233,12 @@ impl NativeDocumentWindow {
             tab_list_open: false,
             sidebar: workspace_sidebar::WorkspaceSidebar::new(sidebar_focus, sidebar_subscriptions),
         };
+        state.apply_workspace_startup(&workspace, window, cx);
+        let initial_notice = initial_open.first_notice();
+        state.state.queue_open_paths(initial_open.paths);
+        if let Some(notice) = initial_notice {
+            state.state.feedback = Some(notice);
+        }
         if state.probe.is_some() {
             cx.spawn_in(window, async move |weak, cx| {
                 let mut last = std::time::Instant::now();
@@ -4106,6 +4349,21 @@ impl NativeDocumentWindow {
                 });
             }
         }
+        // 启动首窗的命令行输入按队列串行打开；系统 URL 由应用级回调入队，
+        // 这里轮询消费，保证平台回调本身不触碰窗口。
+        state.pump_pending_open(window, cx);
+        cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let keep = weak.update_in(cx, |this, window, cx| this.drain_open_urls(window, cx));
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
         state
     }
 
@@ -4147,7 +4405,9 @@ impl NativeDocumentWindow {
             self.copy.clone(),
             preferences,
             self.theme_root.clone(),
+            WorkspacePreferences::default().startup(),
             window_id,
+            InitialOpen::default(),
         ) {
             eprintln!("m5-new-window open failed: {error}");
             self.state.feedback = Some("startup.window_failed");
@@ -4258,48 +4518,30 @@ impl NativeDocumentWindow {
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
+            multiple: true,
             prompt: Some(self.copy.open.clone()),
         });
         self.dialog_return_focus = window.focused(cx);
         self.dialog_task = Some(cx.spawn_in(window, async move |weak, cx| {
             let selection = match selection.await {
-                Ok(Ok(selection)) => Ok(selection),
-                _ => Err(()),
+                Ok(Ok(selection)) => selection.unwrap_or_default(),
+                _ => Vec::new(),
             };
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.dialog_task = None;
-                let preview_allowed = this.preview_enabled();
-                // 同窗已打开该文件：取消临时标签的打开意图并聚焦原标签。
-                if let Some(owner) = this.selection_already_open(&selection) {
-                    this.state.cancel_open(&request);
-                    this.abandon_open_target(window, cx);
-                    if let Some(tab) = this.state.tab_of_owner(owner)
-                        && this.state.activate_tab(tab)
-                    {
-                        this.show_active_tab(window, cx);
-                    }
-                    this.update_menu(cx);
-                    cx.notify();
-                    return;
+                // 选择器只是收集输入：取消临时打开意图后统一走身份路由。
+                let _ = this.state.cancel_open(&request);
+                this.abandon_open_target(window, cx);
+                if let Some(handle) = this.dialog_return_focus.take() {
+                    handle.focus(window, cx);
+                } else {
+                    this.focus.focus(window, cx);
                 }
-                let outcome = this
-                    .state
-                    .accept_dialog_routed(&request, selection, preview_allowed);
-                if this.state.take_focus_return() {
-                    this.dialog_return_focus
-                        .take()
-                        .unwrap_or_else(|| this.focus.clone())
-                        .focus(window, cx);
-                }
-                match outcome {
-                    DialogOutcome::Read(job) => this.start_read(job, window, cx),
-                    DialogOutcome::Preview(path) => {
-                        // 先撤销为选择而建的临时 Markdown 标签，再落到图片标签。
-                        this.abandon_open_target(window, cx);
-                        this.open_image(path, window, cx);
-                    }
-                    DialogOutcome::Rejected => this.abandon_open_target(window, cx),
+                if selection.is_empty() {
+                    // 取消选择器后继续消费排队中的外部打开请求，避免批次滞留。
+                    this.pump_pending_open(window, cx);
+                } else {
+                    this.open_external_paths(OpenRequestSource::Menu, selection, window, cx);
                 }
                 this.update_menu(cx);
                 cx.notify();
@@ -4309,20 +4551,281 @@ impl NativeDocumentWindow {
         cx.notify();
     }
 
-    /// 选择结果指向本窗口已打开的 Markdown 文件时返回其会话身份。
+    /// 外部输入的统一身份路由：已在任一窗口打开则定位，未打开按来源落当前或新窗口。
     ///
-    /// 图片选择走预览，不参与标签去重。
-    fn selection_already_open(
-        &self,
-        selection: &Result<Option<Vec<PathBuf>>, ()>,
-    ) -> Option<SessionOwner> {
-        let Ok(Some(paths)) = selection else {
-            return None;
-        };
-        if paths.len() != 1 || crate::image_preview::has_preview_extension(&paths[0]) {
-            return None;
+    /// 平台回调只把原始输入入队；本方法只在窗口内执行，保证同一文件身份只对应
+    /// 一个标签。拖入的预览扩展名保持既有图片插入语义，其余路径参与路由。
+    fn open_external_paths(
+        &mut self,
+        source: OpenRequestSource,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> HostOpenAck {
+        let (images, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|path| {
+            source == OpenRequestSource::Drop && crate::image_preview::has_preview_extension(path)
+        });
+        if !images.is_empty() {
+            self.drop_images(&images, window, cx);
         }
-        self.state.owner_for_path(&paths[0])
+        if paths.is_empty() {
+            return HostOpenAck::rejected("open-images-only");
+        }
+        let mut routed: Option<(WindowId, Option<TabId>)> = None;
+        let mut focused: Option<(WindowId, TabId)> = None;
+        let mut rejected: Option<&'static str> = None;
+        let current = window.window_handle();
+        let mut windows = vec![self.open_route_snapshot()];
+        let mut handles = Vec::new();
+        for handle in cx.windows() {
+            if handle == current {
+                continue;
+            }
+            let Some(typed) = handle.downcast::<NativeDocumentWindow>() else {
+                continue;
+            };
+            let Ok(snapshot) = typed
+                .read(cx)
+                .map(NativeDocumentWindow::open_route_snapshot)
+            else {
+                continue;
+            };
+            handles.push((snapshot.window(), typed));
+            windows.push(snapshot);
+        }
+        let routes = plan_open_routes(source, self.state.window(), &windows, &paths);
+        for (path, route) in paths.into_iter().zip(routes) {
+            match route {
+                OpenRoute::Focus {
+                    window: target_window,
+                    tab,
+                } => {
+                    if target_window == self.state.window() {
+                        if self.focus_external_tab(tab, window, cx) {
+                            focused = Some((target_window, tab));
+                        } else {
+                            rejected = Some("tab-missing");
+                        }
+                    } else if let Some((_, handle)) = handles
+                        .iter()
+                        .find(|(window_id, _)| *window_id == target_window)
+                    {
+                        // 目标窗口有未结算输入时只给提示，不夺焦点也不改标签。
+                        let activated = handle
+                            .update(cx, |this, window, cx| {
+                                this.focus_external_tab(tab, window, cx)
+                            })
+                            .unwrap_or(false);
+                        if activated {
+                            focused = Some((target_window, tab));
+                        } else {
+                            rejected = Some("window-busy");
+                        }
+                    } else {
+                        rejected = Some("window-missing");
+                    }
+                }
+                OpenRoute::OpenInCurrent => {
+                    if source == OpenRequestSource::SystemUrl
+                        && self.state.open_documents().is_empty()
+                        && let Some(parent) = path.parent()
+                    {
+                        // 启动首窗为空时系统打开落在该窗，工作区定位到文件父目录。
+                        self.set_workspace_root(Some(parent.to_path_buf()), window, cx);
+                    }
+                    self.state.queue_open_paths([path]);
+                    if routed.is_none() {
+                        routed = Some((self.state.window(), None));
+                    }
+                }
+                OpenRoute::OpenInNewWindow => {
+                    if let Some((window_id, tab)) = self.open_in_new_window(path, cx) {
+                        if routed.is_none() {
+                            routed = Some((window_id, tab));
+                        }
+                    } else {
+                        rejected = Some("window-failed");
+                    }
+                }
+                OpenRoute::DuplicateOfEarlier => {}
+                OpenRoute::Pending => {
+                    self.state.feedback = Some("document.tab_busy");
+                    rejected = Some("open-target-pending");
+                    cx.notify();
+                }
+            }
+        }
+        self.pump_pending_open(window, cx);
+        // 本窗新排入的路径在泵送后一定有活动标签；新窗口由其构造函数保证首个空标签。
+        if let Some((target_window, tab)) = routed {
+            let tab = if target_window == self.state.window() {
+                self.state.active_tab().or(tab)
+            } else {
+                tab
+            };
+            return match tab {
+                Some(tab) => HostOpenAck::routed(target_window.value(), tab.value()),
+                None => HostOpenAck::rejected(rejected.unwrap_or("open-no-tab")),
+            };
+        }
+        if let Some((target_window, tab)) = focused {
+            return HostOpenAck::focused(target_window.value(), tab.value());
+        }
+        HostOpenAck::rejected(rejected.unwrap_or("open-duplicate"))
+    }
+
+    fn open_route_snapshot(&self) -> WindowDocuments {
+        WindowDocuments::new(self.state.window(), self.state.open_documents()).with_pending(
+            self.state
+                .pending_read_targets()
+                .chain(self.state.pending_save_targets()),
+        )
+    }
+
+    fn focus_external_tab(
+        &mut self,
+        tab: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // 重复打开活动标签只应定位窗口，不能清掉该标签正在组合的输入。
+        if self.state.active_tab() != Some(tab) {
+            if !self.can_change_tab() || !self.state.activate_tab(tab) {
+                cx.notify();
+                return false;
+            }
+            self.show_active_tab(window, cx);
+        }
+        window.activate_window();
+        true
+    }
+
+    /// 为未打开的系统文件建立新窗口；工作区根取文件父目录，不写偏好。
+    fn open_in_new_window(
+        &mut self,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Option<(WindowId, Option<TabId>)> {
+        let window_id = cx.default_global::<WindowIdentity>().allocate();
+        let preferences = cx.global::<SettingsGlobal>().with(|owner| {
+            self.preferences.for_new_window(
+                owner.settings().clone(),
+                owner.issues().to_vec(),
+                owner.generation(),
+            )
+        });
+        let mut workspace = WorkspacePreferences::default();
+        workspace.set_last_root(path.parent().map(Path::to_path_buf));
+        let workspace = workspace.startup();
+        match open_initial_window(
+            cx,
+            self.copy.clone(),
+            preferences,
+            self.theme_root.clone(),
+            workspace,
+            window_id,
+            InitialOpen::with_paths(vec![path]),
+        ) {
+            Ok(tab) => Some((window_id, tab)),
+            Err(error) => {
+                eprintln!("m5-external-open window failed: {error}");
+                self.state.feedback = Some("startup.window_failed");
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    /// 串行消费已路由到本窗口的路径；一次只允许一个 Markdown 读取在途。
+    fn pump_pending_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_task.is_some() || self.read_task.is_some() {
+            return;
+        }
+        while let Some(path) = self.state.next_pending_open() {
+            if !self.can_change_tab() {
+                self.state.requeue_pending_open(path);
+                return;
+            }
+            if crate::image_preview::has_preview_extension(&path) {
+                self.open_image(path, window, cx);
+                continue;
+            }
+            if !self.state.prepare_open_target() {
+                self.state.requeue_pending_open(path);
+                return;
+            }
+            let Some(request) = self.begin_document_selection(cx) else {
+                self.abandon_open_target(window, cx);
+                self.state.requeue_pending_open(path);
+                return;
+            };
+            let outcome = self.state.accept_dialog_routed(
+                &request,
+                Ok(Some(vec![path])),
+                self.preview_enabled(),
+            );
+            match outcome {
+                DialogOutcome::Read(job) => {
+                    self.start_read(job, window, cx);
+                    return;
+                }
+                DialogOutcome::Preview(path) => {
+                    self.abandon_open_target(window, cx);
+                    self.open_image(path, window, cx);
+                }
+                DialogOutcome::Rejected => self.abandon_open_target(window, cx),
+            }
+        }
+    }
+
+    /// 消费平台排队的外部打开批次；返回窗口是否仍存活。
+    fn drain_open_urls(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !cx.has_global::<OpenRequestQueue>() {
+            return true;
+        }
+        let queue = cx.global::<OpenRequestQueue>().clone();
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let mut processed = false;
+        while let Some(batch) = queue.pop() {
+            processed = true;
+            let ack = match batch.payload() {
+                OpenRequestPayload::Activate => {
+                    window.activate_window();
+                    match self.state.active_tab() {
+                        Some(tab) => HostOpenAck::focused(self.state.window().value(), tab.value()),
+                        None => HostOpenAck::activated(self.state.window().value()),
+                    }
+                }
+                OpenRequestPayload::Inputs(_) => {
+                    let resolved = crate::resolve_open_inputs(batch.inputs(), &cwd);
+                    if let Some(rejected) = resolved.rejected().first() {
+                        self.state.feedback = Some(open_input_error_key(rejected.error()));
+                    }
+                    if resolved.accepted().is_empty() {
+                        let detail = resolved
+                            .rejected()
+                            .first()
+                            .map_or("open-empty", |rejected| {
+                                open_input_error_key(rejected.error())
+                            });
+                        HostOpenAck::rejected(detail)
+                    } else {
+                        self.open_external_paths(
+                            batch.source(),
+                            resolved.accepted().to_vec(),
+                            window,
+                            cx,
+                        )
+                    }
+                }
+            };
+            batch.complete(ack);
+        }
+        if processed {
+            self.update_menu(cx);
+            cx.notify();
+        }
+        true
     }
 
     /// 把活动标签的会话呈现到窗口：有文档时重建阅读面，空标签回到无文档态。
@@ -4410,6 +4913,7 @@ impl NativeDocumentWindow {
     }
 
     fn start_read(&mut self, job: ReadonlyOpenJob, window: &Window, cx: &mut Context<Self>) {
+        self.state.read_target = job.path().map(Path::to_path_buf);
         // 新候选开始读取即作废当前统计：旧文档的数值不得伴随候选读取继续显示。
         self.invalidate_statistics();
         let dispatch_started = StageTimer::start();
@@ -4495,6 +4999,7 @@ impl NativeDocumentWindow {
                     eprintln!("m1-readonly-evidence open failed: {error}");
                 }
                 this.read_task = None;
+                this.state.read_target = None;
                 this.probe_read_finished(background, layout_timing, adopt_timing, applied);
                 match next {
                     Some(job) => this.start_read(job, window, cx),
@@ -4504,6 +5009,8 @@ impl NativeDocumentWindow {
                             this.abandon_open_target(window, cx);
                         }
                         this.refresh_statistics(window, cx);
+                        // 串行队列：上一条读取结算后才继续下一条。
+                        this.pump_pending_open(window, cx);
                     }
                 }
                 this.update_menu(cx);
@@ -4646,6 +5153,8 @@ impl NativeDocumentWindow {
         if self.state.closed {
             return true;
         }
+        // 关窗先落定侧栏拖宽的防抖写入，避免最后一次宽度变化丢失。
+        self.flush_workspace_preferences_save(cx);
         // 已有任意关闭序列（含正在进行的整窗序列）都由它继续推进，不能再开第二队列。
         if self.state.close_flow_active() {
             return false;
@@ -5785,6 +6294,30 @@ impl NativeDocumentWindow {
                 }
                 let now = this.now_millis();
                 let selection_for_close = selection.clone();
+                // 选择器返回时重新比较所有窗口；同一主线程回调内立即登记文档关联。
+                let mut taken = false;
+                let selection = selection.and_then(|path| {
+                    if let Some(path) = &path {
+                        let target = crate::document::resolve_target(path).map_err(|_| ())?;
+                        taken = this
+                            .state
+                            .save_target_taken(target.key(), this.state.active_tab())
+                            || cx
+                                .windows()
+                                .into_iter()
+                                .filter(|handle| *handle != window.window_handle())
+                                .filter_map(|handle| handle.downcast::<NativeDocumentWindow>())
+                                .any(|handle| {
+                                    handle.read(cx).map_or(true, |other| {
+                                        other.state.save_target_taken(target.key(), None)
+                                    })
+                                });
+                        if taken {
+                            return Err(());
+                        }
+                    }
+                    Ok(path)
+                });
                 if let Some(intent) = this.state.finish_target_selection(&request, selection, now) {
                     this.run_save_intent(intent, window, cx);
                 } else if this.state.close_flow_active()
@@ -5797,6 +6330,9 @@ impl NativeDocumentWindow {
                         Ok(Some(_)) => SaveOutcome::Failed,
                     };
                     this.feed_close_flow_save_outcome(owner, outcome, window, cx);
+                }
+                if taken {
+                    this.state.feedback = Some("document.save_target_taken");
                 }
                 if let Some(focus) = this.dialog_return_focus.take().or(return_focus.clone()) {
                     focus.focus(window, cx);
@@ -7193,6 +7729,8 @@ impl NativeDocumentWindow {
             || self.move_quick_appearance_focus(backward, window, cx)
             || self.move_insert_dialog_focus(backward, window, cx)
             || self.move_context_menu_focus(backward, window, cx)
+            || self.move_sidebar_name_dialog_focus(backward, window, cx)
+            || self.move_sidebar_menu_focus(backward, window, cx)
             || self.move_table_menu_focus(backward, window, cx)
             || (self.focus.is_focused(window) && self.markdown_key("tab", backward, window, cx))
         {
@@ -7283,6 +7821,14 @@ impl NativeDocumentWindow {
                 .and_then(ReadonlyDocument::external_view),
         );
         let table = editable && self.has_table_menu_target();
+        let export = self
+            .plugins
+            .check_capability(CapabilityId::EXPORT)
+            .is_ok()
+            .then(|| {
+                self.document_export
+                    .menu(&self.copy.translator, self.state.has_active_document())
+            });
         self.copy.install_menu(
             cx,
             (
@@ -7299,6 +7845,7 @@ impl NativeDocumentWindow {
                     .session()
                     .and_then(|session| session.document())
                     .is_some(),
+                self.has_workspace(),
             ),
             (editable, table),
             (
@@ -7306,29 +7853,20 @@ impl NativeDocumentWindow {
                 self.state.save_cancel_enabled(),
             ),
             exits,
-            [
-                self.plugins
-                    .check_capability(CapabilityId::MERMAID)
-                    .is_ok()
-                    .then(|| self.diagram_settings.menu(&self.copy.translator)),
-                self.plugins
-                    .check_capability(CapabilityId::MATH)
-                    .is_ok()
-                    .then(|| self.formula_settings.menu(&self.copy.translator)),
-                self.plugins
-                    .check_capability(CapabilityId::EXPORT)
-                    .is_ok()
-                    .then(|| {
-                        self.document_export.menu(
-                            &self.copy.translator,
-                            self.state
-                                .session()
-                                .and_then(|session| session.document())
-                                .is_some(),
-                        )
-                    }),
-                self.themes.menu(&self.copy.translator),
-            ],
+            (
+                export,
+                [
+                    self.plugins
+                        .check_capability(CapabilityId::MERMAID)
+                        .is_ok()
+                        .then(|| self.diagram_settings.menu(&self.copy.translator)),
+                    self.plugins
+                        .check_capability(CapabilityId::MATH)
+                        .is_ok()
+                        .then(|| self.formula_settings.menu(&self.copy.translator)),
+                    self.themes.menu(&self.copy.translator),
+                ],
+            ),
         );
     }
 
@@ -8052,6 +8590,7 @@ impl Render for NativeDocumentWindow {
             .on_key_down(cx.listener(Self::document_key))
             .on_action(cx.listener(Self::new_document))
             .on_action(cx.listener(Self::open_workspace_folder))
+            .on_action(cx.listener(Self::close_workspace))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::show_files_view))
             .on_action(cx.listener(Self::show_outline_view))
@@ -8136,7 +8675,14 @@ impl Render for NativeDocumentWindow {
                 cx.listener(Self::resize_sidebar_drag),
             )
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.drop_images(paths.paths(), window, cx)
+                this.open_external_paths(
+                    OpenRequestSource::Drop,
+                    paths.paths().to_vec(),
+                    window,
+                    cx,
+                );
+                this.update_menu(cx);
+                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &CancelNavigation, window, cx| {
                 if this.state.close_flow_prompt().is_some() {
@@ -8242,6 +8788,8 @@ impl Render for NativeDocumentWindow {
             .children(self.render_code_language_menu(window, cx))
             .children(self.render_context_menu(window, cx))
             .children(self.render_insert_dialog(cx))
+            .children(self.render_sidebar_menu(window, cx))
+            .children(self.render_sidebar_name_dialog(cx))
             .children(self.render_tab_list(&tab_views, &tab_labels, cx))
             .children(self.render_close_prompt(cx));
         #[cfg(debug_assertions)]

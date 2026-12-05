@@ -1,24 +1,31 @@
 //! 工作区侧栏：文件树与大纲的视图状态，以及可测试的纯布局步骤。
 
+mod path_actions;
+
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use aline_app_core::Translator;
 use gpui::{
-    AnyElement, Context, CursorStyle, Div, DragMoveEvent, EmptyView, FocusHandle, KeyDownEvent,
-    MouseButton, MouseDownEvent, PathPromptOptions, Role, ScrollHandle, SharedString, Subscription,
-    Task, Window, div, prelude::*, px, rgb, rgba,
+    AnyElement, ClipboardItem, Context, CursorStyle, Div, DragMoveEvent, EmptyView, Entity,
+    FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, PathPromptOptions, Pixels, Point, Role,
+    ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
 };
 
 use super::geometry::{ContentMetrics, content_metrics};
 use super::readonly_content::{TocEntry, outline_entries};
+use super::text_field::{ChromeColors, TextField, TextFieldEvent};
 use super::{
-    DialogOutcome, NativeDocumentWindow, OpenFolder, ShowFilesView, ShowOutlineView, ToggleSidebar,
-    tokens,
+    CloseWorkspace, Copy, Cut, NativeDocumentWindow, OpenFolder, OpenRequestSource, Paste,
+    PastePlain, Redo, SelectAll, ShowFilesView, ShowOutlineView, ToggleSidebar, Undo, tokens,
 };
+use crate::application::workspace_preferences_owner::WorkspacePreferencesGlobal;
 use crate::workspace::{
-    BulkAction, DirectoryState, ScanRequest, SidebarPreferences, SidebarView, TreeEntry,
-    TreeEntryKind, TreeScanError, WorkspaceTree, scan_directory,
+    BulkAction, DirectoryState, FileActionError, ScanRequest, SidebarPreferences, SidebarView,
+    TreeEntry, TreeEntryKind, TreeScanError, WorkspacePreferenceIssue,
+    WorkspacePreferenceIssueReason, WorkspaceStartup, WorkspaceTree, copy_path_text,
+    create_directory, create_file, duplicate_file, reveal_request, scan_directory,
 };
 
 // 侧栏图标暂用文本字形；具体图形与描边按 V-09 图标专项冻结。
@@ -42,6 +49,7 @@ pub(super) struct SidebarCopy {
     pub(super) outline_view: SharedString,
     pub(super) no_folder: SharedString,
     pub(super) open_folder: SharedString,
+    pub(super) close_workspace: SharedString,
     pub(super) open_folder_prompt: SharedString,
     pub(super) new_file: SharedString,
     pub(super) new_folder: SharedString,
@@ -57,7 +65,32 @@ pub(super) struct SidebarCopy {
     pub(super) outline_empty: SharedString,
     pub(super) outline_image: SharedString,
     pub(super) outline_truncated: SharedString,
-    pub(super) pending_actions: SharedString,
+    duplicate: SharedString,
+    duplicate_suffix: SharedString,
+    copy_file_path: SharedString,
+    copy_folder_path: SharedString,
+    copy_absolute_path: SharedString,
+    reveal: SharedString,
+    create_title_file: SharedString,
+    create_title_folder: SharedString,
+    create_name_label: SharedString,
+    create_name_placeholder: SharedString,
+    create_confirm: SharedString,
+    create_cancel: SharedString,
+    create_done: SharedString,
+    duplicate_done: SharedString,
+    copy_path_done: SharedString,
+    error_no_path: SharedString,
+    error_invalid_name: SharedString,
+    error_outside_workspace: SharedString,
+    error_missing_directory: SharedString,
+    error_already_exists: SharedString,
+    error_source_missing: SharedString,
+    error_unsupported_entry: SharedString,
+    error_permission_denied: SharedString,
+    error_no_available_name: SharedString,
+    error_io: SharedString,
+    path_messages: [(&'static str, SharedString); path_actions::PATH_MESSAGE_KEYS.len()],
 }
 
 impl SidebarCopy {
@@ -68,7 +101,13 @@ impl SidebarCopy {
                 .map(SharedString::from)
                 .map_err(|error| error.to_string())
         };
+        let mut path_messages =
+            path_actions::PATH_MESSAGE_KEYS.map(|key| (key, SharedString::default()));
+        for (key, value) in &mut path_messages {
+            *value = text(*key)?;
+        }
         Ok(Self {
+            path_messages,
             toggle: text("sidebar.toggle")?,
             files: text("sidebar.files")?,
             outline: text("sidebar.outline")?,
@@ -76,6 +115,7 @@ impl SidebarCopy {
             outline_view: text("sidebar.outline_view")?,
             no_folder: text("sidebar.no_folder")?,
             open_folder: text("sidebar.open_folder")?,
+            close_workspace: text("sidebar.close_workspace")?,
             open_folder_prompt: text("sidebar.open_folder_prompt")?,
             new_file: text("sidebar.new_file")?,
             new_folder: text("sidebar.new_folder")?,
@@ -91,7 +131,57 @@ impl SidebarCopy {
             outline_empty: text("sidebar.outline_empty")?,
             outline_image: text("sidebar.outline_image")?,
             outline_truncated: text("sidebar.outline_truncated")?,
-            pending_actions: text("sidebar.pending_actions")?,
+            duplicate: text("sidebar.duplicate")?,
+            duplicate_suffix: text("sidebar.duplicate_suffix")?,
+            copy_file_path: text("sidebar.copy_file_path")?,
+            copy_folder_path: text("sidebar.copy_folder_path")?,
+            copy_absolute_path: text("sidebar.copy_absolute_path")?,
+            reveal: text("sidebar.reveal")?,
+            create_title_file: text("sidebar.create_title_file")?,
+            create_title_folder: text("sidebar.create_title_folder")?,
+            create_name_label: text("sidebar.create_name_label")?,
+            create_name_placeholder: text("sidebar.create_name_placeholder")?,
+            create_confirm: text("sidebar.create_confirm")?,
+            create_cancel: text("sidebar.create_cancel")?,
+            create_done: text("sidebar.create_done")?,
+            duplicate_done: text("sidebar.duplicate_done")?,
+            copy_path_done: text("sidebar.copy_path_done")?,
+            error_no_path: text("sidebar.error_no_path")?,
+            error_invalid_name: text("sidebar.error_invalid_name")?,
+            error_outside_workspace: text("sidebar.error_outside_workspace")?,
+            error_missing_directory: text("sidebar.error_missing_directory")?,
+            error_already_exists: text("sidebar.error_already_exists")?,
+            error_source_missing: text("sidebar.error_source_missing")?,
+            error_unsupported_entry: text("sidebar.error_unsupported_entry")?,
+            error_permission_denied: text("sidebar.error_permission_denied")?,
+            error_no_available_name: text("sidebar.error_no_available_name")?,
+            error_io: text("sidebar.error_io")?,
+        })
+    }
+
+    /// 把状态提示键解析为当前语言文案；未知键不显示。
+    fn message(&self, key: &str) -> Option<SharedString> {
+        Some(match key {
+            "sidebar.create_done" => self.create_done.clone(),
+            "sidebar.duplicate_done" => self.duplicate_done.clone(),
+            "sidebar.copy_path_done" => self.copy_path_done.clone(),
+            "sidebar.error_no_path" => self.error_no_path.clone(),
+            "sidebar.error_invalid_name" => self.error_invalid_name.clone(),
+            "sidebar.error_outside_workspace" => self.error_outside_workspace.clone(),
+            "sidebar.error_missing_directory" => self.error_missing_directory.clone(),
+            "sidebar.error_already_exists" => self.error_already_exists.clone(),
+            "sidebar.error_source_missing" => self.error_source_missing.clone(),
+            "sidebar.error_unsupported_entry" => self.error_unsupported_entry.clone(),
+            "sidebar.error_permission_denied" => self.error_permission_denied.clone(),
+            "sidebar.error_no_available_name" => self.error_no_available_name.clone(),
+            "sidebar.error_io" => self.error_io.clone(),
+            _ => {
+                return self
+                    .path_messages
+                    .iter()
+                    .find(|(candidate, _)| *candidate == key)
+                    .map(|(_, value)| value.clone());
+            }
         })
     }
 }
@@ -106,6 +196,105 @@ pub(super) const SIDEBAR_CONTENT_MIN_WIDTH: f32 = 320.0;
 /// 拖拽得到的宽度写入偏好前的存储钳制。
 pub(super) fn clamp_stored_width(width: f32) -> f32 {
     width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
+}
+
+/// 启动读取的侧栏偏好先按拖拽边界钳制，避免手改文件中的极端宽度直接上屏。
+pub(super) fn startup_sidebar_preferences(sidebar: SidebarPreferences) -> SidebarPreferences {
+    SidebarPreferences::new(
+        sidebar.visible(),
+        clamp_stored_width(sidebar.width()),
+        sidebar.view(),
+    )
+}
+
+/// 启动反馈键：失效根优先于其它字段诊断，避免空窗口只报字段错误。
+pub(super) fn startup_feedback_key(issues: &[WorkspacePreferenceIssue]) -> Option<&'static str> {
+    issues
+        .iter()
+        .find(|issue| issue.reason() == WorkspacePreferenceIssueReason::RootUnavailable)
+        .or_else(|| issues.first())
+        .map(|issue| issue.message_key())
+}
+
+/// 文件树目标菜单可执行的命令。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FileMenuAction {
+    NewFile,
+    NewFolder,
+    Duplicate,
+    CopyPath,
+    CopyAbsolutePath,
+    Reveal,
+    Move,
+    Rename,
+    Trash,
+}
+
+/// 目标菜单面对的条目类别；根与空白区按文件夹处理。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FileMenuTargetKind {
+    Folder,
+    File,
+}
+
+/// 目标可用的菜单命令。没有工作区根时不提供任何文件动作。
+pub(super) fn file_menu_actions(has_root: bool, target: FileMenuTargetKind) -> Vec<FileMenuAction> {
+    if !has_root {
+        return Vec::new();
+    }
+    match target {
+        FileMenuTargetKind::Folder => vec![
+            FileMenuAction::NewFile,
+            FileMenuAction::NewFolder,
+            FileMenuAction::CopyPath,
+            FileMenuAction::Reveal,
+        ],
+        FileMenuTargetKind::File => vec![
+            FileMenuAction::Duplicate,
+            FileMenuAction::CopyPath,
+            FileMenuAction::CopyAbsolutePath,
+            FileMenuAction::Reveal,
+        ],
+    }
+}
+
+/// 新建文件/目录的目标目录：选中的目录、选中文件的父目录，否则工作区根。
+pub(super) fn creation_directory(root: &Path, selected: Option<(&Path, TreeEntryKind)>) -> PathBuf {
+    match selected {
+        Some((path, TreeEntryKind::Directory)) => path.to_path_buf(),
+        Some((path, _)) => path
+            .parent()
+            .map_or_else(|| root.to_path_buf(), Path::to_path_buf),
+        None => root.to_path_buf(),
+    }
+}
+
+/// 文件动作错误对应的侧栏提示键。
+pub(super) fn file_action_feedback(error: FileActionError) -> &'static str {
+    match error {
+        FileActionError::NoPath => "sidebar.error_no_path",
+        FileActionError::InvalidName => "sidebar.error_invalid_name",
+        FileActionError::OutsideWorkspace => "sidebar.error_outside_workspace",
+        FileActionError::MissingDirectory => "sidebar.error_missing_directory",
+        FileActionError::AlreadyExists => "sidebar.error_already_exists",
+        FileActionError::SourceMissing => "sidebar.error_source_missing",
+        FileActionError::UnsupportedEntry => "sidebar.error_unsupported_entry",
+        FileActionError::PermissionDenied => "sidebar.error_permission_denied",
+        FileActionError::NoAvailableName => "sidebar.error_no_available_name",
+        FileActionError::Io(_) => "sidebar.error_io",
+    }
+}
+
+/// 复制路径文本：相对形式优先，越界时退回绝对路径；绝对形式始终为原路径。
+pub(super) fn path_text(root: &Path, path: &Path, absolute: bool) -> String {
+    if absolute {
+        return path.to_string_lossy().into_owned();
+    }
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    if relative.as_os_str().is_empty() {
+        return ".".to_owned();
+    }
+    relative.to_string_lossy().into_owned()
 }
 
 /// 渲染宽度：窗口变窄时让步于正文最小宽度，但不改写用户选择的存储值。
@@ -271,6 +460,97 @@ pub(super) fn selection_child_index(rows: &[SidebarRow], root_notice: bool) -> O
 /// 侧栏拖宽的拖拽载荷；空视图只用于让 GPUI 跟踪拖拽会话。
 pub(super) struct SidebarResize;
 
+/// 文件树目标菜单的目标；根与空白区等价。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum SidebarMenuTarget {
+    Root,
+    Entry { path: PathBuf, kind: TreeEntryKind },
+}
+
+impl SidebarMenuTarget {
+    fn kind(&self) -> FileMenuTargetKind {
+        match self {
+            Self::Root
+            | Self::Entry {
+                kind: TreeEntryKind::Directory,
+                ..
+            } => FileMenuTargetKind::Folder,
+            Self::Entry { .. } => FileMenuTargetKind::File,
+        }
+    }
+}
+
+/// 打开中的文件树目标菜单。
+pub(super) struct SidebarFileMenu {
+    target: SidebarMenuTarget,
+    position: Point<Pixels>,
+    actions: Vec<FileMenuAction>,
+    active: Option<usize>,
+    focus: FocusHandle,
+    return_focus: Option<FocusHandle>,
+}
+
+/// 新建弹窗的条目类别。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CreateKind {
+    File,
+    Folder,
+}
+
+/// 新建文件/目录的命名弹窗。
+pub(super) struct SidebarNameDialog {
+    kind: CreateKind,
+    directory: PathBuf,
+    rename_source: Option<PathBuf>,
+    field: Entity<TextField>,
+    confirm_focus: FocusHandle,
+    cancel_focus: FocusHandle,
+    error: Option<&'static str>,
+    return_focus: Option<FocusHandle>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// 在后台执行的文件动作；结果只用于刷新磁盘树，不直接插入行。
+enum SidebarFileJob {
+    CreateFile {
+        root: PathBuf,
+        directory: PathBuf,
+        name: String,
+    },
+    CreateDirectory {
+        root: PathBuf,
+        directory: PathBuf,
+        name: String,
+    },
+    Duplicate {
+        root: PathBuf,
+        source: PathBuf,
+        suffix: String,
+    },
+}
+
+impl SidebarFileJob {
+    fn run(self) -> Result<PathBuf, FileActionError> {
+        match self {
+            Self::CreateFile {
+                root,
+                directory,
+                name,
+            } => create_file(&root, &directory, &name, b""),
+            Self::CreateDirectory {
+                root,
+                directory,
+                name,
+            } => create_directory(&root, &directory, &name),
+            Self::Duplicate {
+                root,
+                source,
+                suffix,
+            } => duplicate_file(&root, &source, &suffix),
+        }
+    }
+}
+
 /// 工作区侧栏的窗口内状态：偏好、树模型、扫描队列与交互状态。
 pub(super) struct WorkspaceSidebar {
     preferences: SidebarPreferences,
@@ -289,6 +569,11 @@ pub(super) struct WorkspaceSidebar {
     resize_anchor: Option<(f32, f32)>,
     synced: Option<(PathBuf, PathBuf)>,
     scroll_to_selection: bool,
+    menu: Option<SidebarFileMenu>,
+    name_dialog: Option<SidebarNameDialog>,
+    feedback: Option<&'static str>,
+    file_task: Option<Task<()>>,
+    path_prompt: Option<Task<()>>,
     _focus_subscriptions: Vec<Subscription>,
 }
 
@@ -309,8 +594,21 @@ impl WorkspaceSidebar {
             resize_anchor: None,
             synced: None,
             scroll_to_selection: false,
+            menu: None,
+            name_dialog: None,
+            feedback: None,
+            file_task: None,
+            path_prompt: None,
             _focus_subscriptions: focus_subscriptions,
         }
+    }
+
+    /// 侧栏子树移除或换根时清掉所有瞬时操作状态。
+    fn clear_transient_actions(&mut self) {
+        self.menu = None;
+        self.name_dialog = None;
+        self.feedback = None;
+        self.file_task = None;
     }
 
     /// 侧栏当前是否可见。
@@ -389,9 +687,11 @@ impl NativeDocumentWindow {
         }
         self.sidebar.preferences =
             SidebarPreferences::new(visible, current.width(), current.view());
+        self.record_workspace_sidebar(cx);
         if !visible {
             // 侧栏子树被移除后不会补发焦点/指针离开事件，树头显隐状态在此复位。
             self.sidebar.clear_actions_reveal();
+            self.sidebar.clear_transient_actions();
             if self.sidebar.files_focus.contains_focused(window, cx) {
                 self.focus.focus(window, cx);
             }
@@ -426,9 +726,11 @@ impl NativeDocumentWindow {
         if current.view() != view {
             self.sidebar.preferences =
                 SidebarPreferences::new(current.visible(), current.width(), view);
+            self.record_workspace_sidebar(cx);
         }
         if view == SidebarView::Outline {
             self.sidebar.clear_actions_reveal();
+            self.sidebar.clear_transient_actions();
             if self.sidebar.files_focus.contains_focused(window, cx) {
                 self.focus.focus(window, cx);
             }
@@ -637,54 +939,13 @@ impl NativeDocumentWindow {
         }
     }
 
-    /// 从文件树打开文件：已打开则定位原标签，图片走预览，其余按只读打开。
+    /// 从文件树打开文件：与菜单、拖放和系统 URL 共用同一身份路由。
     fn open_sidebar_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_change_tab() {
             cx.notify();
             return;
         }
-        if !self.state.prepare_open_target() {
-            self.update_menu(cx);
-            cx.notify();
-            return;
-        }
-        let Some(request) = self.begin_document_selection(cx) else {
-            self.abandon_open_target(window, cx);
-            self.update_menu(cx);
-            cx.notify();
-            return;
-        };
-        let selection: Result<Option<Vec<PathBuf>>, ()> = Ok(Some(vec![path]));
-        let preview_allowed = self.preview_enabled();
-        if let Some(owner) = self.selection_already_open(&selection) {
-            self.state.cancel_open(&request);
-            self.abandon_open_target(window, cx);
-            if let Some(tab) = self.state.tab_of_owner(owner)
-                && self.state.activate_tab(tab)
-            {
-                self.show_active_tab(window, cx);
-            }
-            self.update_menu(cx);
-            cx.notify();
-            return;
-        }
-        let outcome = self
-            .state
-            .accept_dialog_routed(&request, selection, preview_allowed);
-        if self.state.take_focus_return() {
-            self.dialog_return_focus
-                .take()
-                .unwrap_or_else(|| self.focus.clone())
-                .focus(window, cx);
-        }
-        match outcome {
-            DialogOutcome::Read(job) => self.start_read(job, window, cx),
-            DialogOutcome::Preview(path) => {
-                self.abandon_open_target(window, cx);
-                self.open_image(path, window, cx);
-            }
-            DialogOutcome::Rejected => self.abandon_open_target(window, cx),
-        }
+        self.open_external_paths(OpenRequestSource::Menu, vec![path], window, cx);
         self.update_menu(cx);
         cx.notify();
     }
@@ -714,7 +975,9 @@ impl NativeDocumentWindow {
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.dialog_task = None;
                 if let Some(root) = selection.and_then(|paths| paths.into_iter().next()) {
-                    this.set_workspace_root(root, window, cx);
+                    this.set_workspace_root(Some(root.clone()), window, cx);
+                    this.record_workspace_root(Some(root), cx);
+                    this.update_menu(cx);
                 }
                 if let Some(handle) = this.dialog_return_focus.take() {
                     handle.focus(window, cx);
@@ -725,15 +988,108 @@ impl NativeDocumentWindow {
         cx.notify();
     }
 
-    /// 更换工作区根：清空旧树相关状态，开始根扫描并定位活动文档。
-    fn set_workspace_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    /// 关闭工作区：仅退出本窗文件夹上下文，保留标签、输入与恢复材料。
+    pub(super) fn close_workspace(
+        &mut self,
+        _: &CloseWorkspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar.tree.root().is_none() {
+            return;
+        }
+        self.set_workspace_root(None, window, cx);
+        self.record_workspace_root(None, cx);
+        self.update_menu(cx);
+        if self.sidebar.files_focus.contains_focused(window, cx) {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 应用启动偏好：侧栏三项、字段诊断与有效工作区根；不恢复标签。
+    pub(super) fn apply_workspace_startup(
+        &mut self,
+        workspace: &WorkspaceStartup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar.preferences = startup_sidebar_preferences(workspace.sidebar());
+        if let Some(key) = startup_feedback_key(workspace.issues()) {
+            self.state.feedback = Some(key);
+        }
+        if let Some(root) = workspace.root() {
+            self.set_workspace_root(Some(root.to_path_buf()), window, cx);
+        }
+    }
+
+    /// 当前窗口是否有工作区根。
+    pub(super) fn has_workspace(&self) -> bool {
+        self.sidebar.tree.root().is_some()
+    }
+
+    /// 记录一次根使用并立刻写盘；关闭工作区写空根。
+    pub(super) fn record_workspace_root(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
+        cx.global::<WorkspacePreferencesGlobal>().record_root(root);
+        self.persist_workspace_preferences(cx);
+    }
+
+    /// 记录侧栏变更并立刻写盘；显隐与视图切换使用。
+    pub(super) fn record_workspace_sidebar(&mut self, cx: &mut Context<Self>) {
+        let sidebar = self.sidebar.preferences;
+        cx.global::<WorkspacePreferencesGlobal>()
+            .record_sidebar(sidebar);
+        self.persist_workspace_preferences(cx);
+    }
+
+    /// 拖宽期间只更新内存并防抖写盘，避免每个像素都同步落盘。
+    fn record_workspace_sidebar_delayed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sidebar = self.sidebar.preferences;
+        cx.global::<WorkspacePreferencesGlobal>()
+            .record_sidebar(sidebar);
+        self.workspace_write_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let _ = weak.update_in(cx, |this, _window, cx| {
+                this.workspace_write_task = None;
+                this.persist_workspace_preferences(cx);
+            });
+        }));
+    }
+
+    /// 拖宽结束时取消防抖并立即写盘。
+    pub(super) fn flush_workspace_preferences_save(&mut self, cx: &mut Context<Self>) {
+        self.workspace_write_task = None;
+        self.persist_workspace_preferences(cx);
+    }
+
+    fn persist_workspace_preferences(&mut self, cx: &mut Context<Self>) {
+        if cx
+            .global::<WorkspacePreferencesGlobal>()
+            .save_current()
+            .is_err()
+        {
+            self.state.feedback = Some("workspace.preference.write_failed");
+            cx.notify();
+        }
+    }
+
+    /// 更换或关闭工作区根：清空旧树相关状态并扫描新根。
+    pub(super) fn set_workspace_root(
+        &mut self,
+        root: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar.clear_transient_actions();
         self.sidebar.scan_queue.clear();
         self.sidebar.scan_task = None;
         self.sidebar.expanding_all = false;
         self.sidebar.reveal = None;
         self.sidebar.synced = None;
         self.sidebar.scroll_to_selection = false;
-        if let Some(request) = self.sidebar.tree.set_root(Some(root)) {
+        if let Some(request) = self.sidebar.tree.set_root(root) {
             self.sidebar.scan_queue.push_back(request);
         }
         self.sync_sidebar_active_document(window, cx);
@@ -758,6 +1114,7 @@ impl NativeDocumentWindow {
         }
         self.sidebar.preferences =
             SidebarPreferences::new(current.visible(), width, current.view());
+        self.record_workspace_sidebar_delayed(_window, cx);
         cx.notify();
     }
 
@@ -928,6 +1285,10 @@ impl NativeDocumentWindow {
         }
         let revealed = self.sidebar.actions_visible();
         let header = self.render_sidebar_tree_header(root.as_deref(), revealed, cx);
+        let feedback = self
+            .sidebar
+            .feedback
+            .and_then(|key| self.copy.sidebar.message(key));
         let list = div()
             .id("sidebar-tree")
             .flex_1()
@@ -936,6 +1297,13 @@ impl NativeDocumentWindow {
             .overflow_y_scroll()
             .track_scroll(&self.sidebar.files_scroll)
             .py_1()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.open_sidebar_menu(SidebarMenuTarget::Root, event.position, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .children(children);
         let region = div()
             .id("sidebar-files-area")
@@ -949,6 +1317,9 @@ impl NativeDocumentWindow {
                 this.sidebar.set_pointer_inside(*hovered, cx);
             }))
             .child(header)
+            .when_some(feedback, |region, message| {
+                region.child(self.render_sidebar_feedback_row(message))
+            })
             .child(list);
         div()
             .flex_1()
@@ -1027,10 +1398,6 @@ impl NativeDocumentWindow {
                 BulkAction::Collapse => (HEADER_COLLAPSE, copy.collapse.clone()),
             },
         };
-        let placeholder = matches!(
-            action,
-            SidebarHeaderAction::NewFile | SidebarHeaderAction::NewFolder
-        );
         let accent = self.appearance.chrome("accent", tokens::ACCENT);
         let text = self.appearance.chrome("text", tokens::TEXT);
         let hover = (text << 8) | 0x0D;
@@ -1044,9 +1411,6 @@ impl NativeDocumentWindow {
             .rounded(px(4.0))
             .role(Role::Button)
             .aria_label(label)
-            .when(placeholder, |button| {
-                button.aria_description(copy.pending_actions.clone())
-            })
             .focusable()
             .tab_stop(true)
             .text_size(px(13.0))
@@ -1055,8 +1419,7 @@ impl NativeDocumentWindow {
             .border_color(rgba(tokens::TRANSPARENT_BORDER))
             .hover(move |style| style.bg(rgba(hover)).text_color(rgb(text)))
             .focus(move |style| style.border_color(rgb(accent)))
-            .when(placeholder && revealed, |button| button.opacity(0.45))
-            .when(revealed && !placeholder, |button| {
+            .when(revealed, |button| {
                 button
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1082,8 +1445,784 @@ impl NativeDocumentWindow {
         match action {
             SidebarHeaderAction::Refresh => self.refresh_sidebar_tree(window, cx),
             SidebarHeaderAction::Bulk => self.sidebar_bulk_action(window, cx),
-            SidebarHeaderAction::NewFile | SidebarHeaderAction::NewFolder => {}
+            SidebarHeaderAction::NewFile => {
+                self.open_sidebar_create_dialog(CreateKind::File, window, cx)
+            }
+            SidebarHeaderAction::NewFolder => {
+                self.open_sidebar_create_dialog(CreateKind::Folder, window, cx);
+            }
         }
+    }
+
+    /// 文件树右键菜单：目标已确定，命令集合由目标类别决定。
+    fn open_sidebar_menu(
+        &mut self,
+        target: SidebarMenuTarget,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar.name_dialog.is_some() {
+            return;
+        }
+        let has_root = self.sidebar.tree.root().is_some();
+        let mut actions = file_menu_actions(has_root, target.kind());
+        if matches!(target, SidebarMenuTarget::Entry { .. }) {
+            actions.extend([
+                FileMenuAction::Rename,
+                FileMenuAction::Move,
+                FileMenuAction::Trash,
+            ]);
+        }
+        if actions.is_empty() {
+            return;
+        }
+        let return_focus = self
+            .sidebar
+            .menu
+            .as_ref()
+            .and_then(|menu| menu.return_focus.clone())
+            .or_else(|| window.focused(cx));
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        self.sidebar.feedback = None;
+        self.sidebar.menu = Some(SidebarFileMenu {
+            target,
+            position,
+            actions,
+            active: Some(0),
+            focus,
+            return_focus,
+        });
+        cx.notify();
+    }
+
+    /// 收起文件树菜单；返回是否确有菜单被关闭。
+    fn dismiss_sidebar_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.sidebar.menu.take() else {
+            return false;
+        };
+        if let Some(handle) = menu.return_focus {
+            handle.focus(window, cx);
+        } else {
+            self.sidebar.files_focus.focus(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// 菜单内的 Up/Down/Tab 循环移动高亮项。
+    pub(super) fn move_sidebar_menu_focus(
+        &mut self,
+        backward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(menu) = self.sidebar.menu.as_mut() else {
+            return false;
+        };
+        if !menu.focus.is_focused(window) || menu.actions.is_empty() {
+            return false;
+        }
+        let count = menu.actions.len();
+        let current = menu.active.unwrap_or(0);
+        menu.active = Some(if backward {
+            (current + count - 1) % count
+        } else {
+            (current + 1) % count
+        });
+        cx.notify();
+        true
+    }
+
+    fn sidebar_menu_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event.keystroke.key.as_str() {
+            "up" | "down" | "tab" => {
+                let backward = event.keystroke.key == "up"
+                    || event.keystroke.key == "tab" && event.keystroke.modifiers.shift;
+                self.move_sidebar_menu_focus(backward, window, cx);
+            }
+            "enter" | "space" => {
+                let action = self.sidebar.menu.as_ref().and_then(|menu| {
+                    menu.active
+                        .and_then(|index| menu.actions.get(index).copied())
+                });
+                if let Some(action) = action {
+                    self.run_sidebar_menu_action(action, window, cx);
+                }
+            }
+            "escape" => {
+                self.dismiss_sidebar_menu(window, cx);
+            }
+            _ => return,
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
+    /// 菜单目标对应的目录：目录本身、文件的父目录，根目标即工作区根。
+    fn sidebar_target_directory(&self, target: &SidebarMenuTarget) -> Option<PathBuf> {
+        let root = self.sidebar.tree.root()?.to_path_buf();
+        Some(match target {
+            SidebarMenuTarget::Root => root,
+            SidebarMenuTarget::Entry { path, kind } => {
+                creation_directory(&root, Some((path.as_path(), *kind)))
+            }
+        })
+    }
+
+    fn sidebar_menu_path(&self, target: &SidebarMenuTarget) -> Option<PathBuf> {
+        match target {
+            SidebarMenuTarget::Root => self.sidebar.tree.root().map(Path::to_path_buf),
+            SidebarMenuTarget::Entry { path, .. } => Some(path.clone()),
+        }
+    }
+
+    fn run_sidebar_menu_action(
+        &mut self,
+        action: FileMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.sidebar.menu.take() else {
+            return;
+        };
+        if let Some(handle) = menu.return_focus.clone() {
+            handle.focus(window, cx);
+        } else {
+            self.sidebar.files_focus.focus(window, cx);
+        }
+        self.sidebar.feedback = None;
+        match action {
+            FileMenuAction::NewFile | FileMenuAction::NewFolder => {
+                let Some(directory) = self.sidebar_target_directory(&menu.target) else {
+                    self.sidebar.feedback = Some("sidebar.error_no_path");
+                    cx.notify();
+                    return;
+                };
+                let kind = if action == FileMenuAction::NewFile {
+                    CreateKind::File
+                } else {
+                    CreateKind::Folder
+                };
+                self.open_sidebar_create_dialog_at(kind, directory, window, cx);
+            }
+            FileMenuAction::Duplicate => {
+                let Some(source) = self.sidebar_menu_path(&menu.target) else {
+                    self.sidebar.feedback = Some("sidebar.error_no_path");
+                    cx.notify();
+                    return;
+                };
+                let Some(root) = self.sidebar.tree.root().map(Path::to_path_buf) else {
+                    self.sidebar.feedback = Some("sidebar.error_no_path");
+                    cx.notify();
+                    return;
+                };
+                let suffix = self.copy.sidebar.duplicate_suffix.to_string();
+                self.start_sidebar_file_job(
+                    SidebarFileJob::Duplicate {
+                        root,
+                        source,
+                        suffix,
+                    },
+                    "sidebar.duplicate_done",
+                    window,
+                    cx,
+                );
+            }
+            FileMenuAction::CopyPath | FileMenuAction::CopyAbsolutePath => {
+                let Some(path) = self.sidebar_menu_path(&menu.target) else {
+                    self.sidebar.feedback = Some("sidebar.error_no_path");
+                    cx.notify();
+                    return;
+                };
+                let Some(root) = self.sidebar.tree.root().map(Path::to_path_buf) else {
+                    self.sidebar.feedback = Some("sidebar.error_no_path");
+                    cx.notify();
+                    return;
+                };
+                match copy_path_text(Some(&path)) {
+                    Ok(_) => {
+                        let text =
+                            path_text(&root, &path, action == FileMenuAction::CopyAbsolutePath);
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        self.sidebar.feedback = Some("sidebar.copy_path_done");
+                    }
+                    Err(error) => {
+                        self.sidebar.feedback = Some(file_action_feedback(error));
+                    }
+                }
+            }
+            FileMenuAction::Move | FileMenuAction::Rename | FileMenuAction::Trash => {
+                if let Some(path) = self.sidebar_menu_path(&menu.target) {
+                    self.sidebar_path_action(action, path, window, cx);
+                }
+            }
+            FileMenuAction::Reveal => {
+                let Some(path) = self.sidebar_menu_path(&menu.target) else {
+                    self.sidebar.feedback = Some("sidebar.error_no_path");
+                    cx.notify();
+                    return;
+                };
+                match reveal_request(Some(&path)) {
+                    Ok(path) => cx.reveal_path(&path),
+                    Err(error) => {
+                        self.sidebar.feedback = Some(file_action_feedback(error));
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn sidebar_menu_label(
+        &self,
+        action: FileMenuAction,
+        target: FileMenuTargetKind,
+    ) -> SharedString {
+        let copy = &self.copy.sidebar;
+        match action {
+            FileMenuAction::NewFile => copy.new_file.clone(),
+            FileMenuAction::NewFolder => copy.new_folder.clone(),
+            FileMenuAction::Duplicate => copy.duplicate.clone(),
+            FileMenuAction::CopyPath => match target {
+                FileMenuTargetKind::Folder => copy.copy_folder_path.clone(),
+                FileMenuTargetKind::File => copy.copy_file_path.clone(),
+            },
+            FileMenuAction::CopyAbsolutePath => copy.copy_absolute_path.clone(),
+            FileMenuAction::Reveal => copy.reveal.clone(),
+            FileMenuAction::Rename => self.path_message("sidebar.rename"),
+            FileMenuAction::Move => self.path_message("sidebar.move_to"),
+            FileMenuAction::Trash => self.path_message("sidebar.trash"),
+        }
+    }
+
+    /// 新建入口使用当前树选区决定目标目录。
+    fn open_sidebar_create_dialog(
+        &mut self,
+        kind: CreateKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(directory) = self.sidebar_selected_directory() else {
+            self.sidebar.feedback = Some("sidebar.error_no_path");
+            cx.notify();
+            return;
+        };
+        self.open_sidebar_create_dialog_at(kind, directory, window, cx);
+    }
+
+    fn sidebar_selected_directory(&self) -> Option<PathBuf> {
+        let root = self.sidebar.tree.root()?.to_path_buf();
+        let selected = self.sidebar.tree.selected().and_then(|path| {
+            let path = path.to_path_buf();
+            flatten_rows(&self.sidebar.tree)
+                .into_iter()
+                .find(|row| row.path == path)
+                .map(|row| (path, row.kind))
+        });
+        Some(creation_directory(
+            &root,
+            selected
+                .as_ref()
+                .map(|(path, kind)| (path.as_path(), *kind)),
+        ))
+    }
+
+    fn open_sidebar_create_dialog_at(
+        &mut self,
+        kind: CreateKind,
+        directory: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_sidebar_name_dialog(kind, directory, None, window, cx);
+    }
+
+    fn open_sidebar_name_dialog(
+        &mut self,
+        kind: CreateKind,
+        directory: PathBuf,
+        rename_source: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar.name_dialog.is_some() {
+            return;
+        }
+        let initial = rename_source
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|name| SharedString::from(name.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let placeholder = self.copy.sidebar.create_name_placeholder.clone();
+        let field =
+            cx.new(|cx| TextField::new("sidebar-name", placeholder, px(320.0), initial, cx));
+        let subscriptions =
+            vec![cx.subscribe_in(&field, window, Self::handle_sidebar_name_field_event)];
+        let return_focus = window.focused(cx);
+        self.sidebar.name_dialog = Some(SidebarNameDialog {
+            kind,
+            directory,
+            rename_source,
+            field: field.clone(),
+            confirm_focus: cx.focus_handle(),
+            cancel_focus: cx.focus_handle(),
+            error: None,
+            return_focus,
+            _subscriptions: subscriptions,
+        });
+        self.sidebar.feedback = None;
+        field.update(cx, |field, cx| field.focus.focus(window, cx));
+        cx.notify();
+    }
+
+    fn handle_sidebar_name_field_event(
+        &mut self,
+        _sender: &Entity<TextField>,
+        event: &TextFieldEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar.name_dialog.is_none() {
+            return;
+        }
+        match *event {
+            TextFieldEvent::Submit { .. } => self.confirm_sidebar_name_dialog(window, cx),
+            TextFieldEvent::Cancel => {
+                self.dismiss_sidebar_name_dialog(window, cx);
+            }
+            TextFieldEvent::Changed | TextFieldEvent::Composition => {}
+        }
+    }
+
+    /// 确认新建：名称交给后台文件操作，失败时把错误留在弹窗内。
+    fn confirm_sidebar_name_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.sidebar.name_dialog.as_ref() else {
+            return;
+        };
+        if dialog.field.read(cx).is_composing() {
+            return;
+        }
+        let name = dialog.field.read(cx).committed().to_string();
+        let kind = dialog.kind;
+        let directory = dialog.directory.clone();
+        if let Some(source) = dialog.rename_source.clone() {
+            if let Err(error) = crate::workspace::validate_name(&name) {
+                if let Some(dialog) = self.sidebar.name_dialog.as_mut() {
+                    dialog.error = Some(file_action_feedback(error));
+                }
+                cx.notify();
+                return;
+            }
+            self.dismiss_sidebar_name_dialog(window, cx);
+            self.confirm_sidebar_move(source, directory.join(name), window, cx);
+            return;
+        }
+        let Some(root) = self.sidebar.tree.root().map(Path::to_path_buf) else {
+            if let Some(dialog) = self.sidebar.name_dialog.as_mut() {
+                dialog.error = Some("sidebar.error_no_path");
+            }
+            cx.notify();
+            return;
+        };
+        let job = match kind {
+            CreateKind::File => SidebarFileJob::CreateFile {
+                root,
+                directory,
+                name,
+            },
+            CreateKind::Folder => SidebarFileJob::CreateDirectory {
+                root,
+                directory,
+                name,
+            },
+        };
+        if let Some(dialog) = self.sidebar.name_dialog.as_mut() {
+            dialog.error = None;
+        }
+        self.start_sidebar_file_job(job, "sidebar.create_done", window, cx);
+    }
+
+    /// 关闭新建弹窗；返回是否确有弹窗被关闭。
+    fn dismiss_sidebar_name_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(dialog) = self.sidebar.name_dialog.take() else {
+            return false;
+        };
+        if let Some(handle) = dialog.return_focus {
+            handle.focus(window, cx);
+        } else {
+            self.sidebar.files_focus.focus(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    fn cancel_sidebar_name_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_sidebar_name_dialog(window, cx);
+    }
+
+    /// Tab/Shift+Tab：名称 → 创建 → 取消 循环。
+    pub(super) fn move_sidebar_name_dialog_focus(
+        &mut self,
+        backward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(dialog) = self.sidebar.name_dialog.as_ref() else {
+            return false;
+        };
+        let handles = [
+            dialog.field.read(cx).focus.clone(),
+            dialog.confirm_focus.clone(),
+            dialog.cancel_focus.clone(),
+        ];
+        let Some(current) = handles.iter().position(|handle| handle.is_focused(window)) else {
+            return false;
+        };
+        let count = handles.len();
+        let next = if backward {
+            (current + count - 1) % count
+        } else {
+            (current + 1) % count
+        };
+        handles[next].focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    /// 后台文件任务：完成后只以磁盘重扫生成条目，绝不先插入假行。
+    fn start_sidebar_file_job(
+        &mut self,
+        job: SidebarFileJob,
+        success: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar.file_task.is_some() {
+            return;
+        }
+        let work = cx.background_executor().spawn(async move { job.run() });
+        self.sidebar.file_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.sidebar.file_task = None;
+                match result {
+                    Ok(path) => {
+                        if let Some(dialog) = this.sidebar.name_dialog.take() {
+                            if let Some(handle) = dialog.return_focus {
+                                handle.focus(window, cx);
+                            } else {
+                                this.sidebar.files_focus.focus(window, cx);
+                            }
+                        }
+                        this.sidebar.feedback = Some(success);
+                        this.after_sidebar_file_success(path, window, cx);
+                    }
+                    Err(error) => {
+                        let key = file_action_feedback(error);
+                        if let Some(dialog) = this.sidebar.name_dialog.as_mut() {
+                            dialog.error = Some(key);
+                        } else {
+                            this.sidebar.feedback = Some(key);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// 文件动作成功：选中结果、从磁盘刷新树并逐层揭示。
+    fn after_sidebar_file_success(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.sidebar.tree.root().map(Path::to_path_buf) else {
+            return;
+        };
+        self.sidebar.synced = Some((root, path.clone()));
+        self.sidebar.tree.select(Some(path.clone()));
+        self.sidebar.reveal = Some(path);
+        self.refresh_sidebar_tree(window, cx);
+        self.drive_sidebar_reveal();
+        self.pump_sidebar_scans(window, cx);
+        cx.notify();
+    }
+
+    /// 文件树目标菜单：与正文右键菜单共用定位与遮罩模式，但状态独立。
+    pub(super) fn render_sidebar_menu(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.sidebar.menu.as_ref()?;
+        self.sidebar.tree.root()?;
+        let panel_width = px(220.);
+        let panel_height = px(menu.actions.len() as f32 * 30.0 + 8.0);
+        let width = window.viewport_size().width;
+        let height = window.viewport_size().height;
+        let left = menu.position.x.min((width - panel_width).max(px(0.)));
+        let top = menu.position.y.min((height - panel_height).max(px(0.)));
+        let target = menu.target.kind();
+        let panel = div()
+            .id("sidebar-file-menu")
+            .track_focus(&menu.focus)
+            .absolute()
+            .left(left)
+            .top(top)
+            .w(panel_width)
+            .occlude()
+            .flex()
+            .flex_col()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
+            .bg(rgb(self.appearance.chrome("window", tokens::SURFACE)))
+            .p_1()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.sidebar_menu_key(event, window, cx);
+            }))
+            .children(menu.actions.iter().enumerate().map(|(index, action)| {
+                let action = *action;
+                let label = self.sidebar_menu_label(action, target);
+                let active = menu.active == Some(index);
+                div()
+                    .id(("sidebar-menu-item", index))
+                    .role(Role::MenuItem)
+                    .aria_label(label.clone())
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .when(active, |entry| entry.bg(rgb(tokens::CODE_SURFACE)))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(tokens::CODE_SURFACE)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.run_sidebar_menu_action(action, window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(div().child(label))
+                    .into_any_element()
+            }));
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.dismiss_sidebar_menu(window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, window, cx| {
+                                this.dismiss_sidebar_menu(window, cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
+                )
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
+    /// 新建文件/目录弹窗；错误显示在弹窗内，取消只关闭不产生条目。
+    pub(super) fn render_sidebar_name_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dialog = self.sidebar.name_dialog.as_ref()?;
+        let copy = &self.copy.sidebar;
+        let colors = self.appearance.field_colors();
+        dialog
+            .field
+            .update(cx, |field, cx| field.set_colors(colors, cx));
+        let title = if dialog.rename_source.is_some() {
+            self.path_message("sidebar.rename")
+        } else {
+            match dialog.kind {
+                CreateKind::File => copy.create_title_file.clone(),
+                CreateKind::Folder => copy.create_title_folder.clone(),
+            }
+        };
+        let error = dialog.error.and_then(|key| copy.message(key));
+        let panel = div()
+            .id("sidebar-name-dialog")
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w(px(384.0))
+            .p_4()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(colors.border))
+            .bg(rgb(colors.surface))
+            .shadow_md()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.dismiss_sidebar_name_dialog(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|_, _: &Copy, _, cx| cx.stop_propagation()))
+            .on_action(cx.listener(|_, _: &Cut, _, cx| cx.stop_propagation()))
+            .on_action(cx.listener(|_, _: &Paste, _, cx| cx.stop_propagation()))
+            .on_action(cx.listener(|_, _: &PastePlain, _, cx| cx.stop_propagation()))
+            .on_action(cx.listener(|_, _: &SelectAll, _, cx| cx.stop_propagation()))
+            .on_action(cx.listener(|_, _: &Undo, _, cx| cx.stop_propagation()))
+            .on_action(cx.listener(|_, _: &Redo, _, cx| cx.stop_propagation()))
+            .child(div().text_lg().child(title))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(colors.secondary))
+                            .child(copy.create_name_label.clone()),
+                    )
+                    .child(dialog.field.clone()),
+            )
+            .when_some(error, |panel, message| {
+                panel.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(colors.danger))
+                        .child(message),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(Self::sidebar_dialog_button(
+                        colors,
+                        "sidebar-create-cancel",
+                        copy.create_cancel.clone(),
+                        &dialog.cancel_focus,
+                        false,
+                        Self::cancel_sidebar_name_dialog,
+                        cx,
+                    ))
+                    .child(Self::sidebar_dialog_button(
+                        colors,
+                        "sidebar-create-confirm",
+                        copy.create_confirm.clone(),
+                        &dialog.confirm_focus,
+                        true,
+                        Self::confirm_sidebar_name_dialog,
+                        cx,
+                    )),
+            );
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    div()
+                        .id("sidebar-name-dialog-scrim")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.dismiss_sidebar_name_dialog(window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, window, cx| {
+                                this.dismiss_sidebar_name_dialog(window, cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(panel),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn sidebar_dialog_button(
+        colors: ChromeColors,
+        id: &'static str,
+        label: SharedString,
+        focus: &FocusHandle,
+        primary: bool,
+        action: fn(&mut Self, &mut Window, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .track_focus(focus)
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(colors.border))
+            .when(primary, |button| {
+                button
+                    .bg(rgba(colors.accent_soft))
+                    .text_color(rgb(colors.accent))
+            })
+            .focus(move |style| style.border_color(rgb(colors.accent)))
+            .hover(move |style| style.bg(rgba(colors.hover)))
+            .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    action(this, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(label)
+            .into_any_element()
+    }
+
+    fn render_sidebar_feedback_row(&self, message: SharedString) -> AnyElement {
+        div()
+            .id("sidebar-feedback")
+            .w_full()
+            .flex_none()
+            .px_2()
+            .py_1()
+            .role(Role::Label)
+            .aria_label(message.clone())
+            .text_size(px(12.0))
+            .text_color(rgb(self.appearance.chrome("muted", tokens::SECONDARY)))
+            .child(message)
+            .into_any_element()
     }
 
     /// 树行：目录点击切换展开，文件点击打开或定位标签。
@@ -1115,7 +2254,11 @@ impl NativeDocumentWindow {
         };
         let click_path = path.clone();
         let key_path = path.clone();
-        div()
+        let menu_path = path.clone();
+        let drag = path_actions::TreeDrag::new(self.state.window(), path.clone());
+        let keyboard_context_path = path.clone();
+        let drag_preview = name.clone();
+        let row = div()
             .id(id)
             .role(Role::TreeItem)
             .aria_label(accessible)
@@ -1147,11 +2290,45 @@ impl NativeDocumentWindow {
                 this.activate_sidebar_row(click_path.clone(), directory, window, cx);
             }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                    this.activate_sidebar_row(key_path.clone(), directory, window, cx);
-                    cx.stop_propagation();
+                match event.keystroke.key.as_str() {
+                    "enter" | "space" => {
+                        this.activate_sidebar_row(key_path.clone(), directory, window, cx);
+                    }
+                    "menu" | "f10"
+                        if event.keystroke.key == "menu" || event.keystroke.modifiers.shift =>
+                    {
+                        this.open_sidebar_menu(
+                            SidebarMenuTarget::Entry {
+                                path: keyboard_context_path.clone(),
+                                kind,
+                            },
+                            window.mouse_position(),
+                            window,
+                            cx,
+                        );
+                    }
+                    _ => return,
                 }
+                cx.stop_propagation();
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.open_sidebar_menu(
+                        SidebarMenuTarget::Entry {
+                            path: menu_path.clone(),
+                            kind,
+                        },
+                        event.position,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }),
+            )
+            .on_drag(drag, move |_, _, _, cx| {
+                cx.new(|_| path_actions::TreeDragLabel::new(drag_preview.clone()))
+            })
             .child(
                 div()
                     .flex_none()
@@ -1165,8 +2342,11 @@ impl NativeDocumentWindow {
                     .min_w_0()
                     .truncate()
                     .child(SharedString::from(name)),
-            )
-            .into_any_element()
+            );
+        if directory {
+            return self.sidebar_drop_row(row, path, cx).into_any_element();
+        }
+        row.into_any_element()
     }
 
     fn render_sidebar_notice_row(&self, label: SharedString, depth: usize) -> Div {
@@ -1266,6 +2446,12 @@ impl NativeDocumentWindow {
                 }),
             )
             .on_drag(SidebarResize, |_, _, _, cx| cx.new(|_| EmptyView))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.flush_workspace_preferences_save(cx);
+                }),
+            )
             .into_any_element()
     }
 
@@ -1430,10 +2616,14 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        DirectoryNotice, RevealStep, SidebarRow, clamp_stored_width, effective_width, flatten_rows,
-        reveal_step, selection_child_index,
+        DirectoryNotice, FileMenuAction, FileMenuTargetKind, RevealStep, SidebarRow,
+        clamp_stored_width, creation_directory, effective_width, file_action_feedback,
+        file_menu_actions, flatten_rows, path_text, reveal_step, selection_child_index,
     };
-    use crate::workspace::{TreeEntry, TreeEntryKind, TreeScanError, WorkspaceTree};
+    use crate::workspace::{
+        FileActionError, SidebarPreferences, SidebarView, TreeEntry, TreeEntryKind, TreeScanError,
+        WorkspaceTree,
+    };
 
     fn entry(path: &str, kind: TreeEntryKind) -> Result<TreeEntry, Box<dyn Error>> {
         TreeEntry::new(PathBuf::from(path), kind)
@@ -1659,6 +2849,47 @@ mod tests {
     }
 
     #[test]
+    fn startup_feedback_prefers_root_unavailable_over_other_issues() {
+        use crate::workspace::{WorkspacePreferences, WorkspaceStartup};
+
+        let startup_with =
+            |source: &str| -> WorkspaceStartup { WorkspacePreferences::parse(source).startup() };
+        let both = startup_with(
+            "version = 1\nlast_root = \"/definitely/missing/aline-workspace-root\"\nsidebar_width = \"wide\"\n",
+        );
+        assert_eq!(
+            super::startup_feedback_key(both.issues()),
+            Some("workspace.preference.root_unavailable")
+        );
+        let width_only = startup_with("version = 1\nsidebar_width = \"wide\"\n");
+        assert_eq!(
+            super::startup_feedback_key(width_only.issues()),
+            Some("workspace.preference.invalid_value")
+        );
+        assert_eq!(super::startup_feedback_key(&[]), None);
+    }
+
+    #[test]
+    fn startup_sidebar_width_is_clamped_to_drag_limits() {
+        assert_eq!(
+            super::startup_sidebar_preferences(SidebarPreferences::new(
+                false,
+                900.0,
+                SidebarView::Outline,
+            )),
+            SidebarPreferences::new(false, super::SIDEBAR_MAX_WIDTH, SidebarView::Outline)
+        );
+        assert_eq!(
+            super::startup_sidebar_preferences(SidebarPreferences::new(
+                true,
+                10.0,
+                SidebarView::Files,
+            )),
+            SidebarPreferences::new(true, super::SIDEBAR_MIN_WIDTH, SidebarView::Files)
+        );
+    }
+
+    #[test]
     fn effective_width_yields_to_content_minimum_without_rewriting_stored() {
         assert_eq!(effective_width(250.0, 1000.0), 250.0);
         assert_eq!(effective_width(400.0, 600.0), 280.0);
@@ -1801,5 +3032,95 @@ mod tests {
         assert_eq!(selection_child_index(&rows, false), Some(2));
         assert_eq!(selection_child_index(&rows[..1], false), None);
         assert_eq!(selection_child_index(&[], true), None);
+    }
+
+    #[test]
+    fn file_menu_actions_follow_the_target_kind() {
+        assert_eq!(
+            file_menu_actions(true, FileMenuTargetKind::Folder),
+            vec![
+                FileMenuAction::NewFile,
+                FileMenuAction::NewFolder,
+                FileMenuAction::CopyPath,
+                FileMenuAction::Reveal,
+            ]
+        );
+        assert_eq!(
+            file_menu_actions(true, FileMenuTargetKind::File),
+            vec![
+                FileMenuAction::Duplicate,
+                FileMenuAction::CopyPath,
+                FileMenuAction::CopyAbsolutePath,
+                FileMenuAction::Reveal,
+            ]
+        );
+        assert!(file_menu_actions(false, FileMenuTargetKind::Folder).is_empty());
+        assert!(file_menu_actions(false, FileMenuTargetKind::File).is_empty());
+    }
+
+    #[test]
+    fn creation_directory_prefers_a_selected_directory_then_a_files_parent() {
+        let root = Path::new("/root");
+        assert_eq!(creation_directory(root, None), PathBuf::from("/root"));
+        assert_eq!(
+            creation_directory(
+                root,
+                Some((Path::new("/root/alpha"), TreeEntryKind::Directory))
+            ),
+            PathBuf::from("/root/alpha")
+        );
+        assert_eq!(
+            creation_directory(
+                root,
+                Some((Path::new("/root/a.md"), TreeEntryKind::Markdown))
+            ),
+            PathBuf::from("/root")
+        );
+        assert_eq!(
+            creation_directory(
+                root,
+                Some((Path::new("/root/alpha/b.md"), TreeEntryKind::Markdown))
+            ),
+            PathBuf::from("/root/alpha")
+        );
+        assert_eq!(
+            creation_directory(
+                root,
+                Some((Path::new("/root/pic.png"), TreeEntryKind::Image))
+            ),
+            PathBuf::from("/root")
+        );
+    }
+
+    #[test]
+    fn file_action_errors_each_have_a_feedback_key() {
+        let errors = [
+            FileActionError::NoPath,
+            FileActionError::InvalidName,
+            FileActionError::OutsideWorkspace,
+            FileActionError::MissingDirectory,
+            FileActionError::AlreadyExists,
+            FileActionError::SourceMissing,
+            FileActionError::UnsupportedEntry,
+            FileActionError::PermissionDenied,
+            FileActionError::NoAvailableName,
+            FileActionError::Io(std::io::ErrorKind::Other),
+        ];
+        let expected = errors.len();
+        let keys: std::collections::HashSet<_> =
+            errors.into_iter().map(file_action_feedback).collect();
+        assert_eq!(keys.len(), expected);
+        assert!(keys.iter().all(|key| key.starts_with("sidebar.")));
+    }
+
+    #[test]
+    fn path_text_prefers_a_workspace_relative_form() {
+        let root = Path::new("/root");
+        let inside = Path::new("/root/alpha/b.md");
+        let outside = Path::new("/elsewhere/b.md");
+        assert_eq!(path_text(root, inside, false), "alpha/b.md");
+        assert_eq!(path_text(root, inside, true), "/root/alpha/b.md");
+        assert_eq!(path_text(root, outside, false), "/elsewhere/b.md");
+        assert_eq!(path_text(root, root, false), ".");
     }
 }

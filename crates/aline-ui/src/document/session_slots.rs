@@ -83,6 +83,18 @@ impl MarkdownSessions {
         self.slots.iter().map(|slot| slot.owner)
     }
 
+    /// 同步窗口内现有会话的图片设置，包含后台标签和等待打开的空会话。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn configure_image_settings(
+        &mut self,
+        settings: &super::ImageSettings,
+    ) -> Result<(), super::ImageSettingsError> {
+        for slot in &mut self.slots {
+            slot.session.configure_image_settings(settings.clone())?;
+        }
+        Ok(())
+    }
+
     /// 会话数量。
     pub(crate) fn len(&self) -> usize {
         self.slots.len()

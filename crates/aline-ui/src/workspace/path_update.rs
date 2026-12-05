@@ -32,12 +32,14 @@ impl PathUpdateReport {
         &self.documents
     }
 
-    /// 已重绑路径的预览槽下标。
+    /// 已重绑路径的预览槽下标；原生接线（6.4）前只由 crate 内测试读取。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn previews(&self) -> &[usize] {
         &self.previews
     }
 
     /// 需要重新加载的预览槽下标及新请求编号；就绪预览只换路径不重载。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn preview_reloads(&self) -> &[(usize, u64)] {
         &self.preview_reloads
     }
