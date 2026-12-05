@@ -451,8 +451,11 @@ def permission_phase(base, evidence, record):
 
 def main():
     evidence = output_directory(CHECK_NAME)
-    # macOS 域套接字只接受短路径；临时 HOME 放在短 /tmp 下。
-    base = Path(tempfile.mkdtemp(prefix="aline-m5-single-", dir="/tmp"))
+    # macOS 域套接字只接受短路径；临时 HOME 放在短 /tmp 下。HOME 必须解析
+    # 真实路径：主题安装根逐级 O_NOFOLLOW 打开，/tmp → private/tmp 符号
+    # 链接会让主题扫描失败（同 5.4 驱动裁决）；前缀相应缩短，解析后所有
+    # 实例套接字仍低于 100 字节上限。
+    base = Path(tempfile.mkdtemp(prefix="aline-m5s-", dir="/tmp")).resolve()
     socket = real_cua_socket()
     os.environ[SOCKET_ENV] = socket
     if not BINARY.is_file():
