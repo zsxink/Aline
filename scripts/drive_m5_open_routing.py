@@ -216,32 +216,37 @@ class RoutingDriver(ShellDriver):
             "value": str(folder),
         }, "写入目标文件夹")
         time.sleep(0.4)
-        deadline = now() + 14.0
-        while now() < deadline:
-            state = window_state(self.cua, self.pid, panel_id, "读取面板与路径框")
-            if "GoToWindow" not in (state.get("tree_markdown") or ""):
-                break
-            sheet = self.focused_window(panel_id)
-            if sheet is None:
-                time.sleep(0.4)
-                continue
-            self.cua.call("press_key", {
-                "pid": self.pid, "window_id": sheet, "session": SESSION,
-                "key": "return", "delivery_mode": "foreground",
-            }, "确认前往文件夹")
-            time.sleep(1.0)
+        # 与 m4_open_cua.open_document 相同的已验证序列：路径框里回车收起
+        # sheet 并把面板导航到该目录；不按 sheet 标题轮询，路径框在面板树
+        # 里时 sheet 可能是面板的 AXSheet 子节点而非独立窗口。
+        self.cua.call("press_key", {
+            "pid": self.pid, "window_id": field_window_id, "session": SESSION,
+            "key": "return", "delivery_mode": "foreground",
+        }, "确认前往文件夹")
+        time.sleep(1.5)
 
     def _wait_names_in_panel(self, panel_id, names, timeout=12.0):
+        # 文件名在文件列表的深层行里，整树读取会被节点预算截断；按名称
+        # 查询只取命中行与祖先，避免把「面板已导航但读不到名称」误判成
+        # 导航失败。
         deadline = now() + timeout
-        last = ""
+        last = []
         while now() < deadline:
-            state = window_state(self.cua, self.pid, panel_id, "读取面板文件列表")
-            last = state.get("tree_markdown") or ""
-            if all(name in last for name in names):
+            # 查询只返回命中行，但遍历仍要走到文件列表深层行；默认 1 秒
+            # 的遍历预算在 500 余节点处截断，实测 0 命中。
+            state = self.cua.json("get_window_state", {
+                "pid": self.pid, "window_id": panel_id, "session": SESSION,
+                "query": "|".join(names), "tree_format": "elements",
+                "include_screenshot": False, "max_elements": 2000,
+                "timeout_ms": 8000,
+            }, "读取面板文件列表")
+            last = [element.get("label") for element in state.get("elements") or []
+                    if element.get("label")]
+            if all(any(name in label for label in last) for name in names):
                 return state
             time.sleep(0.4)
         raise DriverError(
-            f"打开面板未显示 {names}：{last[:500]!r}")
+            f"打开面板未显示 {names}：{last[:20]!r}")
 
     def _confirm_panel(self, panel_id, attempts=3):
         for attempt in range(attempts):
@@ -279,18 +284,74 @@ class RoutingDriver(ShellDriver):
             self.step("打开面板确认重试", {"attempt": attempt + 1})
         raise DriverError("文件面板未关闭")
 
+    def _select_files_in_panel(self, panel_id, names):
+        """在列表视图里用真实鼠标点击建立多选，并核对选中态。
+
+        AXPress 能选中单元格，却不会把键盘焦点交给文件列表，Cmd+A 因而
+        无效；改按单元格帧换算窗口像素坐标点击第一项，后续项加 Cmd 修饰。
+        截图会被长边上限缩放，坐标比例取返回截图宽度与窗口点数宽度之比，
+        不能直接用 2 倍屏比例。
+        """
+        for index, name in enumerate(names):
+            state = self.cua.json("get_window_state", {
+                "pid": self.pid, "window_id": panel_id, "session": SESSION,
+                "tree_format": "elements", "include_screenshot": True,
+                "max_image_dimension": 600, "max_elements": 2000,
+                "timeout_ms": 8000,
+            }, f"定位面板文件 {name}")
+            cells = {element.get("label"): element
+                     for element in state.get("elements") or []
+                     if element.get("role") == "AXCell" and element.get("label")}
+            element = cells.get(name)
+            if element is None:
+                raise DriverError(f"面板列表未出现 {name}")
+            bounds = state["window_bounds"]
+            frame = element["frame"]
+            width = state.get("screenshot_width") or (
+                bounds["width"] * state.get("screenshot_scale", 2.0))
+            ratio = width / bounds["width"]
+            args = {
+                "pid": self.pid, "window_id": panel_id, "session": SESSION,
+                "x": (frame["x"] + frame["w"] / 2 - bounds["x"]) * ratio,
+                "y": (frame["y"] + frame["h"] / 2 - bounds["y"]) * ratio,
+                "delivery_mode": "foreground",
+            }
+            if state.get("capture_id"):
+                args["capture_id"] = state["capture_id"]
+            if index:
+                args["modifier"] = ["cmd"]
+            self.cua.call("click", args, f"选择文件 {name}")
+            time.sleep(0.4)
+        # Cmd+点击在系统里可能被合并成单选，必须核对每个目标都已选中，
+        # 否则确认后只会打开一个文件。
+        deadline = now() + 5.0
+        selected = {}
+        while now() < deadline:
+            state = self.cua.json("get_window_state", {
+                "pid": self.pid, "window_id": panel_id, "session": SESSION,
+                "tree_format": "elements", "include_screenshot": False,
+                "max_elements": 2000, "timeout_ms": 8000,
+            }, "核对面板选择")
+            selected = {element.get("label"): element.get("selected")
+                        for element in state.get("elements") or []
+                        if element.get("role") == "AXCell"}
+            if all(selected.get(name) for name in names):
+                return
+            time.sleep(0.5)
+        raise DriverError(f"面板未能同时选中 {names}：{selected!r}")
+
     def open_multiple_via_menu(self, window_id, folder, expected_names):
         """经菜单打开系统面板，前往文件夹并全选两个 Markdown 文件。"""
         before = {window["window_id"] for window in windows(self.cua, self.pid)}
         panel = self._open_panel(window_id, before, "菜单打开 Markdown 文档")
         panel_id = panel["window_id"]
+        # 列视图把当前文件夹的文件列排到面板可视区右侧外，文件行帧退化
+        # 成 2x2，选择建立不了，OK 始终禁用。标准打开面板支持 Cmd+2
+        # 切列表视图，文件行以正常帧出现，选择与确认才可靠。
+        self.hotkey(panel_id, ["cmd", "2"], "切换列表视图")
         self._goto_folder(panel_id, folder)
         self._wait_names_in_panel(panel_id, expected_names)
-        self.cua.call("hotkey", {
-            "pid": self.pid, "window_id": panel_id, "session": SESSION,
-            "keys": ["cmd", "a"], "delivery_mode": "foreground",
-        }, "全选文件夹内 Markdown 文件")
-        time.sleep(0.6)
+        self._select_files_in_panel(panel_id, expected_names)
         self._confirm_panel(panel_id)
 
 
@@ -437,6 +498,25 @@ def make_fixture(base, name):
     return fixture
 
 
+def ocr_contains(lines, phrase):
+    """OCR 容错包含：去空白/句点与「的」后，允许一处同长字符误读。
+
+    Vision 本轮把「普通」读成「晋通」，此前也漏读过「的」；原始识别行
+    仍写入 checks.json，文案精确值由 catalog 测试守护。短于 6 字的短语
+    不容错，避免宽松窗口掩盖真错误。
+    """
+    text = normalize_ocr("".join(lines)).replace("的", "")
+    wanted = normalize_ocr(phrase).replace("的", "")
+    if wanted in text:
+        return True
+    if len(wanted) < 6:
+        return False
+    return any(
+        sum(a != b for a, b in zip(text[start:start + len(wanted)], wanted)) <= 1
+        for start in range(len(text) - len(wanted) + 1)
+    )
+
+
 def run_cli(base, evidence, record, ocr):
     home = base / "home-cli"
     prepare_home(home)
@@ -508,9 +588,8 @@ def run_bad_inputs(base, evidence, record, ocr):
             driver.wait_window_count(1)
             tabs = driver.read_tabs(main_id, f"读取异常路径标签 {name}")
             lines = driver.capture_text(main_id, f"bad-{name}")
-            text = normalize_ocr("".join(lines))
             record(f"bad_input_{name}_message",
-                   normalize_ocr(expected) in text and len(tabs) == 0,
+                   ocr_contains(lines, expected) and len(tabs) == 0,
                    f"期望提示={expected!r}，OCR={lines!r}，标签={tabs!r}")
             write_json(evidence / f"bad-{name}.json", {
                 "args": args, "cwd": None if cwd is None else display_path(cwd),
@@ -618,6 +697,8 @@ def run_drag(base, evidence, record, ocr):
     folder = make_fixture(base, "拖入 夹具")
     target = folder / "拖入 目标.md"
     target.write_text("# 拖入\n\n从 Finder 拖入。\n", encoding="utf-8")
+    other = folder / "拖入 另一个.md"
+    other.write_text("# 另一个\n\n拖入第二份。\n", encoding="utf-8")
     app = AppProcess(evidence, home, "drag", []).launch()
     driver = RoutingDriver(evidence, ocr)
     try:
@@ -648,14 +729,17 @@ def run_drag(base, evidence, record, ocr):
             raise DriverError(
                 f"拖入窗口重叠：Finder {finder_bounds}，应用 {app_bounds}")
 
-        def drag_once(note):
+        def drag_once(note, name, mode="foreground"):
+            driver.cua.call("bring_to_front", {
+                "pid": finder_pid, "window_id": finder_window["window_id"],
+            }, "前置 Finder 窗口")
             state = driver.cua.json("get_window_state", {
                 "pid": finder_pid, "window_id": finder_window["window_id"],
-                "session": SESSION, "query": target.name,
+                "session": SESSION, "query": name,
                 "include_screenshot": False, "tree_format": "elements",
                 "max_elements": 400,
             }, "读取 Finder 文件图标")
-            token, (screen_x, screen_y) = element_center(state, target.name)
+            token, (screen_x, screen_y) = element_center(state, name)
             desktop = driver.cua.json("get_desktop_state", {
                 "screenshot_out_file": str(evidence / f"desktop-{note}.png"),
                 "max_image_dimension": 200,
@@ -664,35 +748,90 @@ def run_drag(base, evidence, record, ocr):
             from_x, from_y = screen_x * scale, screen_y * scale
             to_x = (app_bounds["x"] + app_bounds["width"] / 2) * scale
             to_y = (app_bounds["y"] + app_bounds["height"] / 2) * scale
-            args = {"scope": "desktop", "from_x": from_x, "from_y": from_y,
-                    "to_x": to_x, "to_y": to_y, "duration_ms": 1200}
-            try:
-                driver.cua.call("drag", {**args, "delivery_mode": "background"},
-                                f"从 Finder 拖入（{note}）")
-            except DriverError:
-                driver.cua.call("drag", {**args, "delivery_mode": "foreground"},
-                                f"从 Finder 拖入（前台重试，{note}）")
+            driver.cua.call("drag", {
+                "scope": "desktop", "from_x": from_x, "from_y": from_y,
+                "to_x": to_x, "to_y": to_y, "duration_ms": 1200,
+                "delivery_mode": mode,
+            }, f"从 Finder 拖入（{note}）")
             write_json(evidence / f"drag-{note}.json", {
                 "token": token, "finder": finder_bounds, "app": app_bounds,
                 "scale": scale, "from": [from_x, from_y], "to": [to_x, to_y],
+                "delivery_mode": mode,
             })
             time.sleep(1.2)
 
-        drag_once("first")
-        labels = driver.wait_tab_contains(main_id, target.name, 1)
+        def wait_label(needle, count, timeout):
+            """等待标签数达到 count 且 needle 恰好出现一次；超时返回 None。"""
+            deadline = now() + timeout
+            seen = []
+            while now() < deadline:
+                seen = driver.read_tabs(main_id, f"等待标签 {needle}")
+                if (len(seen) == count
+                        and sum(needle in label for label in seen) == 1):
+                    return seen
+                time.sleep(0.3)
+            return None
+
+        def selected_tab():
+            state = driver.elements(main_id, "读取活动标签")
+            for element in state.get("elements") or []:
+                if (element.get("role") == "AXRadioButton"
+                        and " — " in (element.get("label") or "")
+                        and element.get("selected")):
+                    return element.get("label")
+            return None
+
+        # 桌面拖放的落点在本应用窗口上，工具判定为「后台应用之上的桌面
+        # 坐标」，后台投递会被拒绝；只有前台通道可用。落点是否真的产生
+        # 打开效果，仍以标签与活动标签为准，不以工具回执为准。
+        drag_once("first", target.name)
+        labels = wait_label(target.name, 1, 8.0)
+        if labels is None:
+            raise DriverError(f"拖入后未出现目标标签：{driver.read_tabs(main_id, '拖入检查')!r}")
         record("drag_file_opens_current_window",
                len(driver.doc_windows()) == 1 and len(labels) == 1,
                f"窗口 {driver.titles()}，标签 {labels}")
-        drag_once("second")
-        labels_after = driver.wait_tabs(main_id, 1)
-        record("drag_same_identity_does_not_duplicate",
-               len(driver.doc_windows()) == 1 and len(labels_after) == 1,
-               f"窗口 {driver.titles()}，标签 {labels_after}")
+
+        drag_once("second-file", other.name, mode="foreground")
+        labels_two = driver.wait_tab_contains(main_id, other.name, 2)
+        record("drag_second_file_opens_second_tab",
+               len(driver.doc_windows()) == 1 and len(labels_two) == 2,
+               f"窗口 {driver.titles()}，标签 {labels_two}")
+
+        # 先让目标标签失去选中，再拖入同一身份：去重本身不改变标签集合，
+        # 只有活动标签回到目标标签才能证明这次投放确实到达。
+        state = driver.elements(main_id, "读取标签选中态")
+        other_tab = next(
+            (element for element in state.get("elements") or []
+             if element.get("role") == "AXRadioButton"
+             and other.name in (element.get("label") or "")), None)
+        if other_tab is None or not other_tab.get("element_token"):
+            raise DriverError("没有第二标签的可点击元素")
+        driver.click_token(main_id, other_tab["element_token"], "选中第二标签")
+        deadline = now() + 6.0
+        while now() < deadline and other.name not in (selected_tab() or ""):
+            time.sleep(0.3)
+        if other.name not in (selected_tab() or ""):
+            raise DriverError("点击后第二标签未成为活动标签")
+        drag_once("same-identity", target.name, mode="foreground")
+        deadline = now() + 8.0
+        while now() < deadline and target.name not in (selected_tab() or ""):
+            time.sleep(0.3)
+        labels_after = driver.read_tabs(main_id, "重复拖入后标签")
+        record("drag_same_identity_focuses_without_duplicate",
+               len(driver.doc_windows()) == 1
+               and len(labels_after) == 2
+               and sum(target.name in label for label in labels_after) == 1
+               and target.name in (selected_tab() or ""),
+               f"窗口 {driver.titles()}，标签 {labels_after}，"
+               f"活动标签 {selected_tab()!r}")
         write_json(evidence / "drag.json", {
             "fixture": display_path(folder),
             "target": display_path(target),
+            "other": display_path(other),
             "windows": driver.titles(),
             "tabs": labels_after,
+            "selected_tab": selected_tab(),
         })
     finally:
         app.dispose()
@@ -758,7 +897,11 @@ def main(argv=None):
 
     evidence = output_directory(CHECK_NAME, args.output_dir)
     os.environ[SOCKET_ENV] = real_cua_socket()
-    base = Path(tempfile.mkdtemp(prefix="aline-m5-routing-", dir="/tmp"))
+    # 隔离 HOME 必须用解析后的真实路径：主题安装根逐级 O_NOFOLLOW 打开，
+    # /tmp → private/tmp 的符号链接会让主题扫描失败，晚到的「无法刷新主题。」
+    # 覆盖本场景要验证的打开拒绝提示（同 5.4 驱动裁决）。前缀相应缩短，
+    # 解析出 private 后实例套接字仍低于 100 字节上限。
+    base = Path(tempfile.mkdtemp(prefix="aline-m5r-", dir="/tmp")).resolve()
     needs_ocr = any(name in selected for name in (BAD_INPUTS, MENU, SYSTEM_URL, DRAG))
     if needs_ocr:
         (base / "bin").mkdir()
