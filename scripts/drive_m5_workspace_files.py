@@ -62,6 +62,8 @@ DIALOG_TIMEOUT = 12.0
 
 FOLDER_MENU = ["新建文件", "新建文件夹", "复制文件夹路径", "在文件资源管理器中显示"]
 FILE_MENU = ["复制（副本）", "复制文件路径", "复制绝对路径", "在文件资源管理器中显示"]
+# 条目菜单在 5.3 的四项之后追加 6.x 的重命名/移动/回收站；根空白区不追加。
+ENTRY_EXTRA_MENU = ["重命名", "移动到…", "移到回收站"]
 
 
 def now():
@@ -120,32 +122,25 @@ def close_finder_window(name):
 class Driver(SidebarDriver):
     """在侧栏驱动之上增加右键菜单、命名弹窗与文件检查能力。"""
 
-    def __init__(self, evidence, ocr, clicker, wheel):
-        super().__init__(evidence, ocr, clicker, wheel)
-        self.scale = None
-
     # ------------------------------------------------------------ 坐标与输入
 
-    def window_scale(self):
-        if self.scale is None:
-            desktop = self.cua.json("get_desktop_state", {
-                "screenshot_out_file": str(self.evidence / "desktop-scale.png"),
-                "max_image_dimension": 200,
-            }, "读取屏幕缩放")
-            self.scale = desktop.get("scale_factor") or 2.0
-        return self.scale
-
     def right_click(self, window_id, screen_x, screen_y, note):
-        """按全局点换算成窗口局部截图像素后发送真实右键。"""
+        """按全局点换算成窗口局部截图像素后发送真实右键。
+
+        cua-driver 的像素坐标是窗口截图像素（可能被 max_image_dimension
+        缩小），不是 Retina backing scale；比例取截图宽 ÷ 窗口点宽。
+        """
         window = self.window_by_id(window_id)
         bounds = window["bounds"]
-        scale = self.window_scale()
         self.cua.call("get_window_state", {
             "pid": self.pid, "window_id": window_id, "session": SESSION,
             "include_accessibility_tree": False,
             "include_screenshot": True,
             "screenshot_out_file": str(self.evidence / "before-right-click.png"),
         }, "右键前建立截图上下文")
+        from PIL import Image
+        with Image.open(self.evidence / "before-right-click.png") as image:
+            scale = image.width / float(bounds["width"])
         self.focus_window(window_id)
         self.cua.call("click", {
             "pid": self.pid, "window_id": window_id, "session": SESSION,
@@ -462,7 +457,8 @@ def main():
         driver.close_menu(main_id, "关闭文件夹菜单")
         write_json(evidence / "folder-menu.json", folder_labels)
         record("folder_menu_actions_and_order",
-               folder_labels == FOLDER_MENU and len(driver.menu_items(state)) == 4,
+               folder_labels == FOLDER_MENU + ENTRY_EXTRA_MENU
+               and len(driver.menu_items(state)) == len(FOLDER_MENU) + len(ENTRY_EXTRA_MENU),
                "菜单：" + json.dumps(folder_labels, ensure_ascii=False))
 
         # 2. 文件菜单：notes.md 的复制副本与路径命令。
@@ -472,7 +468,8 @@ def main():
         driver.close_menu(main_id, "关闭文件菜单")
         write_json(evidence / "file-menu.json", file_labels)
         record("file_menu_actions_and_order",
-               file_labels == FILE_MENU and len(driver.menu_items(state)) == 4,
+               file_labels == FILE_MENU + ENTRY_EXTRA_MENU
+               and len(driver.menu_items(state)) == len(FILE_MENU) + len(ENTRY_EXTRA_MENU),
                "菜单：" + json.dumps(file_labels, ensure_ascii=False))
 
         # 3. 根空白区菜单与文件夹菜单一致；落点在全部树行之下、底部按钮之上。

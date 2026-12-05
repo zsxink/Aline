@@ -8692,6 +8692,11 @@ impl Render for NativeDocumentWindow {
                 if this.dismiss_tab_list(window, cx) {
                     return;
                 }
+                if this.dismiss_sidebar_menu(window, cx)
+                    || this.dismiss_sidebar_name_dialog(window, cx)
+                {
+                    return;
+                }
                 if this.dismiss_pdf_margins(window, cx)
                     || this.dismiss_formula_color(window, cx)
                     || this.cancel_code_language_menu(window, cx)

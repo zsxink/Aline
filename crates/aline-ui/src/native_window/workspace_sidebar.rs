@@ -1486,7 +1486,11 @@ impl NativeDocumentWindow {
     }
 
     /// 收起文件树菜单；返回是否确有菜单被关闭。
-    fn dismiss_sidebar_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn dismiss_sidebar_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(menu) = self.sidebar.menu.take() else {
             return false;
         };
@@ -1838,7 +1842,11 @@ impl NativeDocumentWindow {
     }
 
     /// 关闭新建弹窗；返回是否确有弹窗被关闭。
-    fn dismiss_sidebar_name_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn dismiss_sidebar_name_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(dialog) = self.sidebar.name_dialog.take() else {
             return false;
         };
