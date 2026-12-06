@@ -7,10 +7,11 @@ use aline_app_core::{
     SettingsField, SettingsIssue, ThemeFamily, Translator,
 };
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Role, ScrollHandle, SharedString,
-    Stateful, Subscription, Window, auto, div, prelude::*, px, rgb, rgba,
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Pixels, Role, ScrollHandle,
+    SharedString, Stateful, Subscription, Window, auto, div, prelude::*, px, rgb, rgba,
 };
 
+use super::focus_geometry::{focused_geometry, report_focus_geometry};
 use super::geometry::TOOLBAR_HEIGHT;
 use super::settings_store::SettingsStoreError;
 use super::text_field::{ChromeColors, TextField, TextFieldEvent};
@@ -192,6 +193,7 @@ pub(super) fn label(translator: &Translator, key: &str) -> SharedString {
 
 struct SettingsPage {
     focus: FocusHandle,
+    navigation: ScrollHandle,
     sections: ScrollHandle,
     active_section: PreferenceSection,
     image_directory: Entity<TextField>,
@@ -418,6 +420,7 @@ impl NativeDocumentWindow {
         );
         self.preferences.page = Some(SettingsPage {
             focus,
+            navigation: ScrollHandle::new(),
             sections: ScrollHandle::new(),
             active_section: PreferenceSection::General,
             image_directory,
@@ -466,6 +469,43 @@ impl NativeDocumentWindow {
         .into_any_element()
     }
 
+    fn reveal_preferences_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = &mut self.preferences.page else {
+            return;
+        };
+        let Some(geometry) = focused_geometry(window, cx) else {
+            return;
+        };
+        for scroll in [&page.navigation, &page.sections] {
+            let viewport = scroll.bounds();
+            // 纵向滚动只裁剪纵轴；控件横向落点区分拥有同一纵向裁剪区的两列。
+            let clip = geometry.clip.intersect(&viewport);
+            if clip.top() != geometry.clip.top()
+                || clip.bottom() != geometry.clip.bottom()
+                || clip.size.height <= px(0.)
+                || geometry.control.left() >= viewport.right()
+                || geometry.control.right() <= viewport.left()
+            {
+                continue;
+            }
+            // 探测框位于控件内部，留出焦点描边避免刚好被视口边缘裁掉。
+            let margin = px(2.).min(clip.size.height / 4.);
+            let inset = Bounds::from_corners(
+                gpui::point(clip.left(), clip.top() + margin),
+                gpui::point(clip.right(), clip.bottom() - margin),
+            );
+            let mut offset = scroll.offset();
+            let next =
+                reveal_focus_offset(offset.y, scroll.max_offset().y, geometry.control, inset);
+            if next != offset.y {
+                offset.y = next;
+                scroll.set_offset(offset);
+                cx.notify();
+            }
+            break;
+        }
+    }
+
     pub(super) fn render_preferences(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(preview) = self.render_theme_preview(cx) {
             return preview;
@@ -509,8 +549,14 @@ impl NativeDocumentWindow {
                     this.close_preferences(window, cx);
                 }
             }))
-            .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
-            .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
+            .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
+                window.focus_next(cx);
+                this.reveal_preferences_focus(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
+                window.focus_prev(cx);
+                this.reveal_preferences_focus(window, cx);
+            }))
             .child(
                 shell::toolbar_row(&self.appearance)
                     .h(auto())
@@ -574,6 +620,7 @@ impl NativeDocumentWindow {
                             .gap_1()
                             .id("settings-navigation")
                             .overflow_y_scroll()
+                            .track_scroll(&page.navigation)
                             .children(sections.iter().copied().enumerate().flat_map(
                                 |(index, section)| {
                                     let group = match index {
@@ -1665,6 +1712,23 @@ pub(super) fn action_choices(theme: &NativeTheme, items: Vec<gpui::MenuItem>) ->
         .into_any_element()
 }
 
+/// 外框与裁剪区同为窗口绘制坐标。只补足被裁掉的垂直距离。
+fn reveal_focus_offset(
+    offset: Pixels,
+    max: Pixels,
+    control: Bounds<Pixels>,
+    clip: Bounds<Pixels>,
+) -> Pixels {
+    let delta = if control.size.height > clip.size.height || control.top() < clip.top() {
+        clip.top() - control.top()
+    } else if control.bottom() > clip.bottom() {
+        clip.bottom() - control.bottom()
+    } else {
+        return offset;
+    };
+    (offset + delta).clamp(-max, px(0.))
+}
+
 pub(super) fn settings_button(
     theme: &NativeTheme,
     id: &'static str,
@@ -1678,7 +1742,7 @@ pub(super) fn settings_button(
     let accent = theme.chrome("accent", tokens::ACCENT);
     let accent_soft = (accent << 8) | 0x1A;
     let hover = (text << 8) | 0x0D;
-    div()
+    report_focus_geometry(div())
         .id(id)
         .focusable()
         .tab_stop(true)
@@ -1730,6 +1794,21 @@ mod tests {
         DeferredChoice, DeferredChoices, Preferences, SettingsSettle, SettingsStoreError,
         settings_failure_key,
     };
+
+    #[test]
+    fn tab_focus_scrolls_only_enough_to_reveal_the_control() {
+        use gpui::{Bounds, point, px, size};
+
+        let bounds = |top, height| Bounds::new(point(px(0.), px(top)), size(px(100.), px(height)));
+        let clip = bounds(100., 300.);
+        let offset = |control| super::reveal_focus_offset(px(-200.), px(500.), control, clip);
+        assert_eq!(offset(bounds(250., 30.)), px(-200.));
+        assert_eq!(offset(bounds(85., 30.)), px(-185.));
+        assert_eq!(offset(bounds(395., 30.)), px(-225.));
+        assert_eq!(offset(bounds(-200., 30.)), px(0.));
+        assert_eq!(offset(bounds(800., 30.)), px(-500.));
+        assert_eq!(offset(bounds(100., 500.)), px(-200.));
+    }
 
     fn preferences(generation: u64, startup_issues: Vec<SettingsIssue>) -> Preferences {
         Preferences::new(

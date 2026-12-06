@@ -12,6 +12,7 @@ use gpui::{
     size,
 };
 
+use super::focus_geometry::report_focus_geometry;
 use super::{Copy, Cut, Paste, PastePlain, Redo, SelectAll, Undo, tokens};
 
 /// 单个字段的字节上限；预填与输入共用，避免弹窗塞入超长选区。
@@ -300,7 +301,7 @@ impl Render for TextField {
         let entity = cx.entity();
         let focused = self.focus.is_focused(window);
         let colors = self.colors;
-        div()
+        report_focus_geometry(div())
             .id(self.id)
             .key_context("M2Editor")
             .role(Role::TextInput)
