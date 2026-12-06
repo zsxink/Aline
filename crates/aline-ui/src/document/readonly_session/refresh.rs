@@ -342,13 +342,21 @@ mod tests {
         let mut session = open("a\nb", ParseBudget::m0())?;
         let doc = session.document_mut().ok_or("missing document")?;
         doc.switch_mode(EditorMode::Source)?;
+        let late = session.begin_parse_refresh()?.run();
+        let doc = session.document_mut().ok_or("missing document")?;
         let identity = doc.input_identity()?;
         doc.core.type_selection(&identity, "汉\n🙂\n", 1)?;
         assert!(!doc.is_parse_current());
         assert_eq!(doc.core.history_node_count(), 0);
+        let selection = doc.core.current_selection();
+        let version = doc.core.version();
 
         let draft_job = session.begin_parse_refresh()?;
         let draft_snapshot = draft_job.identity().snapshot_id().clone();
+        assert!(matches!(
+            session.accept_parse_refresh(late),
+            ParseRefreshDisposition::Stale
+        ));
         assert!(matches!(
             session.accept_parse_refresh(draft_job.run()),
             ParseRefreshDisposition::Applied
@@ -357,6 +365,10 @@ mod tests {
 
         let doc = session.document_mut().ok_or("missing document")?;
         assert_eq!(doc.parsed().snapshot().id(), &draft_snapshot);
+        assert_eq!(doc.core.current_selection(), selection);
+        assert_eq!(doc.core.version(), version);
+        assert_eq!(doc.core.open_block_draft(), Some("汉\n🙂\n"));
+        assert_eq!(doc.core.history_node_count(), 0);
         doc.core.commit_open_block(2)?;
         assert!(!doc.is_parse_current());
         refresh(&mut session)?;

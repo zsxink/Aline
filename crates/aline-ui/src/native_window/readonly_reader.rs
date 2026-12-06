@@ -1131,6 +1131,34 @@ impl ReaderSurface {
             .ok()
     }
 
+    /// 在同一旧快照的列表中揭示暂存的源码输入行，拒绝重排后不再匹配的行。
+    pub(super) fn reveal_source_input_row(
+        &self,
+        document: &ReadonlyDocument,
+        expected: &SrcRange,
+    ) -> Result<(), LayoutError> {
+        let parsed = document.parsed();
+        parsed
+            .snapshot()
+            .validate_range(expected)
+            .map_err(|_| LayoutError::StaleInput)?;
+        let source = parsed
+            .snapshot()
+            .src_offset(expected.byte_range().start)
+            .map_err(|_| LayoutError::InvalidRange)?;
+        let anchor = SourceAnchor::new(parsed, source, Affinity::After, 0.0)?;
+        let row = self.index.row_for_anchor(parsed, self.mode, &anchor)?;
+        if self.index.source_range(parsed, self.mode, row)? != *expected {
+            return Err(LayoutError::StaleInput);
+        }
+        self.cancel_restore();
+        self.list.scroll_to(ListOffset {
+            item_ix: row,
+            offset_in_item: px(0.0),
+        });
+        Ok(())
+    }
+
     /// 只在当前输入投影就绪后，用输入区替换容器的所有阅读行。
     pub(super) fn prepare_container_input(
         &mut self,

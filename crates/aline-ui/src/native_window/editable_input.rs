@@ -2,7 +2,8 @@
 //!
 //! 所有者：DocCore 拥有文本、组合候选、选区与历史；窗口协调器
 //! `NativeDocumentWindow` 拥有 `InputScheduler` 的在途/等待队列、后台任务与
-//! `composing_input_frame`；`InputView` 只持有可重建的局部投影和布局。
+//! `composing_input_frame`；`InputView` 只持有可重建的局部投影和布局。切换标签
+//! 时仅暂存仍依赖旧阅读行的源码输入站点，每个标签最多一个，不保留帧或处理器。
 //!
 //! 生命周期：按键先在主线程经 `InputView::step` 做同步决策——组内输入与选区移动
 //! 直接应用，独立删除、组合确认、900ms 边界封口与 Escape 只冻结 `NativeInputJob`；
@@ -410,7 +411,61 @@ pub(super) struct SourceInputSite {
     site: InputSite,
 }
 
+/// 暂存旧阅读行上的源码输入位置。DocCore 继续独占草稿、选区和历史。
+pub(super) struct SuspendedSourceInput {
+    binding: SourceInputSite,
+    selection: SelectionSpec,
+}
+
+impl SuspendedSourceInput {
+    /// 只在旧解析确实仍承载同一源码输入时暂存派生绑定。
+    pub(super) fn suspend(binding: SourceInputSite, document: &ReadonlyDocument) -> Option<Self> {
+        binding.matches_stale_source(document).then(|| Self {
+            binding,
+            selection: document.core().current_selection(),
+        })
+    }
+
+    /// 重新校验文档、旧阅读行、当前草稿和方向选区；只允许派生请求编号前进。
+    pub(super) fn resume(self, document: &mut ReadonlyDocument) -> Option<SourceInputSite> {
+        if !self.binding.matches_stale_source(document)
+            || self.selection != document.core().current_selection()
+        {
+            return None;
+        }
+        let (identity, current) = InputView::current(document)?;
+        let prior = self.binding.identity;
+        if prior.snapshot_id() != current.snapshot_id()
+            || prior.request_id().value() > identity.request_id().value()
+        {
+            return None;
+        }
+        let site = self.binding.site;
+        // 原绑定没有保存平台回调；对最新身份重新走同一局部投影校验。
+        let view = InputView::from_snapshot(site, identity, &current)?;
+        Some(SourceInputSite {
+            identity: view.identity,
+            site: view.site,
+        })
+    }
+}
+
 impl SourceInputSite {
+    pub(super) fn document_id(&self) -> &DocumentId {
+        self.identity.document_id()
+    }
+
+    fn matches_stale_source(&self, document: &ReadonlyDocument) -> bool {
+        let core = document.core();
+        document.is_editable()
+            && !document.is_parse_current()
+            && self.site.mode == EditorMode::Source
+            && core.mode() == EditorMode::Source
+            && core.composition().is_none()
+            && input_geometry_owner_matches(&self.identity, document)
+            && self.site.reader_row.snapshot_id() == document.parsed().snapshot().id()
+    }
+
     pub(super) fn for_table(
         parsed: &aline_markdown::Parsed,
         current: &CurrentSnapshot,
@@ -1025,7 +1080,7 @@ enum InputRecovery {
     Proceed,
     /// 显式命令类意图：按最新状态重建帧后继续按序应用。
     Rebind,
-    /// 携带平台坐标的意图：不得换投影解释，静默拒收并保留上下文。
+    /// 旧文档的回调或不能用于当前投影的平台坐标，静默拒收并保留上下文。
     Reject,
 }
 
@@ -1371,7 +1426,7 @@ impl ScheduledInput {
             return true;
         };
         let Some(view) = frame
-            .and_then(|frame| frame.0.try_borrow().ok())
+            .and_then(|frame| frame.active.try_borrow().ok())
             .and_then(|active| active.as_ref().cloned())
         else {
             return false;
@@ -1625,7 +1680,11 @@ struct InputGeometry {
 }
 
 #[derive(Clone)]
-pub(super) struct InputFrame(Rc<RefCell<Option<InputView>>>);
+pub(super) struct InputFrame {
+    // 即使派生投影失效或已清除，迟到的平台回调仍属于注册它的文档。
+    owner: DocumentId,
+    active: Rc<RefCell<Option<InputView>>>,
+}
 
 /// 输入行与阅读行共享的实际文本几何；只读投影和布局来自同一次 render。
 /// 窗口弱引用只用于复验身份，不保活文档，也不拥有第二个滚动状态。
@@ -1674,15 +1733,47 @@ impl InputRowLayout {
 }
 
 impl InputFrame {
+    fn new(view: InputView) -> Self {
+        Self {
+            owner: view.identity.document_id().clone(),
+            active: Rc::new(RefCell::new(Some(view))),
+        }
+    }
+
+    fn recovery_for(&self, document: &mut ReadonlyDocument, intent: &InputIntent) -> InputRecovery {
+        if &self.owner != document.core().document_id() {
+            return InputRecovery::Reject;
+        }
+        let composing = document.core().composition().is_some();
+        input_recovery(self.accepts(document), composing, intent)
+    }
+
+    /// 旧平台帧不得发布或清除另一文档的正文输入站点。
+    fn rebind_source_site(
+        &self,
+        document: &mut ReadonlyDocument,
+        source_input_site: &mut Option<SourceInputSite>,
+    ) -> bool {
+        if &self.owner != document.core().document_id() {
+            return false;
+        }
+        let rebound = self.rebind(document);
+        *source_input_site = self.source_site();
+        rebound
+    }
+
     /// 在最新快照上重建帧内局部投影；没有可重建站点或站点失效时清空该帧。
     ///
     /// 显式命令不经过调度：在途 job 因命令过期后，重试与同步退化取帧前都依赖
     /// 本方法把旧投影换到当前身份与选区，而不是直接判为不可消费。
     fn rebind(&self, document: &mut ReadonlyDocument) -> bool {
-        let Ok(mut active) = self.0.try_borrow_mut() else {
+        let Ok(mut active) = self.active.try_borrow_mut() else {
             return false;
         };
         let view = active.take().and_then(|previous| {
+            if previous.identity.document_id() != document.core().document_id() {
+                return None;
+            }
             let site = previous.site.rebound(document)?;
             InputView::new(document, site)
         });
@@ -1692,18 +1783,18 @@ impl InputFrame {
 
     /// 清空帧内视图；之后只能由重新渲染或显式重建恢复。
     pub(super) fn clear(&self) {
-        if let Ok(mut active) = self.0.try_borrow_mut() {
+        if let Ok(mut active) = self.active.try_borrow_mut() {
             *active = None;
         }
     }
 
     pub(super) fn is_same(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        Rc::ptr_eq(&self.active, &other.active)
     }
 
     /// 当前 Source 绑定；供列表延迟重建与输入行命中复用。
     pub(super) fn source_site(&self) -> Option<SourceInputSite> {
-        let active = self.0.try_borrow().ok()?;
+        let active = self.active.try_borrow().ok()?;
         let view = active.as_ref()?;
         (view.site.mode == EditorMode::Source || view.site.cell.is_some() || view.site.blank).then(
             || SourceInputSite {
@@ -1715,7 +1806,7 @@ impl InputFrame {
 
     /// 帧内视图是否仍能消费当前文档状态；显式命令推进版本或移动选区后为 false。
     fn accepts(&self, document: &mut ReadonlyDocument) -> bool {
-        let Ok(active) = self.0.try_borrow() else {
+        let Ok(active) = self.active.try_borrow() else {
             return false;
         };
         let Some(view) = active.as_ref() else {
@@ -1759,7 +1850,7 @@ impl DocumentInput {
         if !self.focus.is_focused(window) {
             return None;
         }
-        let active = self.view.0.try_borrow().ok()?;
+        let active = self.view.active.try_borrow().ok()?;
         let view = active.as_ref()?;
         self.host
             .update(cx, |host, _| {
@@ -1852,12 +1943,14 @@ impl NativeDocumentWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let composing = self
+        let Some(document) = self
             .state
-            .session()
-            .and_then(|session| session.document())
-            .is_some_and(|document| document.core().composition().is_some());
-        match input_recovery(self.frame_accepts(frame), composing, &intent) {
+            .session_mut()
+            .and_then(|session| session.document_mut())
+        else {
+            return false;
+        };
+        match frame.recovery_for(document, &intent) {
             InputRecovery::Proceed => {}
             // 平台坐标只对其注册帧有效；命令推进版本后必须拒收。
             InputRecovery::Reject => return false,
@@ -1878,7 +1971,7 @@ impl NativeDocumentWindow {
         }
         let now_millis = self.input_millis();
         let (document, input) = {
-            let Ok(active) = frame.0.try_borrow() else {
+            let Ok(active) = frame.active.try_borrow() else {
                 return false;
             };
             let Some(view) = active.as_ref() else {
@@ -1913,7 +2006,7 @@ impl NativeDocumentWindow {
             return self.execute_escape(input, window, cx);
         }
         let step = {
-            let Ok(active) = frame.0.try_borrow() else {
+            let Ok(active) = frame.active.try_borrow() else {
                 return InputExecution::Inactive;
             };
             let Some(view) = active.as_ref() else {
@@ -2224,19 +2317,10 @@ impl NativeDocumentWindow {
 
     /// 在最新快照上重建局部投影；失败时清空该帧（视图已失效）。
     fn rebind_frame(&mut self, frame: &InputFrame) -> bool {
-        let rebound = match self
-            .state
+        self.state
             .session_mut()
             .and_then(|session| session.document_mut())
-        {
-            Some(document) => frame.rebind(document),
-            None => {
-                frame.clear();
-                false
-            }
-        };
-        self.source_input_site = frame.source_site();
-        rebound
+            .is_some_and(|document| frame.rebind_source_site(document, &mut self.source_input_site))
     }
 
     /// 帧内视图是否仍能消费当前文档状态；显式命令推进版本或移动选区后为 false。
@@ -2262,7 +2346,7 @@ impl NativeDocumentWindow {
             .session_mut()
             .and_then(|session| session.document_mut())?;
         let view = InputView::new(document, site)?;
-        let frame = InputFrame(Rc::new(RefCell::new(Some(view))));
+        let frame = InputFrame::new(view);
         self.input_frame = Some(frame.clone());
         Some(frame)
     }
@@ -2409,7 +2493,7 @@ impl NativeDocumentWindow {
                 },
             };
             let changed = {
-                let Ok(active) = frame.0.try_borrow() else {
+                let Ok(active) = frame.active.try_borrow() else {
                     break 'replay false;
                 };
                 let Some(view) = active.as_ref() else {
@@ -2488,12 +2572,12 @@ impl NativeDocumentWindow {
         cx.notify();
     }
 
-    /// 关闭或替换文档时清除全部未完成输入；在途结果由文档身份校验拦截。
+    /// 正文换页时清除未完成输入；仍在后台的原文档只能保留受检的派生站点。
     pub(super) fn clear_input_state(&mut self) {
+        self.suspend_source_input();
         self.input_scheduler.clear();
         self.input_task = None;
         self.input_frame = None;
-        self.source_input_site = None;
         self.visual_input_restore = None;
         self.composing_input_frame = None;
     }
@@ -2907,7 +2991,7 @@ fn render_presentation(
     let click_coordinates = view.coordinates.clone();
     let projection = view.coordinates.projection_id().clone();
     let table_cell = view.site.cell.is_some();
-    let frame = InputFrame(Rc::new(RefCell::new(Some(view))));
+    let frame = InputFrame::new(view);
     let handler_frame = frame.clone();
     let menu_frame = frame.clone();
     let menu_host = host.clone();

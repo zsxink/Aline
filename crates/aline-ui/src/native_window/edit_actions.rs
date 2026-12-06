@@ -1,6 +1,6 @@
 //! 原生编辑动作和剪贴板入口。文档核心负责语义与历史，窗口负责平台副作用及派生视图。
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use aline_buffer::{BufferError, SelectionSpec, SrcOffset, SrcRange, SrcSelection, TextBudget};
 use aline_markdown::Parsed;
@@ -21,6 +21,21 @@ use crate::{
 };
 
 const MAX_READER_ROWS: usize = 1_000_000;
+
+/// 只在 debug 取证中延迟切回源码的后台解析。
+#[cfg(debug_assertions)]
+fn source_resume_delay() -> Option<Duration> {
+    let millis = std::env::var("ALINE_M5_SOURCE_RESUME_DELAY_MS")
+        .ok()?
+        .parse::<u64>()
+        .ok()?;
+    (millis > 0).then(|| Duration::from_millis(millis.min(30_000)))
+}
+
+#[cfg(not(debug_assertions))]
+fn source_resume_delay() -> Option<Duration> {
+    None
+}
 
 /// 切回 Visual 后的一次输入恢复请求；只保留身份与源选区，不持有第二份文本。
 /// 当前解析尚未就绪时沿用既有刷新链，任何输入、选区或目标变化都会作废请求。
@@ -382,16 +397,42 @@ impl NativeDocumentWindow {
     }
 
     pub(super) fn refresh_after_edit(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.refresh_document(window, cx, None);
+    }
+
+    pub(super) fn refresh_after_source_resume(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.refresh_document(window, cx, source_resume_delay());
+    }
+
+    fn refresh_document(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        delay: Option<Duration>,
+    ) {
         self.invalidate_statistics();
         match self.state.queue_refresh() {
-            Ok(Some(job)) => self.start_refresh(job, window, cx),
+            Ok(Some(job)) => self.start_refresh(job, window, cx, delay),
             Ok(None) => {}
             Err(_) => self.state.feedback = Some("document.refresh_failed"),
         }
     }
 
-    fn start_refresh(&mut self, job: ParseRefreshJob, window: &Window, cx: &mut Context<Self>) {
-        let work = cx.background_executor().spawn(async move { job.run() });
+    fn start_refresh(
+        &mut self,
+        job: ParseRefreshJob,
+        window: &Window,
+        cx: &mut Context<Self>,
+        delay: Option<Duration>,
+    ) {
+        let executor = cx.background_executor();
+        let timer = delay.map(|delay| executor.timer(delay));
+        let work = executor.spawn(async move {
+            if let Some(timer) = timer {
+                timer.await;
+            }
+            job.run()
+        });
         self.parse_task = Some(cx.spawn_in(window, async move |weak, cx| {
             let completion = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
@@ -419,9 +460,22 @@ impl NativeDocumentWindow {
                             generation,
                         ))
                     });
+                #[cfg(debug_assertions)]
+                if delay.is_some() {
+                    eprintln!("m5-source-resume-parse published={}", prepared.is_some());
+                }
                 this.parse_task = None;
                 if let Some((reader, generation)) = prepared {
                     this.restore_visual_input();
+                    if this.state.feedback == Some("document.source_input_waiting") {
+                        this.state.feedback = None;
+                        if !this.preferences.is_open()
+                            && this.find_panel.is_none()
+                            && !this.state.close_flow_active()
+                        {
+                            this.focus.focus(window, cx);
+                        }
+                    }
                     if let Some(document) =
                         this.state.session().and_then(|session| session.document())
                         && let Err(error) = reader
@@ -436,7 +490,7 @@ impl NativeDocumentWindow {
                     this.refresh_statistics(window, cx);
                 }
                 if let Some(job) = next {
-                    this.start_refresh(job, window, cx);
+                    this.start_refresh(job, window, cx, None);
                 }
                 cx.notify();
             });

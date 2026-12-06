@@ -16,6 +16,7 @@ mod document_export;
 mod edit_actions;
 mod editable_input;
 mod find_panel;
+mod focus_geometry;
 mod font_invalidate;
 mod formula_settings;
 mod geometry;
@@ -3336,6 +3337,7 @@ impl NativeWindowCopy {
             "document.composition_pending",
             "document.tab_busy",
             "document.refresh_failed",
+            "document.source_input_waiting",
             "document.save_saved",
             "document.save_failed",
             "document.save_conflict",
@@ -4006,6 +4008,8 @@ struct NativeDocumentWindow {
     loaded_name: Option<SharedString>,
     reader: Option<ReaderSurface>,
     source_input_site: Option<editable_input::SourceInputSite>,
+    /// 各后台源码标签暂存的最小输入站点；无平台帧、文本或排队键入。
+    suspended_source_inputs: Vec<(TabId, editable_input::SuspendedSourceInput)>,
     visual_input_restore: Option<edit_actions::VisualInputRestore>,
     protected_source_location: Option<edit_actions::ProtectedSourceLocation>,
     format_preview: Option<markdown_commands::FormatPreview>,
@@ -4181,6 +4185,7 @@ impl NativeDocumentWindow {
             loaded_name: None,
             reader: None,
             source_input_site: None,
+            suspended_source_inputs: Vec::new(),
             visual_input_restore: None,
             protected_source_location: None,
             format_preview: None,
@@ -4889,8 +4894,28 @@ impl NativeDocumentWindow {
                 if untitled {
                     self.focus.focus(window, cx);
                 }
+                let stale_source = self
+                    .state
+                    .session()
+                    .and_then(ReadonlySession::document)
+                    .is_some_and(|document| {
+                        document.is_editable()
+                            && document.core().mode() == EditorMode::Source
+                            && !document.is_parse_current()
+                    });
                 self.refresh_find(cx);
-                self.refresh_statistics(window, cx);
+                if stale_source {
+                    // 先登记当前草稿的解析，再按新请求代次重绑旧阅读行上的输入。
+                    // 等待后台解析时，仍由现有正文输入处理器接收用户输入。
+                    self.refresh_after_source_resume(window, cx);
+                    let resumed = self.resume_source_input();
+                    if !resumed && self.state.feedback.is_none() {
+                        self.state.feedback = Some("document.source_input_waiting");
+                    }
+                } else {
+                    self.discard_active_suspended_source_input();
+                    self.refresh_statistics(window, cx);
+                }
             }
             Some(Err(error)) => {
                 // 布局失败保留会话；提示错误而不是伪造空文档。
@@ -4907,9 +4932,69 @@ impl NativeDocumentWindow {
                 self.refresh_find(cx);
             }
         }
-        self.focus.focus(window, cx);
+        if self.state.feedback != Some("document.source_input_waiting") {
+            self.focus.focus(window, cx);
+        }
         self.update_menu(cx);
         cx.notify();
+    }
+
+    fn suspend_source_input(&mut self) {
+        let Some(binding) = self.source_input_site.take() else {
+            return;
+        };
+        // 调用时活动标签可能已变更，按输入站点原本的文档身份找到原槽。
+        let Some((tab, document)) = self.state.sessions.owners().find_map(|owner| {
+            let document = self.state.session_at(owner)?.document()?;
+            (document.core().document_id() == binding.document_id())
+                .then_some((owner.tab(), document))
+        }) else {
+            return;
+        };
+        self.suspended_source_inputs.retain(|(id, _)| *id != tab);
+        if let Some(site) = editable_input::SuspendedSourceInput::suspend(binding, document) {
+            self.suspended_source_inputs.push((tab, site));
+        }
+    }
+
+    fn take_active_suspended_source_input(
+        &mut self,
+    ) -> Option<editable_input::SuspendedSourceInput> {
+        let tab = self.state.active_tab()?;
+        let index = self
+            .suspended_source_inputs
+            .iter()
+            .position(|(id, _)| *id == tab)?;
+        Some(self.suspended_source_inputs.swap_remove(index).1)
+    }
+
+    fn discard_active_suspended_source_input(&mut self) {
+        self.take_active_suspended_source_input();
+    }
+
+    fn resume_source_input(&mut self) -> bool {
+        let Some(site) = self.take_active_suspended_source_input() else {
+            return false;
+        };
+        let Some(document) = self
+            .state
+            .session_mut()
+            .and_then(ReadonlySession::document_mut)
+        else {
+            return false;
+        };
+        let Some(binding) = site.resume(document) else {
+            return false;
+        };
+        if self.reader.as_ref().is_none_or(|reader| {
+            reader
+                .reveal_source_input_row(document, binding.reader_row())
+                .is_err()
+        }) {
+            return false;
+        }
+        self.source_input_site = Some(binding);
+        true
     }
 
     fn start_read(&mut self, job: ReadonlyOpenJob, window: &Window, cx: &mut Context<Self>) {
@@ -7078,6 +7163,8 @@ impl NativeDocumentWindow {
     /// 取走关闭/替换后待退役的恢复任务与资源清理任务，按序在同一后台链执行。
     fn drain_retired(&mut self, cx: &mut App) {
         let (recoveries, cleanups) = self.state.take_retired();
+        self.suspended_source_inputs
+            .retain(|(tab, _)| self.state.has_tab(*tab));
         self.document_export
             .retire_documents(recoveries, cleanups, cx.background_executor());
     }

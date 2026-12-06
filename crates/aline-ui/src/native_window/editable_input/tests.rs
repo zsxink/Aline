@@ -169,7 +169,7 @@ fn blank_line_input_rebinds_after_commit_before_reader_refresh() -> TestResult {
     let reader_row = selection.range();
     let site = InputSite::for_row(document, reader_row.clone(), None).ok_or("没有空行输入")?;
     let view = InputView::new(document, site).ok_or("没有空行投影")?;
-    let frame = InputFrame(Rc::new(RefCell::new(Some(view.clone()))));
+    let frame = InputFrame::new(view.clone());
     apply(document, &view, InputIntent::Replace(None, "正".to_owned()))?;
     assert!(frame.rebind(document));
     document.edit_core()?.commit_open_block(2)?;
@@ -955,6 +955,183 @@ fn source_rebound_refuses_a_selection_outside_the_logical_line() -> TestResult {
 }
 
 #[test]
+fn resumed_source_accepts_input_before_parse_and_rejects_late_results() -> TestResult {
+    let mut state = session(
+        "abc\nsecond",
+        HistoryBudget::new(8, 4096),
+        EditorMode::Source,
+    )?;
+    let mut other = session(
+        "abc\nsecond",
+        HistoryBudget::new(8, 4096),
+        EditorMode::Source,
+    )?;
+    let doc = state.document_mut().ok_or("没有文档")?;
+    let row = doc.parsed().snapshot().src_range(0..3)?;
+    let site = InputSite::for_row(doc, row.clone(), None).ok_or("缺少初始源码行")?;
+    let input = InputView::new(doc, site).ok_or("缺少初始输入投影")?;
+    apply(doc, &input, InputIntent::Replace(None, "xy".to_owned()))?;
+    doc.edit_core()?.set_selection(SelectionSpec::new(2, 1))?;
+    let direction = doc.core().current_selection();
+    let version = doc.core().version();
+    let history = doc.core().history_node_count();
+    let site = input.site.rebound(doc).ok_or("缺少草稿输入行")?;
+    let binding = SourceInputSite {
+        identity: doc.input_identity()?,
+        site,
+    };
+    assert!(InputSite::for_row(doc, row.clone(), None).is_none());
+    let alien = SuspendedSourceInput::suspend(
+        SourceInputSite {
+            identity: binding.identity.clone(),
+            site: binding.site.clone(),
+        },
+        doc,
+    )
+    .ok_or("缺少用于拒绝外来文档的站点")?;
+    let resumed = SuspendedSourceInput::suspend(binding, doc).ok_or("源码草稿未保留旧阅读行")?;
+    let late = state.begin_parse_refresh()?.run();
+
+    let other_doc = other.document_mut().ok_or("缺少另一个文档")?;
+    assert!(alien.resume(other_doc).is_none());
+    let stale_frame = InputFrame::new(input);
+    assert!(
+        !stale_frame.rebind(other_doc),
+        "旧平台帧不能改绑到新活动文档"
+    );
+    let doc = state.document_mut().ok_or("没有文档")?;
+    let binding = resumed.resume(doc).ok_or("未恢复当前草稿站点")?;
+    assert_eq!(doc.core().current_selection(), direction);
+    assert_eq!(direction, SelectionSpec::new(2, 1));
+    assert_eq!(doc.core().version(), version);
+    assert_eq!(doc.core().history_node_count(), history);
+    assert_eq!(doc.current_snapshot()?.full_text(TEXT)?, "xyabc\nsecond");
+    let site = InputSite::for_row(doc, row, Some(&binding)).ok_or("解析到达前没有输入行")?;
+    let view = InputView::new(doc, site).ok_or("解析到达前没有输入投影")?;
+    apply(doc, &view, InputIntent::Replace(None, "!".to_owned()))?;
+    assert_eq!(doc.current_snapshot()?.full_text(TEXT)?, "x!abc\nsecond");
+    assert!(matches!(
+        state.accept_parse_refresh(late),
+        crate::ParseRefreshDisposition::Stale
+    ));
+    let fresh = state.begin_parse_refresh()?.run();
+    assert!(matches!(
+        state.accept_parse_refresh(fresh),
+        crate::ParseRefreshDisposition::Applied
+    ));
+    let doc = state.document_mut().ok_or("没有文档")?;
+    assert_eq!(doc.current_snapshot()?.full_text(TEXT)?, "x!abc\nsecond");
+    assert_eq!(
+        other_doc.current_snapshot()?.full_text(TEXT)?,
+        "abc\nsecond"
+    );
+    assert_eq!(other_doc.core().history_node_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn late_source_handler_preserves_the_restored_tab_binding() -> TestResult {
+    let mut window = super::super::NativeOpenCoordinator::for_test(super::super::open_limits());
+    let history = HistoryBudget::new(8, 4096);
+    let original_tab = window.owner().tab();
+    let original = window.session_mut().ok_or("缺少原标签")?;
+    *original = session("abc", history, EditorMode::Source)?;
+    let original = original.document_mut().ok_or("缺少原文档")?;
+    let reader_row = original.parsed().snapshot().src_range(0..3)?;
+    let initial_view = view(original)?;
+    apply(
+        original,
+        &initial_view,
+        InputIntent::Replace(None, "xy".to_owned()),
+    )?;
+    let frame = InputFrame::new(initial_view);
+    let selection = SelectionSpec::new(2, 1);
+    original.edit_core()?.set_selection(selection)?;
+    assert!(frame.rebind(original));
+    let parked =
+        SuspendedSourceInput::suspend(frame.source_site().ok_or("未生成原标签输入站点")?, original)
+            .ok_or("未暂存原标签输入站点")?;
+    let version = original.core().version();
+    let history_count = original.core().history_node_count();
+
+    let other_owner = window.open_tab().ok_or("缺少第二个标签")?;
+    let other = window.session_mut().ok_or("缺少第二个会话")?;
+    *other = session("def", history, EditorMode::Source)?;
+    let other = other.document_mut().ok_or("缺少第二个文档")?;
+    let other_view = view(other)?;
+    apply(
+        other,
+        &other_view,
+        InputIntent::Replace(None, "uv".to_owned()),
+    )?;
+    let old_handler = InputFrame::new(other_view);
+    assert!(old_handler.rebind(other));
+    let other_version = other.core().version();
+    let other_history = other.core().history_node_count();
+
+    assert!(window.activate_tab(original_tab));
+    let original = window
+        .session_mut()
+        .and_then(ReadonlySession::document_mut)
+        .ok_or("未切回原文档")?;
+    let stale_key = InputIntent::Replace(None, "旧回调".to_owned());
+    assert_eq!(
+        old_handler.recovery_for(original, &stale_key),
+        InputRecovery::Reject
+    );
+    let mut binding = parked.resume(original);
+    let expected = binding
+        .as_ref()
+        .ok_or("未恢复原标签输入站点")?
+        .identity
+        .clone();
+    let stale_mark = InputIntent::Mark(None, "旧组合".to_owned(), Some(0..1));
+    assert_eq!(
+        old_handler.recovery_for(original, &stale_key),
+        InputRecovery::Reject
+    );
+    assert_eq!(
+        old_handler.recovery_for(original, &stale_mark),
+        InputRecovery::Reject
+    );
+    assert!(!old_handler.rebind_source_site(original, &mut binding));
+    old_handler.clear();
+    assert_eq!(
+        old_handler.recovery_for(original, &stale_key),
+        InputRecovery::Reject
+    );
+    assert!(!old_handler.rebind_source_site(original, &mut binding));
+
+    let binding = binding.as_ref().ok_or("旧回调清掉了原标签输入站点")?;
+    assert_eq!(binding.identity, expected);
+    assert!(original.core().composition().is_none());
+    assert_eq!(original.core().current_selection(), selection);
+    assert_eq!(original.core().version(), version);
+    assert_eq!(original.core().history_node_count(), history_count);
+    assert_eq!(original.core().open_block_draft(), Some("xy"));
+    assert_eq!(original.current_snapshot()?.full_text(TEXT)?, "xyabc");
+
+    let site = InputSite::for_row(original, reader_row, Some(binding)).ok_or("原标签不可输入")?;
+    let input = InputView::new(original, site).ok_or("缺少原标签的新输入投影")?;
+    let new_handler = InputFrame::new(input.clone());
+    let new_key = InputIntent::Replace(None, "!".to_owned());
+    assert_eq!(
+        new_handler.recovery_for(original, &new_key),
+        InputRecovery::Proceed
+    );
+    apply(original, &input, new_key)?;
+    assert_eq!(original.current_snapshot()?.full_text(TEXT)?, "x!abc");
+    let other = window
+        .session_mut_at(other_owner)
+        .and_then(ReadonlySession::document_mut)
+        .ok_or("第二个会话应保留")?;
+    assert_eq!(other.current_snapshot()?.full_text(TEXT)?, "uvdef");
+    assert_eq!(other.core().version(), other_version);
+    assert_eq!(other.core().history_node_count(), other_history);
+    Ok(())
+}
+
+#[test]
 fn deleting_all_of_a_replacement_draft_keeps_its_removal_at_commit() -> TestResult {
     let mut state = session("ab", HistoryBudget::new(8, 4096), EditorMode::Source)?;
     let doc = state.document_mut().ok_or("没有文档")?;
@@ -1376,7 +1553,7 @@ fn composition_start_after_own_seal_continues_only_the_trigger_callback() -> Tes
         assert_eq!(doc.core().undo_depth(), 1);
         assert!(!trigger.platform_is_current(doc));
         assert!(!queued.platform_is_current(doc));
-        let frame = InputFrame(Rc::new(RefCell::new(Some(view(doc)?))));
+        let frame = InputFrame::new(view(doc)?);
         assert!(trigger.after_own_seal(Some(&frame), doc));
         assert!(trigger.platform_is_current(doc));
         assert!(!queued.platform_is_current(doc), "封口只更新触发回调的资格");
@@ -1490,10 +1667,10 @@ fn late_composition_callbacks_do_not_target_the_next_round_after_confirmation() 
 fn sync_fallback_keeps_composing_frame_only_while_composition_is_live() -> TestResult {
     let mut state = session("ab", HistoryBudget::new(8, 4096), EditorMode::Source)?;
     let doc = state.document_mut().ok_or("没有文档")?;
-    let frame = InputFrame(Rc::new(RefCell::new(Some(view(doc)?))));
+    let frame = InputFrame::new(view(doc)?);
     let current = doc.current_snapshot()?;
     {
-        let active = frame.0.borrow();
+        let active = frame.active.borrow();
         let view = active.as_ref().ok_or("缺少输入投影")?;
         InputIntent::Mark(None, "n".to_owned(), Some(1..1)).apply(view, &current, doc, 1)?;
     }
@@ -1849,7 +2026,7 @@ fn explicit_undo_during_in_flight_seal_rebinds_and_replays_input_in_order() -> T
     ) else {
         return Err("900ms 边界应冻结封口 job".into());
     };
-    let frame = InputFrame(Rc::new(RefCell::new(Some(drafted))));
+    let frame = InputFrame::new(drafted);
     let document = doc.core().document_id().clone();
     let mut scheduler = InputScheduler::new();
     let InputSubmission::Now(trigger) = scheduler.submit(&document, trigger) else {
@@ -1891,7 +2068,7 @@ fn explicit_undo_during_in_flight_seal_rebinds_and_replays_input_in_order() -> T
 
     // I-1 复现前提：旧帧在命令后的新版本上不可消费。
     let refused = {
-        let active = frame.0.borrow();
+        let active = frame.active.borrow();
         let view = active.as_ref().ok_or("缺少输入投影")?;
         let identity = doc.input_identity()?;
         let current = doc.current_snapshot()?;
@@ -1911,7 +2088,7 @@ fn explicit_undo_during_in_flight_seal_rebinds_and_replays_input_in_order() -> T
     // 与 retry_or_fallback/replay_pending_sync 一致：取帧前先按最新状态重建。
     assert!(frame.rebind(doc), "命令之后必须能按最新文档状态重建输入帧");
     let applied = {
-        let active = frame.0.borrow();
+        let active = frame.active.borrow();
         let view = active.as_ref().ok_or("重建后缺少输入投影")?;
         let identity = doc.input_identity()?;
         let current = doc.current_snapshot()?;
@@ -1939,7 +2116,7 @@ fn explicit_undo_during_in_flight_seal_rebinds_and_replays_input_in_order() -> T
     // 触发键推进版本后，排队输入前同样要重建帧（drain_inputs 的取帧路径）。
     assert!(frame.rebind(doc), "触发键应用后必须能按新版本重建输入帧");
     let applied = {
-        let active = frame.0.borrow();
+        let active = frame.active.borrow();
         let view = active.as_ref().ok_or("重建后缺少输入投影")?;
         let identity = doc.input_identity()?;
         let current = doc.current_snapshot()?;
@@ -1988,7 +2165,7 @@ fn mode_switch_during_in_flight_seal_cannot_rebind_and_clears_the_frame() -> Tes
     ) else {
         return Err("900ms 边界应冻结封口 job".into());
     };
-    let frame = InputFrame(Rc::new(RefCell::new(Some(drafted))));
+    let frame = InputFrame::new(drafted);
 
     // 显式模式切换不经过调度：先提交待定组并改变模式，旧帧因此不可重建。
     assert_eq!(
@@ -2010,7 +2187,7 @@ fn mode_switch_during_in_flight_seal_cannot_rebind_and_clears_the_frame() -> Tes
         "跨模式无法重建投影，窗口必须走明确反馈而不是重放旧帧"
     );
     assert!(
-        frame.0.borrow().is_none(),
+        frame.active.borrow().is_none(),
         "重建失败必须清空帧，避免后续按键继续消费失效投影"
     );
     // 丢弃按键不改变已提交文本与历史：模式切换只提交一次待定组。
@@ -2175,7 +2352,7 @@ fn after_own_seal_refuses_when_selection_or_site_changed() -> TestResult {
     // 封口发布后、重放前选区被移动：触发来源不得续用。
     let moved = view(doc)?;
     apply(doc, &moved, InputIntent::Select(0..0))?;
-    let frame = InputFrame(Rc::new(RefCell::new(Some(view(doc)?))));
+    let frame = InputFrame::new(view(doc)?);
     assert!(
         !trigger.after_own_seal(Some(&frame), doc),
         "选区变化后不得续用触发回调"
