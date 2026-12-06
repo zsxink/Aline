@@ -13,7 +13,8 @@ use gpui::{
 
 use super::{DeferredChoice, NativeDocumentWindow, label, settings_button};
 use crate::native_window::{
-    geometry::STATUSBAR_HEIGHT, theme_assets, theme_host::ThemeDiagnosticEntry, tokens,
+    focus_geometry::report_focus_geometry, geometry::STATUSBAR_HEIGHT, theme_assets,
+    theme_host::ThemeDiagnosticEntry, tokens,
 };
 use crate::theme_import::diagnostic::ThemeDiagnostic;
 
@@ -1126,7 +1127,7 @@ fn diagnostic_location(translator: &Translator, diagnostic: &ThemeDiagnostic) ->
 }
 
 fn theme_description(description: SharedString) -> gpui::Stateful<gpui::Div> {
-    div()
+    report_focus_geometry(div())
         .id("theme-description")
         .focusable()
         .tab_stop(true)

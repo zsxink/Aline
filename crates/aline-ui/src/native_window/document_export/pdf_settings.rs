@@ -9,6 +9,7 @@ use gpui::{
 
 use crate::native_window::{
     NativeDocumentWindow,
+    focus_geometry::report_focus_geometry,
     text_field::{ChromeColors, TextField},
     tokens,
 };
@@ -276,11 +277,12 @@ impl NativeDocumentWindow {
                 .map(SharedString::from)
                 .unwrap_or_default()
         };
+        let accent = self.appearance.chrome("accent", tokens::ACCENT);
         let button = |id: &'static str,
                       label: SharedString,
                       action: fn(&mut Self, &mut Window, &mut Context<Self>),
                       cx: &mut Context<Self>| {
-            div()
+            report_focus_geometry(div())
                 .id(id)
                 .role(Role::Button)
                 .aria_label(label.clone())
@@ -289,6 +291,7 @@ impl NativeDocumentWindow {
                 .cursor_pointer()
                 .border_1()
                 .border_color(rgb(tokens::BORDER))
+                .focus(move |style| style.border_color(rgb(accent)))
                 .rounded_md()
                 .px_3()
                 .py_1()

@@ -469,6 +469,32 @@ impl NativeDocumentWindow {
         .into_any_element()
     }
 
+    fn sync_preferences_scroll_section(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &mut self.preferences.page else {
+            return;
+        };
+        let sections = PreferenceSection::visible(&self.preferences.settings);
+        let last = sections.len() - 1;
+        let offset = page.sections.offset().y;
+        let max = page.sections.max_offset().y;
+        // 键盘只滚到获焦控件可见。最后一个分区露全后，滚动区仍可能留有底部留白。
+        let at_end = max > px(0.)
+            && (-offset >= max
+                || (offset < px(0.)
+                    && page.sections.bounds_for_item(last).is_some_and(|bounds| {
+                        bounds.bottom() + offset <= page.sections.bounds().bottom()
+                    })));
+        let index = if at_end {
+            last
+        } else {
+            page.sections.top_item().min(last)
+        };
+        if sections[index] != page.active_section {
+            page.active_section = sections[index];
+            cx.notify();
+        }
+    }
+
     fn reveal_preferences_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(page) = &mut self.preferences.page else {
             return;
@@ -476,7 +502,8 @@ impl NativeDocumentWindow {
         let Some(geometry) = focused_geometry(window, cx) else {
             return;
         };
-        for scroll in [&page.navigation, &page.sections] {
+        let mut body_scrolled = false;
+        for (scroll, is_body) in [(&page.navigation, false), (&page.sections, true)] {
             let viewport = scroll.bounds();
             // 纵向滚动只裁剪纵轴；控件横向落点区分拥有同一纵向裁剪区的两列。
             let clip = geometry.clip.intersect(&viewport);
@@ -500,9 +527,13 @@ impl NativeDocumentWindow {
             if next != offset.y {
                 offset.y = next;
                 scroll.set_offset(offset);
+                body_scrolled = is_body;
                 cx.notify();
             }
             break;
+        }
+        if body_scrolled {
+            self.sync_preferences_scroll_section(cx);
         }
     }
 
@@ -661,24 +692,7 @@ impl NativeDocumentWindow {
                                 let entity = cx.entity();
                                 window.defer(cx, move |_, cx| {
                                     entity.update(cx, |this, cx| {
-                                        if let Some(page) = &mut this.preferences.page {
-                                            let sections = PreferenceSection::visible(
-                                                &this.preferences.settings,
-                                            );
-                                            let max_y = page.sections.max_offset().y;
-                                            let at_end = max_y > px(0.)
-                                                && -page.sections.offset().y >= max_y;
-                                            let index = if at_end {
-                                                sections.len() - 1
-                                            } else {
-                                                page.sections.top_item().min(sections.len() - 1)
-                                            };
-                                            let section = sections[index];
-                                            if section != page.active_section {
-                                                page.active_section = section;
-                                                cx.notify();
-                                            }
-                                        }
+                                        this.sync_preferences_scroll_section(cx);
                                     });
                                 });
                             }))
