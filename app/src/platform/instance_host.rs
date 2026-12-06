@@ -136,6 +136,9 @@ where
 }
 
 /// 按调用方目录把原始输入解析为绝对路径请求；无输入时只激活。
+///
+/// 单实例协议只承载已接受路径；任一输入被拒绝时整体失败，否则调用方会
+/// 报告成功而没有任何窗口知道有输入被静默丢弃。
 pub fn request_for_inputs(
     inputs: &[OsString],
     cwd: &Path,
@@ -144,9 +147,7 @@ pub fn request_for_inputs(
         return Ok(InstanceRequest::Activate);
     }
     let resolved = resolve_open_inputs(inputs, cwd);
-    if resolved.accepted().is_empty()
-        && let Some(rejected) = resolved.rejected().first()
-    {
+    if let Some(rejected) = resolved.rejected().first() {
         return Err(rejected.error());
     }
     Ok(InstanceRequest::Open {
@@ -244,6 +245,22 @@ mod tests {
         assert_eq!(
             request_for_inputs(&inputs, dir.path()),
             Err(OpenInputError::Missing)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn partially_rejected_inputs_reject_the_whole_request() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new("partial")?;
+        fs::write(dir.path().join("good.md"), b"a")?;
+        let inputs = [
+            std::ffi::OsString::from("good.md"),
+            std::ffi::OsString::from("missing.md"),
+        ];
+        assert_eq!(
+            request_for_inputs(&inputs, dir.path()),
+            Err(OpenInputError::Missing),
+            "部分输入无效时不得静默打开其余文件并报成功"
         );
         Ok(())
     }

@@ -551,6 +551,27 @@ impl SidebarFileJob {
     }
 }
 
+/// 侧栏后台任务：文件动作属于瞬时 UI，回收站结算必须跨窗口完成。
+#[derive(Default)]
+struct SidebarTasks {
+    /// 新建/重命名/复制等文件动作；侧栏子树清理时取消。
+    file: Option<Task<()>>,
+    /// 回收站结算在途；结算任务已 detach，清理侧栏不得取消。
+    trash_settling: bool,
+}
+
+impl SidebarTasks {
+    /// 清空随侧栏子树消失而取消的文件动作；回收站结算由结算函数负责清零。
+    fn clear_transient(&mut self) {
+        self.file = None;
+    }
+
+    /// 是否有文件动作或回收站结算占用。
+    fn busy(&self) -> bool {
+        self.file.is_some() || self.trash_settling
+    }
+}
+
 /// 工作区侧栏的窗口内状态：偏好、树模型、扫描队列与交互状态。
 pub(super) struct WorkspaceSidebar {
     preferences: SidebarPreferences,
@@ -572,7 +593,7 @@ pub(super) struct WorkspaceSidebar {
     menu: Option<SidebarFileMenu>,
     name_dialog: Option<SidebarNameDialog>,
     feedback: Option<&'static str>,
-    file_task: Option<Task<()>>,
+    tasks: SidebarTasks,
     path_prompt: Option<Task<()>>,
     _focus_subscriptions: Vec<Subscription>,
 }
@@ -597,18 +618,18 @@ impl WorkspaceSidebar {
             menu: None,
             name_dialog: None,
             feedback: None,
-            file_task: None,
+            tasks: SidebarTasks::default(),
             path_prompt: None,
             _focus_subscriptions: focus_subscriptions,
         }
     }
 
-    /// 侧栏子树移除或换根时清掉所有瞬时操作状态。
+    /// 侧栏子树移除或换根时清掉可取消的瞬时操作状态；回收站结算不受影响。
     fn clear_transient_actions(&mut self) {
         self.menu = None;
         self.name_dialog = None;
         self.feedback = None;
-        self.file_task = None;
+        self.tasks.clear_transient();
     }
 
     /// 侧栏当前是否可见。
@@ -1900,14 +1921,14 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sidebar.file_task.is_some() {
+        if self.sidebar.tasks.busy() {
             return;
         }
         let work = cx.background_executor().spawn(async move { job.run() });
-        self.sidebar.file_task = Some(cx.spawn_in(window, async move |weak, cx| {
+        self.sidebar.tasks.file = Some(cx.spawn_in(window, async move |weak, cx| {
             let result = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                this.sidebar.file_task = None;
+                this.sidebar.tasks.file = None;
                 match result {
                     Ok(path) => {
                         if let Some(dialog) = this.sidebar.name_dialog.take() {
@@ -2586,7 +2607,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        DirectoryNotice, FileMenuAction, FileMenuTargetKind, RevealStep, SidebarRow,
+        DirectoryNotice, FileMenuAction, FileMenuTargetKind, RevealStep, SidebarRow, SidebarTasks,
         clamp_stored_width, creation_directory, effective_width, file_action_feedback,
         file_menu_actions, flatten_rows, path_text, reveal_step, selection_child_index,
     };
@@ -2622,6 +2643,17 @@ mod tests {
             .ok_or("已知目录应可展开")?;
         assert!(tree.apply_scan(request, entries));
         Ok(())
+    }
+
+    #[test]
+    fn clearing_transient_actions_keeps_trash_settlement_in_flight() {
+        let mut tasks = SidebarTasks {
+            trash_settling: true,
+            ..SidebarTasks::default()
+        };
+        tasks.clear_transient();
+        assert!(tasks.trash_settling, "回收站结算不得随侧栏瞬时动作清理取消");
+        assert!(tasks.busy(), "结算在途时侧栏必须保持忙碌");
     }
 
     fn summary(rows: &[super::SidebarRow]) -> Vec<(&str, usize, bool)> {

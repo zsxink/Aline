@@ -1828,17 +1828,25 @@ impl NativeOpenCoordinator {
     }
 
     /// 结算指定身份的自动保存计时；只读该会话的纯状态机。
+    ///
+    /// 到期即 `Fire` 会一次性消费计时；若窗口保存主机正被其他文档占用，
+    /// 本次无法开始保存，必须为该身份重新布防，否则它要等到下一次编辑。
     pub(super) fn autosave_poll_at(
         &mut self,
         owner: SessionOwner,
         now_millis: u64,
     ) -> Option<AutosaveAction> {
-        Some(
-            self.sessions
-                .session_mut(owner)?
-                .document_mut()?
-                .autosave_poll(now_millis),
-        )
+        let host_idle = self.save_host_idle();
+        let action = self
+            .sessions
+            .session_mut(owner)?
+            .document_mut()?
+            .autosave_poll(now_millis);
+        if action == AutosaveAction::Fire && !host_idle {
+            let document = self.sessions.session_mut(owner)?.document_mut()?;
+            return Some(document.defer_autosave(now_millis));
+        }
+        Some(action)
     }
 
     /// 取消保存等待或首次关联复制；返回是否确实取消了。反馈已设置。

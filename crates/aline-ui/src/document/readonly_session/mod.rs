@@ -438,6 +438,11 @@ impl ReadonlyDocument {
     /// 移动结果未确认时停止自动保存，直到重新观察原路径。
     #[cfg(target_os = "macos")]
     pub(crate) fn note_workspace_path_uncertain(&mut self) {
+        self.pause_external_writes();
+    }
+
+    /// 保守暂停自动保存并标记协调器冲突；无法建立缺失/外改呈现时使用。
+    fn pause_external_writes(&mut self) {
         self.external_pause = true;
         if let Some(persistence) = self.persistence.as_mut() {
             persistence.mark_external_conflict();
@@ -457,6 +462,8 @@ impl ReadonlyDocument {
             return ExternalApplyResult::Stale;
         }
         let Ok(snapshot) = self.current_snapshot() else {
+            // 无法建立呈现也必须暂停，否则排队中的自动保存会在旧路径重建文件。
+            self.pause_external_writes();
             return ExternalApplyResult::Failed;
         };
         let dirty = self
@@ -464,14 +471,12 @@ impl ReadonlyDocument {
             .as_ref()
             .is_some_and(|coordinator| coordinator.is_dirty(&snapshot));
         let Ok(text) = snapshot.full_text(self.limits.text()) else {
+            self.pause_external_writes();
             return ExternalApplyResult::Failed;
         };
         match self.present_external(ExternalDiskState::Missing, dirty, preview(&text)) {
             ExternalApplyResult::Stale | ExternalApplyResult::Failed => {
-                self.external_pause = true;
-                if let Some(persistence) = self.persistence.as_mut() {
-                    persistence.mark_external_conflict();
-                }
+                self.pause_external_writes();
                 ExternalApplyResult::Presented(ExternalDiskState::Missing)
             }
             presented => presented,
@@ -1988,6 +1993,13 @@ impl ReadonlyDocument {
     /// 关闭/替换时取消待办计时。
     pub(crate) fn cancel_autosave(&mut self) {
         self.autosave.clear();
+    }
+
+    /// 到期被窗口保存主机占用时重新布防已消费的计时；返回推迟后的等待动作。
+    pub(crate) fn defer_autosave(&mut self, now_millis: u64) -> AutosaveAction {
+        AutosaveAction::NotDue {
+            remaining_millis: self.autosave.defer(now_millis),
+        }
     }
 
     /// 结算到期的自动保存；不执行保存，只返回动作。

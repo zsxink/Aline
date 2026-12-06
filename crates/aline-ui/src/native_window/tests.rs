@@ -4384,6 +4384,85 @@ fn background_autosave_saves_only_its_own_document_and_keeps_the_other_deadline(
 
 #[cfg(target_os = "macos")]
 #[test]
+fn autosave_deadline_is_rearmed_when_the_save_host_is_busy_with_another_document()
+-> Result<(), Box<dyn Error>> {
+    use std::fs;
+
+    let directory = WindowSaveDir::create("aline-autosave-host-busy")?;
+    let a_path = directory.0.join("a.md");
+    let b_path = directory.0.join("b.md");
+    fs::write(&a_path, b"x\n")?;
+    fs::write(&b_path, b"x\n")?;
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    open_window_document(&mut state, &a_path, b"x\n")?;
+    let owner_a = state.owner();
+    let owner_b = SessionOwner::new(
+        owner_a.window(),
+        TabId::from_value(owner_a.tab().value() + 1),
+    );
+    let session_b = open_window_session(&b_path, None, super::open_limits())?;
+    assert!(state.insert_session(owner_b, session_b), "测试身份应唯一");
+
+    for (owner, text) in [(owner_a, "a"), (owner_b, "b")] {
+        let document = state
+            .session_mut_at(owner)
+            .and_then(|session| session.document_mut())
+            .ok_or("应存在可编辑文档")?;
+        let len = document.baseline().source().len();
+        document
+            .edit_core()?
+            .open_block(0..len, SelectionSpec::new(0, 0))?;
+        document.edit_core()?.type_text(1, text, 0)?;
+        document.note_document_activity(1_000);
+    }
+
+    // A 到期并占住窗口保存主机，尚未结算。
+    assert_eq!(
+        state.autosave_poll_at(owner_a, 2_000),
+        Some(super::AutosaveAction::Fire),
+        "A 到期应触发自己的自动保存"
+    );
+    let job_a = state
+        .request_autosave_at(owner_a)
+        .ok_or("A 的自动保存应生成后台工作")?;
+    assert!(!state.save_host_idle(), "A 的保存应占用保存主机");
+
+    // B 同一时刻到期：宿主忙不得静默消费到期时刻，必须重新布防。
+    assert_eq!(
+        state.autosave_poll_at(owner_b, 2_000),
+        Some(super::AutosaveAction::NotDue {
+            remaining_millis: 1_000
+        }),
+        "B 的到期在宿主占用时应重新布防并推迟一个防抖窗口"
+    );
+    assert_eq!(
+        state.autosave_deadline(),
+        Some((owner_b, 3_000)),
+        "B 必须在下一窗口继续尝试，而不是等下一次编辑"
+    );
+
+    // A 结算释放宿主后，B 在重新布防的到期时刻保存自己的文件。
+    let settlement = state.settle_save(owner_a, job_a.run());
+    assert_eq!(
+        settlement.result,
+        Some(crate::document::SaveResult::Saved),
+        "A 的保存应成功"
+    );
+    assert_eq!(
+        state.autosave_poll_at(owner_b, 3_000),
+        Some(super::AutosaveAction::Fire),
+        "B 应在重新布防的到期时刻触发"
+    );
+    let job_b = state
+        .request_autosave_at(owner_b)
+        .ok_or("B 的自动保存应生成后台工作")?;
+    state.settle_save(owner_b, job_b.run());
+    assert_eq!(fs::read(&b_path)?, b"xb\n", "B 应写入自己的文件");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn background_recovery_fires_per_document_without_touching_the_other() -> Result<(), Box<dyn Error>>
 {
     use std::fs;

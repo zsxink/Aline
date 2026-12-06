@@ -47,6 +47,12 @@ impl AutosaveScheduler {
         self.deadline
     }
 
+    /// 到期被宿主占用时重新布防一个完整防抖窗口，并返回需要等待的毫秒数。
+    pub(crate) fn defer(&mut self, now_millis: u64) -> u64 {
+        self.deadline = Some(now_millis.saturating_add(AUTOSAVE_DEBOUNCE_MILLIS));
+        AUTOSAVE_DEBOUNCE_MILLIS
+    }
+
     pub(crate) fn clear(&mut self) {
         self.deadline = None;
     }

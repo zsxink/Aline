@@ -547,7 +547,7 @@ impl NativeDocumentWindow {
     ) {
         if self.dialog_task.is_some()
             || self.sidebar.path_prompt.is_some()
-            || self.sidebar.file_task.is_some()
+            || self.sidebar.tasks.busy()
             || window.has_active_prompt()
         {
             return;
@@ -735,15 +735,18 @@ impl NativeDocumentWindow {
             let outcome = service.trash(&target);
             outcome.settle(&target)
         });
-        self.sidebar.file_task = Some(cx.spawn_in(window, async move |_, cx| {
+        self.sidebar.tasks.trash_settling = true;
+        // 结算必须在发起窗口关闭后仍能到达其他窗口；任务 detach 到应用上下文，
+        // 不挂在侧栏瞬时任务槽上，也不随窗口实体销毁而取消。
+        cx.spawn(async move |_, cx| {
             let settlement = work.await;
-            let app = &mut **cx;
-            app.update(|cx| {
+            cx.update(|cx| {
                 Self::settle_sidebar_trash_across_windows(
                     settlement, &source, &documents, case, origin, cx,
                 );
             });
-        }));
+        })
+        .detach();
         cx.notify();
     }
 
@@ -769,7 +772,7 @@ impl NativeDocumentWindow {
             if handle
                 .update(cx, |this, window, cx| {
                     if is_origin {
-                        this.sidebar.file_task = None;
+                        this.sidebar.tasks.trash_settling = false;
                     }
                     match settlement {
                         TrashSettlement::Applied => {

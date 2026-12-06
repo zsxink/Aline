@@ -1634,6 +1634,53 @@ fn recovery_session_skips_unchanged_version_and_snapshot() -> Result<(), Box<dyn
 }
 
 #[test]
+fn recovery_session_republishes_after_late_publish_settles_into_new_path_generation()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempRecoveryDir::new()?;
+    let store = open_store(&temp)?;
+    let path = temp.path.join("before-move.md");
+    let mut session = open_recovery_session(
+        &store,
+        Arc::new(FakeResources::new([])),
+        &path,
+        b"abc\n",
+        true,
+    )?;
+    let document = session.document_mut().ok_or("应存在可编辑文档")?;
+    open_recovery_block(document)?;
+    recovery_type(document, 0, "a")?;
+
+    // 发布在途：准备已完成，发布任务尚未运行。
+    let start = document.recovery_start(0).ok_or("恢复会话应可开始")?;
+    let job = match start {
+        RecoveryStart::Prepare(job) => job,
+        other => return Err(format!("期望准备阶段，实际 {other:?}").into()),
+    };
+    let prepared = job.run();
+    let publish = match document.recovery_prepared(prepared, 0) {
+        Some(RecoveryStart::Publish(job)) => job,
+        other => return Err(format!("期望发布阶段，实际 {other:?}").into()),
+    };
+
+    // 发布在途时文档被移动：路径代次递增，已发布身份随之作废。
+    let moved = temp.path.join("after-move.md");
+    document.rebind_path_after_move(moved)?;
+
+    // 迟到发布按旧路径与旧代次结算成功。
+    let settlement = publish.run();
+    assert!(settlement.published.is_some(), "旧路径发布应成功结算");
+    assert_eq!(document.recovery_settled(settlement, 0), None);
+
+    // 内容未变但路径代次已变：不得按“未变化”跳过，必须按新路径重新准备。
+    document.recovery_arm(1);
+    match document.recovery_start(1) {
+        Some(RecoveryStart::Prepare(_)) => {}
+        other => return Err(format!("迟到结算后应按新路径重新准备，实际 {other:?}").into()),
+    }
+    Ok(())
+}
+
+#[test]
 fn recovery_session_records_composition_candidates() -> Result<(), Box<dyn Error>> {
     let temp = TempRecoveryDir::new()?;
     let store = open_store(&temp)?;

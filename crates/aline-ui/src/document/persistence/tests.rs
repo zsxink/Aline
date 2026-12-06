@@ -1815,6 +1815,48 @@ fn workspace_trash_missing_marks_dirty_conflict_and_keeps_text() -> TestResult {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn workspace_trash_missing_snapshot_failure_still_pauses_autosave_and_marks_conflict() -> TestResult
+{
+    use std::fs;
+
+    let directory = TempSaveDir::create("aline-trash-missing-failed")?;
+    let target = directory.0.join("notes.md");
+    fs::write(&target, b"x\n")?;
+    let mut session = editable_absolute_session(&target)?;
+    open_editing_block(&mut session)?;
+    let document = session.document_mut().ok_or("应存在可编辑文档")?;
+    document.edit_core()?.type_text(1, "a", 0)?;
+    // 整段重载推进缓冲区基线，打开块草稿保留；此后快照因基线冲突无法建立。
+    document
+        .edit_core()?
+        .reload("y\n", SelectionSpec::new(0, 0), 1)?;
+
+    assert_eq!(
+        document.note_workspace_path_missing(),
+        ExternalApplyResult::Failed,
+        "快照失败时仍应如实报告缺失处理失败"
+    );
+    assert!(
+        document.autosave_paused(),
+        "无法建立快照也必须暂停自动保存，避免在旧路径重建文件"
+    );
+    assert_eq!(
+        document.persistence_status(),
+        Some(SaveStatus::Conflict),
+        "无法建立缺失呈现时必须保守标记协调器冲突"
+    );
+    assert!(
+        matches!(
+            document.request_save_command(),
+            SaveCommand::Rejected(SaveRejection::Conflict)
+        ),
+        "快照失败后显式保存也必须以冲突拒绝"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn workspace_trash_in_flight_pauses_autosave_and_rejects_save_until_cancelled() -> TestResult {
     use std::fs;
 

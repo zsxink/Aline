@@ -143,6 +143,8 @@ pub(crate) struct RecoverySettlement {
 pub(crate) struct PublishedRecovery {
     pub(crate) version: WorkingVersion,
     pub(crate) snapshot_id: SnapshotId,
+    /// 发布时捕获的路径代次；移动后的迟到结算只能代表旧路径。
+    pub(crate) path_generation: u64,
     /// 只由测试读取发布代事实。
     #[allow(dead_code)]
     pub(crate) generation: NonZeroU64,
@@ -225,10 +227,12 @@ impl RecoverySession {
             return None;
         }
         let document_id = input.document_id.clone();
-        // 只比较身份，不读文本；同版本同快照身份直接跳过。
+        // 只比较身份，不读文本；同版本、同快照身份且同路径代次才直接跳过。
+        // 路径代次不同意味着发布记录仍关联旧路径（含移动后的迟到结算）。
         if let Some(published) = &self.last_published
             && published.version == input.snapshot.version()
             && &published.snapshot_id == input.snapshot.snapshot_id()
+            && published.path_generation == input.path_generation
         {
             self.arm(now);
             return Some(RecoveryBeginOutcome::Settled(RecoverySettlement {
@@ -712,6 +716,8 @@ impl RecoveryPublishJob {
     /// 在后台发布一代恢复记录；映射只使用稳定分类，不记录路径或资源值。
     pub(crate) fn run(self) -> RecoverySettlement {
         let tag = self.tag;
+        // 发布记录关联的是捕获时的路径代次；必须在 input 移交存储前取出。
+        let path_generation = self.input.path_generation;
         let settlement = |feedback: Option<&'static str>,
                           published: Option<PublishedRecovery>,
                           skip: Option<RecoverySkip>| RecoverySettlement {
@@ -732,6 +738,7 @@ impl RecoveryPublishJob {
                 Some(PublishedRecovery {
                     version: self.version,
                     snapshot_id: self.snapshot_id,
+                    path_generation,
                     generation,
                     generation_bytes,
                 }),
