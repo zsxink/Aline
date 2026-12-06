@@ -441,12 +441,18 @@ impl NativeDocumentWindow {
             self.path_feedback("sidebar.move_unconfirmed", cx);
             return false;
         };
+        let active_tab = self.state.active_tab();
+        if report
+            .documents()
+            .iter()
+            .any(|owner| Some(owner.tab()) == active_tab)
+            && let Some(name) = self.state.active_document_path().and_then(Path::file_name)
+        {
+            let name = SharedString::from(name.to_string_lossy().into_owned());
+            window.set_window_title(name.as_ref());
+            self.loaded_name = Some(name);
+        }
         if !report.documents().is_empty() {
-            self.loaded_name = self
-                .state
-                .active_document_path()
-                .and_then(Path::file_name)
-                .map(|name| SharedString::from(name.to_string_lossy().into_owned()));
             self.reschedule_sessions(window, cx);
         }
         let images: Vec<_> = self
@@ -465,6 +471,11 @@ impl NativeDocumentWindow {
             .collect();
         for (tab, path) in images {
             self.state.tabs.rebind_image_path(tab, path.clone());
+            if Some(tab) == active_tab
+                && let Some(name) = path.file_name()
+            {
+                window.set_window_title(name.to_string_lossy().as_ref());
+            }
             if let Some(request) = self
                 .image_tabs
                 .slot_mut(tab)
