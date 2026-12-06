@@ -162,13 +162,16 @@ class Driver:
         state = window_state(self.cua, self.pid, window_id, "读取窗口无障碍树")
         return state.get("tree_markdown") or ""
 
-    def capture_text(self, window_id, name):
+    def capture_text(self, window_id, name, *, max_image_dimension=None):
         """截图并用系统视觉识别窗口文字；正文由 GPUI 自绘，不进无障碍树。"""
         path = self.evidence / f"{name}.png"
-        self.cua.json("get_window_state", {
+        args = {
             "pid": self.pid, "window_id": window_id, "session": SESSION,
             "include_screenshot": True, "screenshot_out_file": str(path),
-        }, f"截图 {name}")
+        }
+        if max_image_dimension is not None:
+            args["max_image_dimension"] = max_image_dimension
+        self.cua.json("get_window_state", args, f"截图 {name}")
         with tempfile.TemporaryDirectory(prefix="aline-m5-ocr-") as directory:
             ocr_path = path
             with Image.open(path) as screenshot:

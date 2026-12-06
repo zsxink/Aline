@@ -1,9 +1,11 @@
 // M5 任务 7.3 LaunchServices 探针。
 //
-// 返回指定 Markdown 文件的系统默认打开应用、按内容类型记录的默认应用，
-// 以及可打开该文件的候选应用列表。由 scripts/drive_m5_association.py
-// 编译并调用；stdout 只输出一个 JSON 对象，缺少参数时退出 2。
+// 查询文件与内容类型的默认应用、打开候选以及应用的实际前台窗口顺序。
+// 另外可为临时夹具生成 Finder 替身，并回读替身指向的文件。
+// 由 scripts/drive_m5_association.py 编译并调用，stdout 只输出 JSON。
 
+import AppKit
+import ApplicationServices
 import Foundation
 import CoreServices
 import UniformTypeIdentifiers
@@ -27,6 +29,35 @@ func argumentValue(_ name: String) -> String? {
         return nil
     }
     return arguments[index + 1]
+}
+
+if let value = argumentValue("--window-order"), let pid = pid_t(value), pid > 0 {
+    let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)
+        as? [[String: Any]] ?? []
+    let order = windows.compactMap { window -> Int? in
+        guard window[kCGWindowOwnerPID as String] as? Int == Int(pid),
+              window[kCGWindowLayer as String] as? Int == 0 else {
+            return nil
+        }
+        return window[kCGWindowNumber as String] as? Int
+    }
+    let payload: [String: Any] = [
+        "front_pid": NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0,
+        "front_to_back": order,
+    ]
+    FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: payload))
+    exit(0)
+}
+
+if let aliasPath = argumentValue("--alias"), let targetPath = argumentValue("--target") {
+    let alias = URL(fileURLWithPath: aliasPath)
+    let target = URL(fileURLWithPath: targetPath)
+    let bookmark = try target.bookmarkData(options: .suitableForBookmarkFile)
+    try URL.writeBookmarkData(bookmark, to: alias)
+    let resolved = try URL(resolvingAliasFileAt: alias, options: [.withoutUI])
+    let payload = ["resolved_target": resolved.path]
+    FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: payload))
+    exit(0)
 }
 
 guard let rawPath = argumentValue("--path") else {

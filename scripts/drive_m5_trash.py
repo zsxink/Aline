@@ -29,6 +29,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import shutil
@@ -48,6 +49,7 @@ from drive_m5_close_quit import (  # noqa: E402
 )
 from drive_m5_multiwindow import (  # noqa: E402
     CHECK_NAME,
+    SESSION as SCREENSHOT_SESSION,
     STARTUP_TIMEOUT,
     DriverError,
     real_cua_socket,
@@ -55,7 +57,7 @@ from drive_m5_multiwindow import (  # noqa: E402
 )
 from drive_m5_single_instance import AppProcess, prepare_home  # noqa: E402
 from drive_m5_shell_gating import compile_ocr  # noqa: E402
-from drive_m5_tab_strip import compile_clicker, screen_click  # noqa: E402
+from drive_m5_tab_strip import compile_clicker  # noqa: E402
 from drive_m5_workspace_files import (  # noqa: E402
     ENTRY_EXTRA_MENU,
     Driver as FilesDriver,
@@ -79,6 +81,8 @@ MISSING_TEXT = "磁盘上的文件已被删除"
 MEMORY_TEXT = "内存中的内容仍保留"
 MARKER_A = "M5TRASHMEMA7F3"
 MARKER_B = "M5TRASHMEMB8E1"
+BODY_A = "甲文档基线正文"
+BODY_B = "乙文档基线正文"
 
 
 def now():
@@ -160,19 +164,58 @@ def detach_volume(volume):
 class TrashDriver(FilesDriver):
     """在文件树驱动上增加回收站弹窗、脏标签等待与恢复轮询。"""
 
+    def click_tree_item(self, window_id, label, note):
+        state = self.elements(window_id, "读取树行 " + label)
+        row = self.tree_item(state, label)
+        self.click_token(window_id, row["element_token"], note)
+
+    def expand_group(self, window_id, label):
+        self.click_tree_item(window_id, label, "展开回收站目录")
+        self.wait_tree_labels(
+            window_id, lambda values: "a.md" in values and "b.md" in values,
+            "等待目录内的两个文档", timeout=15.0)
+
     def click_tab(self, window_id, path, note):
         state = self.elements(window_id, note + "：读取标签")
         tab = self.tab_by_path(state, path)
         self.click_token(window_id, tab["element_token"], note)
         time.sleep(0.4)
 
-    def focus_editor(self, window_id, note):
-        """点击正文中央，建立真实指针焦点后由调用方输入标记。"""
-        bounds = self.window_by_id(window_id)["bounds"]
+    def missing_document_view(self, window_id, path, marker, timeout=8.0):
+        self.wait_title(window_id, path.name, "等待缺失文档成为活动标签")
+        deadline = now() + timeout
+        while True:
+            lines, _ = self.capture_ocr(window_id, "missing-" + path.stem)
+            result = {
+                "missing": ocr_has(lines, MISSING_TEXT),
+                "memory_banner": ocr_has(lines, MEMORY_TEXT),
+                "marker": ocr_has(lines, marker),
+                "lines": lines,
+            }
+            if all(result[key] for key in ("missing", "memory_banner", "marker")):
+                return result
+            if now() >= deadline:
+                return result
+            time.sleep(0.25)
+
+    def focus_editor(self, window_id, filename, body):
+        """按同一窗口截图的文字定位自绘正文，避免点到空白或上一标签。"""
+        from PIL import Image
+
         self.focus_window(window_id)
-        screen_click(self.clicker, self.evidence,
-                     bounds["x"] + bounds["width"] / 2,
-                     bounds["y"] + bounds["height"] * 0.45, note)
+        self.wait_title(window_id, filename, "等待要编辑的文档成为活动标签")
+        name = "editor-" + Path(filename).stem
+        self.wait_ocr_text(window_id, body, name, "定位当前标签的正文")
+        recognized = json.loads((self.evidence / f"{name}.ocr.json").read_text())
+        region = next(region for region in recognized["regions"]
+                      if ocr_has([region["text"]], body))
+        with Image.open(self.evidence / f"{name}.png") as image:
+            x, y = region["x"] * image.width, region["y"] * image.height
+        self.cua.call("click", {
+            "pid": self.pid, "window_id": window_id,
+            "session": SCREENSHOT_SESSION,
+            "x": x, "y": y, "delivery_mode": "foreground",
+        }, "点击 " + filename + " 正文")
         time.sleep(0.3)
 
     def wait_trash_prompt(self, window_id, note, timeout=12.0):
@@ -356,12 +399,10 @@ def main():
             write_json(evidence / "checks.json", checks)
             if not passed:
                 raise DriverError(f"{name}: {detail}")
+            print(f"PASS {name}", flush=True)
 
         # 1. 同一目录内打开两个文档。
-        driver.click_tree_item(main_id, group.name, "展开回收站目录")
-        driver.wait_tree_labels(
-            main_id, lambda values: "a.md" in values and "b.md" in values,
-            "等待目录内的两个文档", timeout=15.0)
+        driver.expand_group(main_id, group.name)
         a_path = group / "a.md"
         b_path = group / "b.md"
         driver.click_tree_item(main_id, "a.md", "打开 a.md")
@@ -371,7 +412,8 @@ def main():
         state = driver.elements(main_id, "读取双文档标签")
         tabs = driver.tab_labels(state)
         record("group_directory_has_two_open_documents",
-               "a.md" in (driver.window_by_id(main_id).get("title") or "")
+               ("a.md" in (driver.window_by_id(main_id).get("title") or "")
+                or "b.md" in (driver.window_by_id(main_id).get("title") or ""))
                and any(str(a_path) in label for label in tabs)
                and any(str(b_path) in label for label in tabs),
                "标签=" + repr(tabs))
@@ -381,7 +423,7 @@ def main():
         os.chmod(group, 0o500)
         locked.append(group)
         driver.click_tab(main_id, a_path, "切到 a.md")
-        driver.focus_editor(main_id, "点击 a.md 正文")
+        driver.focus_editor(main_id, a_path.name, BODY_A)
         driver.type_text(MARKER_A, "在 a.md 键入未保存标记")
         time.sleep(AUTOSAVE_SETTLE)
         driver.wait_dirty(main_id, "a.md")
@@ -403,7 +445,7 @@ def main():
 
         # 3. 第二个文档也键入未保存标记，等待恢复代次写出后再保存。
         driver.click_tab(main_id, b_path, "切到 b.md")
-        driver.focus_editor(main_id, "点击 b.md 正文")
+        driver.focus_editor(main_id, b_path.name, BODY_B)
         driver.type_text(MARKER_B, "在 b.md 键入未保存标记")
         time.sleep(AUTOSAVE_SETTLE)
         driver.wait_dirty(main_id, "b.md")
@@ -423,9 +465,9 @@ def main():
 
         os.chmod(group, 0o755)
         locked.remove(group)
-        for path, marker in ((a_path, MARKER_A), (b_path, MARKER_B)):
+        for path in (a_path, b_path):
             driver.click_tab(main_id, path, "保存 " + path.name)
-            driver.focus_editor(main_id, "点击 " + path.name + " 正文")
+            driver.wait_title(main_id, path.name, "等待要保存的文档成为活动标签")
             driver.hotkey(main_id, ["cmd", "s"], "保存 " + path.name)
             driver.wait_clean(main_id, path.name)
         group_before_cancel = tree_snapshot(group)
@@ -439,6 +481,8 @@ def main():
         driver.wait_tree_labels(main_id, lambda values: "reject.md" in values,
                                 "等待 reject.md", timeout=15.0)
         reject_path = reject_dir / "reject.md"
+        rejected_trash_paths = trash_candidates(volume, reject_path.name)
+        assert not any(path.exists() for path in rejected_trash_paths)
         driver.click_tree_item(main_id, "reject.md", "打开 reject.md")
         driver.wait_title(main_id, "reject.md", "等待 reject.md 打开")
         reject_before = snapshot(reject_path)
@@ -455,10 +499,10 @@ def main():
         record("trash_rejection_keeps_original_file",
                ocr_has(lines, FAILED_TEXT)
                and snapshot(reject_path) == reject_before
-               and not any(path.exists() for path in candidates),
+               and not any(path.exists() for path in rejected_trash_paths),
                "反馈=" + repr(lines)
                + "；文件=" + repr(snapshot(reject_path))
-               + "；回收站候选=" + repr([p.exists() for p in candidates]))
+               + "；回收站候选=" + repr([p.exists() for p in rejected_trash_paths]))
 
         os.chmod(reject_dir, 0o755)
         locked.remove(reject_dir)
@@ -522,15 +566,7 @@ def main():
         seen = {}
         for path, marker in ((a_path, MARKER_A), (b_path, MARKER_B)):
             driver.click_tab(main_id, path, "切到缺失文档 " + path.name)
-            time.sleep(0.5)
-            lines, _ = driver.capture_ocr(
-                main_id, "missing-" + path.stem)
-            seen[path.name] = {
-                "missing": ocr_has(lines, MISSING_TEXT),
-                "memory_banner": ocr_has(lines, MEMORY_TEXT),
-                "marker": ocr_has(lines, marker),
-                "lines": lines,
-            }
+            seen[path.name] = driver.missing_document_view(main_id, path, marker)
         record("documents_keep_memory_and_show_missing_state",
                any(str(a_path) in label for label in tab_values)
                and any(str(b_path) in label for label in tab_values)

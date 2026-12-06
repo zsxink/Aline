@@ -3,7 +3,7 @@
 
 在隔离 HOME 下启动一个真实窗口，按顺序核对：
 
-1. 打开一个 Markdown 文档，再打开甲图：图片成为独立标签，标题取文件名；
+1. 打开一个 Markdown 文档，再从文件树打开甲图：图片成为独立标签，标题取文件名；
 2. 甲图切到 1:1 再放大到 125%，拖拽改变平移；
 3. 乙图先以损坏字节打开：标签进入可重试失败态并保留路径；修复文件后
    重试成功，按适应模式显示；
@@ -75,8 +75,6 @@ INITIAL_FRAME = {"x": 120, "y": 80, "width": 1000, "height": 560}
 TALLER_FRAME = {"x": 120, "y": 80, "width": 1000, "height": 760}
 MIN_SATURATION = 102
 TOLERANCE = 100
-SCAN_TOP = 80.0
-SCAN_BOTTOM_MARGIN = 30.0
 
 # 夹具色避开界面语义色；绿色只属于乙图，红色只属于正文内嵌图。
 COLORS = {
@@ -151,25 +149,30 @@ def color_mask(image, color, tolerance=TOLERANCE, min_saturation=MIN_SATURATION)
     return ImageChops.multiply(mask, gate)
 
 
-def measure(shot, window):
+def measure(shot, window, content):
     """按颜色统计内容区内的像素数与包围盒（窗口逻辑点）。"""
-    image = Image.open(shot).convert("RGB")
+    with Image.open(shot) as screenshot:
+        image = screenshot.convert("RGB")
     width, height = image.size
     scale = width / float(window["width"])
-    top = min(height, int(SCAN_TOP * scale))
-    bottom = max(top, height - int(SCAN_BOTTOM_MARGIN * scale))
+    left, top, right, bottom = content
+    left = max(0, round(left * scale))
+    top = max(0, round(top * scale))
+    right = min(width, round(right * scale))
+    bottom = min(height, round(bottom * scale))
+    image = image.crop((left, top, right, bottom))
     report = {"scale": round(scale, 4), "shot": Path(shot).name}
     for name, color in COLORS.items():
-        region = color_mask(image, color).crop((0, top, width, bottom))
+        region = color_mask(image, color)
         box = region.getbbox()
         report[name] = {
             "pixels": region.histogram()[255],
             "bbox": None
             if box is None
             else [
-                round(box[0] / scale, 2),
+                round((box[0] + left) / scale, 2),
                 round((box[1] + top) / scale, 2),
-                round(box[2] / scale, 2),
+                round((box[2] + left) / scale, 2),
                 round((box[3] + top) / scale, 2),
             ],
         }
@@ -188,17 +191,22 @@ def percent_in(text):
 
 def capture(driver, window_id, name, note=""):
     """截图 + 系统文字识别 + 颜色统计 + 标签列表，组成一次观察。"""
-    lines = driver.capture_text(window_id, name)
+    lines = driver.capture_text(window_id, name, max_image_dimension=0)
     text = "\n".join(lines)
     window = driver.window_by_id(window_id)["bounds"]
-    colors = measure(driver.evidence / f"{name}.png", window)
     tabs_state = driver.elements(window_id, note or f"读取标签：{name}")
+    splitter = driver.find_label(tabs_state, "调整侧栏宽度", "AXSplitter")["frame"]
+    top = splitter["y"] - window["y"]
+    content = (splitter["x"] + splitter["w"] - window["x"], top,
+               window["width"], top + splitter["h"])
+    colors = measure(driver.evidence / f"{name}.png", window, content)
     return {
         "note": note or name,
         "text": text,
         "flat": re.sub(r"\s+", "", text),
         "percent": percent_in(text),
         "window": window,
+        "content": content,
         "tabs": driver.tab_labels(tabs_state),
         "colors": colors,
         "shot": f"{name}.png",
@@ -211,16 +219,17 @@ def summary(state):
         "percent": state.get("percent"),
         "text": state.get("text"),
         "window": state.get("window"),
+        "scale": state["colors"]["scale"],
         "tabs": state.get("tabs"),
         "pixels": {name: state["colors"][name]["pixels"] for name in COLORS},
     }
 
 
-def wait_for(driver, window_id, predicate, note, timeout=30.0, interval=0.7):
+def wait_for(driver, window_id, predicate, note, timeout=30.0, interval=0.7, *, shot="wait"):
     deadline = now() + timeout
     state = None
     while now() < deadline:
-        state = capture(driver, window_id, "wait")
+        state = capture(driver, window_id, shot)
         if predicate(state):
             return state
         time.sleep(interval)
@@ -295,6 +304,13 @@ def activate_tab(driver, window_id, name, note):
     driver.wait_title(window_id, name, note)
 
 
+def open_tree_image(driver, window_id, name, note):
+    state = driver.wait_tree_item(window_id, name, note)
+    row = driver.tree_item(state, name)
+    driver.click_token(window_id, row["element_token"], note)
+    driver.wait_title(window_id, name, note)
+
+
 def set_preview_enabled(driver, window_id, home, enabled):
     settings = SettingsDriver(driver.evidence, driver.ocr)
     settings.pid = driver.pid
@@ -337,19 +353,22 @@ def check_late_results(driver, window_id, fixture, record):
     open_and_wait(driver, window_id, fixture / "alpha.png", "打开延迟读取的甲图")
     loading = capture(driver, window_id, "injected-loading")
     record("delay_injection_reaches_loading",
-           LOADING_PHRASE in loading["flat"] and not alpha_visible(loading),
-           loading["text"])
+           LOADING_PHRASE in loading["flat"] and loading["percent"] is None
+           and not alpha_visible(loading) and tab_named(loading, "alpha.png") is not None,
+           summary(loading))
     activate_tab(driver, window_id, "doc.md", "加载期间切回文档")
     state = driver.elements(window_id, "读取甲图关闭钮")
     close = driver.close_button(state, "alpha.png")
     driver.click_token(window_id, close["element_token"], "关闭仍在加载的甲图")
     driver.wait_tab_count(window_id, 1)
-    time.sleep(DELAY_MS / 1000 + 1.0)
+    hold = DELAY_MS / 1000 + 1.0
+    start = time.monotonic()
+    time.sleep(hold)
     after = capture(driver, window_id, "injected-after-close")
     record("closed_tab_does_not_adopt_its_late_image_result",
            len(after["tabs"]) == 1 and tab_named(after, "doc.md") is not None
            and not alpha_visible(after) and after["colors"]["red"]["pixels"] > 100,
-           f"标签 {after['tabs']}，正文红色像素 {after['colors']['red']['pixels']}")
+           {"seconds_after_close": round(time.monotonic() - start, 3), **summary(after)})
 
 
 def compile_injector(directory):
@@ -388,8 +407,9 @@ def drag_pan(driver, window_id, state, note):
     """
     window = state["window"]
     scale = state["colors"]["scale"]
-    center_x = window["width"] / 2.0
-    center_y = SCAN_TOP + (window["height"] - SCAN_TOP - SCAN_BOTTOM_MARGIN) / 2.0
+    left, top, right, bottom = state["content"]
+    center_x = (left + right) / 2.0
+    center_y = (top + bottom) / 2.0
     from_x = center_x * scale
     from_y = center_y * scale
     to_x = (center_x + 120.0) * scale
@@ -401,6 +421,7 @@ def drag_pan(driver, window_id, state, note):
         "session": CAPTURE_SESSION,
         "include_accessibility_tree": False,
         "include_screenshot": True,
+        "max_image_dimension": 0,
         "screenshot_out_file": str(driver.evidence / "drag-frame.png"),
     }, "拖拽前建立截图上下文")
     attempts = []
@@ -437,11 +458,12 @@ def main():
     args = parser.parse_args()
     binary = args.binary.resolve()
     evidence = output_directory(CHECK_NAME)
+    print(f"证据 {display_path(evidence)}", flush=True)
     home = Path(tempfile.mkdtemp(prefix="aline-img-", dir="/tmp"))
     config = settings_file(home)
-    config.parent.mkdir(parents=True)
+    config.parent.mkdir(parents=True, mode=0o700)
     config.write_text('[general]\nlanguage = "zh-CN"\n', encoding="utf-8")
-    fixture = Path(tempfile.mkdtemp(prefix="aline-m5-image-tabs-fixture-"))
+    fixture = Path(tempfile.mkdtemp(prefix="aline-img-", dir="/tmp"))
     ocr_dir = Path(tempfile.mkdtemp(prefix="aline-m5-image-tabs-ocr-"))
     socket = real_cua_socket()
     os.environ["ALINE_CUA_SOCKET"] = socket
@@ -472,6 +494,8 @@ def main():
         "binary_bytes": binary.stat().st_size,
         "binary_sha256": sha256(binary),
         "host": subprocess.check_output(["sw_vers"], text=True).strip(),
+        "architecture": subprocess.check_output(["uname", "-m"], text=True).strip(),
+        "media_budget_override": False,
         "preview_delay_ms": DELAY_MS if args.late_results else None,
         "home": display_path(home),
         "fixture": display_path(fixture),
@@ -490,6 +514,7 @@ def main():
         write_json(evidence / "checks.json", checks)
         if not passed:
             raise DriverError(f"{name}: {detail}")
+        print(f"PASS {name}", flush=True)
 
     try:
         driver.pid = process.pid
@@ -513,12 +538,14 @@ def main():
             print(f"延迟回执检查全部通过，证据 {display_path(evidence)}")
             return 0
 
-        # 1. 打开文档，再打开甲图。
+        # 1. 打开文档，再从文件树实际新开甲图。
         open_and_wait(driver, main_id, fixture / "doc.md", "打开文档")
         driver.wait_tab_count(main_id, 1)
-        open_and_wait(driver, main_id, fixture / "alpha.png", "打开甲图")
-        state = wait_for(driver, main_id, alpha_visible, "等待甲图适应视图")
-        base = capture(driver, main_id, "case-alpha-fit")
+        driver.open_folder(main_id, fixture)
+        open_tree_image(driver, main_id, "alpha.png", "从文件树打开甲图")
+        wait_tree_selection(driver, main_id, "alpha.png")
+        base = wait_for(driver, main_id, alpha_visible, "等待甲图适应视图",
+                        shot="case-alpha-fit")
         fit_alpha = base["percent"]
         write_json(evidence / "case-alpha-fit.json", {
             **summary(base),
@@ -566,7 +593,7 @@ def main():
         open_and_wait(driver, main_id, fixture / "beta.png", "打开损坏的乙图")
         state = wait_for(driver, main_id,
                          lambda s: matches_phrase(s["flat"], UNSUPPORTED_PHRASE),
-                         "等待乙图失败说明")
+                         "等待乙图失败说明", shot="case-beta-error")
         write_json(evidence / "case-beta-error.json", {
             **summary(state),
             "has_retry": "重试" in state["flat"],
@@ -586,7 +613,7 @@ def main():
         click_button(driver, main_id, "重试", "修复后重试乙图")
         state = wait_for(driver, main_id,
                          lambda s: s["percent"] is not None and beta_visible(s),
-                         "等待乙图重试成功")
+                         "等待乙图重试成功", shot="case-beta-retry")
         beta_fit = state["percent"]
         write_json(evidence / "case-beta-retry.json", {
             **summary(state),
@@ -639,7 +666,7 @@ def main():
         open_and_wait(driver, main_id, fixture / "alpha.png", "重复打开甲图")
         state = wait_for(driver, main_id,
                          lambda s: s["percent"] == alpha_percent and alpha_visible(s),
-                         "等待复用甲图视口")
+                         "等待复用甲图视口", shot="case-same-path-reuse")
         edge = column_edge(state)
         write_json(evidence / "case-same-path-reuse.json", {
             **summary(state),
@@ -662,20 +689,24 @@ def main():
         set_preview_enabled(driver, main_id, home, False)
         state = wait_for(driver, main_id,
                          lambda s: matches_phrase(s["flat"], DISABLED_PHRASE),
-                         "等待暂停说明")
+                         "等待甲图暂停说明", shot="case-preview-disabled-alpha")
+        activate_tab(driver, main_id, "beta.png", "切到已暂停的乙图")
+        paused_beta = wait_for(driver, main_id,
+                               lambda s: matches_phrase(s["flat"], DISABLED_PHRASE),
+                               "等待乙图暂停说明", shot="case-preview-disabled-beta")
         write_json(evidence / "case-preview-disabled.json", {
-            **summary(state),
-            "has_alpha_path": "alpha.png" in state["flat"],
-            "alpha_pixels": state["colors"]["magenta"]["pixels"],
-            "note": "插件关闭后当前图片标签显示暂停说明并保留路径，图像不再绘制",
+            "alpha": summary(state),
+            "beta": summary(paused_beta),
+            "note": "插件关闭后两个图片标签均显示暂停说明并保留路径",
         })
         record("disabling_preview_pauses_every_image_tab",
-               matches_phrase(state["flat"], DISABLED_PHRASE)
-               and "alpha.png" in state["flat"]
-               and state["colors"]["magenta"]["pixels"] == 0
-               and len(state["tabs"]) == 3,
-               f"标签数 {len(state['tabs'])}；暂停说明="
-               f"{matches_phrase(state['flat'], DISABLED_PHRASE)}")
+               len(state["tabs"]) == 3 and state["tabs"] == paused_beta["tabs"]
+               and all(tab_named(view, name) == f"{name} — {(fixture / name).resolve()}"
+                       and view["percent"] is None
+                       and not alpha_visible(view) and not beta_visible(view)
+                       for name, view in (("alpha.png", state), ("beta.png", paused_beta))),
+               f"两个标签均暂停且保留路径；标签数 {len(state['tabs'])}")
+        activate_tab(driver, main_id, "alpha.png", "回到甲图后尝试打开其它图片")
 
         # 面板确认偶尔丢失（面板已关但选择未送达）：以拦截说明是否出现
         # 判定送达，未出现时清理遗留窗口后整轮重开，避免把投递失败当作产品缺陷。
@@ -734,7 +765,7 @@ def main():
         body = wait_for(driver, main_id,
                         lambda s: s["percent"] is None
                         and s["colors"]["red"]["pixels"] > 100,
-                        "等待暂停期间的正文图片")
+                        "等待暂停期间的正文图片", shot="case-inline-image-while-disabled")
         write_json(evidence / "case-inline-image-while-disabled.json", {
             **summary(body),
             "red_pixels": body["colors"]["red"]["pixels"],
@@ -762,7 +793,7 @@ def main():
         set_preview_enabled(driver, main_id, home, True)
         state = wait_for(driver, main_id,
                          lambda s: s["percent"] == alpha_percent and alpha_visible(s),
-                         "等待甲图恢复手动视口", timeout=40.0)
+                         "等待甲图恢复手动视口", timeout=40.0, shot="case-reenabled-manual")
         edge = column_edge(state)
         write_json(evidence / "case-reenabled-manual.json", {
             **summary(state),
@@ -782,7 +813,7 @@ def main():
         activate_tab(driver, main_id, "beta.png", "启用后切到乙图")
         beta_after = wait_for(driver, main_id,
                               lambda s: s["percent"] is not None and beta_visible(s),
-                              "等待乙图按新视口重新适应")
+                              "等待乙图按新视口重新适应", shot="case-reenabled-fit")
         write_json(evidence / "case-reenabled-fit.json", {
             **summary(beta_after),
             "fit_before": beta_fit,
@@ -797,14 +828,12 @@ def main():
                f"适应百分比 {beta_fit}→{beta_after['percent']}；"
                f"绿色像素 {beta_after['colors']['green']['pixels']}")
 
-        driver.open_folder(main_id, fixture)
         selected = wait_tree_selection(driver, main_id, "beta.png")
-        driver.click_tree_item(main_id, "alpha.png", "从文件树定位甲图")
-        driver.wait_title(main_id, "alpha.png", "文件树定位原有甲图标签")
+        open_tree_image(driver, main_id, "alpha.png", "从文件树定位原有甲图")
         selected += wait_tree_selection(driver, main_id, "alpha.png")
         tree_preview = wait_for(
             driver, main_id, lambda s: s["percent"] == alpha_percent and alpha_visible(s),
-            "等待从文件树定位的图片保留原视口")
+            "等待从文件树定位的图片保留原视口", shot="case-tree-preview")
         activate_tab(driver, main_id, "doc.md", "从标签栏切回文档")
         selected += wait_tree_selection(driver, main_id, "doc.md")
         record("tree_selection_follows_image_tabs_and_tree_open_reuses_viewport",
@@ -841,8 +870,9 @@ def main():
         summary_lines = ["M5 任务 3.4/8.1 真窗取证：全部检查通过", ""]
         summary_lines += [
             f"- {check['name']}: {check['detail']}" for check in checks]
-        write_text(evidence / "summary.txt", "\n".join(summary_lines) + "\n")
-        print("\n".join(summary_lines))
+        summary_path = evidence / "summary.txt"
+        write_text(summary_path, "\n".join(summary_lines) + "\n")
+        print(summary_path.read_text(encoding="utf-8"), end="")
         return 0
     except (DriverError, CuaError, subprocess.TimeoutExpired) as error:
         write_text(evidence / "failure.txt", str(error))
