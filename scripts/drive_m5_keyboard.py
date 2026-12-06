@@ -125,11 +125,18 @@ class Driver(MoveEntryDriver):
     def escape_native_panel(self, panel, note):
         # 部分 NSAlert / NSOpenPanel 的截图窗号与实际键窗不同。
         # 只在测试进程前台且具体面板仍可见时向当前原生键窗发送。
-        front = json.loads(subprocess.check_output(
-            [str(self.platform_probe), "--window-order", str(self.pid)], text=True, timeout=8))
+        def front_window():
+            return json.loads(subprocess.check_output(
+                [str(self.platform_probe), "--window-order", str(self.pid)], text=True, timeout=8))
+
         visible = any(window["window_id"] == panel and window.get("is_on_screen")
                       for window in windows(self.cua, self.pid))
-        if not visible or front["front_pid"] != self.pid:
+        front = front_window()
+        if visible and front["front_pid"] != self.pid:
+            self.cua.call("bring_to_front", {"pid": self.pid, "window_id": panel, "session": SESSION},
+                          "恢复测试进程当前的原生面板")
+            front = front_window()
+        if not visible or front["front_pid"] != self.pid or panel not in front["front_to_back"]:
             raise DriverError(f"前台测试面板未确认：{front}")
         self.cua.call("press_key", {"scope": "desktop", "key": "escape", "session": SESSION}, note)
         after(lambda: not any(window["window_id"] == panel and window.get("is_on_screen")
@@ -138,7 +145,9 @@ class Driver(MoveEntryDriver):
     def settings_focus_border(self, window, label, name, *, last=False):
         state = self.shot(window, name)
         bounds, scale = state["window_bounds"], state["screenshot_scale"]
-        matches = [element for element in self.buttons(state) if element.get("label") == label]
+        nodes = (state.get("elements") or []) + (state.get("observations") or [])
+        matches = [element for element in nodes
+                   if element.get("role") == "AXButton" and element.get("label") == label]
         frame = matches[-1 if last else 0]["frame"]
         left, top = ((frame[k] - bounds[k]) * scale for k in ("x", "y"))
         right, bottom = left + frame["w"] * scale, top + frame["h"] * scale
@@ -156,6 +165,46 @@ class Driver(MoveEntryDriver):
             ]
         return sum(blue > 170 and blue - red > 80 and green - red > 35
                    for red, green, blue in points)
+
+    def settings_section(self, window, name, expected, unselected):
+        state = self.shot(window, name)
+        bounds, scale = state["window_bounds"], state["screenshot_scale"]
+        back = self.button(state, "返回编辑器")["screenshot_frame"]
+        with Image.open(self.evidence / f"{name}.png") as screenshot:
+            image = screenshot.convert("RGB")
+            samples = []
+            for label in (expected, unselected):
+                button = self.button(state, label)["screenshot_frame"]
+                samples.append(image.getpixel((button["x"] + button["w"] - round(10 * scale),
+                                               button["y"] + button["h"] // 2)))
+            # Breadcrumb 没有 AX 节点。由同窗截图裁剪返回键右侧的标题。
+            with tempfile.TemporaryDirectory(prefix="aline-m5-breadcrumb-") as directory:
+                path = Path(directory) / "breadcrumb.png"
+                left = back["x"] + back["w"]
+                image.crop((left, back["y"], left + round(130 * scale),
+                            back["y"] + back["h"])).save(path)
+                result = subprocess.run([str(self.ocr), str(path), "zh-Hans", "en-US"],
+                                        capture_output=True, text=True, check=True, timeout=30)
+        title = "".join("".join(json.loads(result.stdout)["lines"]).split())
+        selected, other = samples
+        return {"breadcrumb": title, "expected": expected, "navigation_pixels": samples,
+                "window_y": bounds["y"],
+                "matches": title == expected and selected[2] - selected[0] > other[2] - other[0] + 8}
+
+    def scroll_settings_to_top(self, window):
+        state = self.shot(window, "settings-wheel-target")
+        bounds, scale = state["window_bounds"], state["screenshot_scale"]
+        self.cua.call("scroll", dict(pid=self.pid, window_id=window, session=SESSION,
+                                     x=round(bounds["width"] * 0.80 * scale),
+                                     y=round(bounds["height"] * 0.45 * scale),
+                                     direction="up", amount=50, delivery_mode="foreground"),
+                      "滚动设置正文向上，保留内联输入焦点")
+
+    def settings_button_below_window(self, window, label):
+        state = self.exact(window, "核对内联控件滚出视口")
+        bounds = state["window_bounds"]
+        button = self.find_label(state, label, "AXButton")["frame"]
+        return button if button["y"] >= bounds["y"] + bounds["height"] else None
 
 
 def check_overflow(driver, window, files, frame):
@@ -188,7 +237,7 @@ def check_overflow(driver, window, files, frame):
     driver.set_frame(window, frame)
 
 
-def check_settings(driver, window):
+def check_settings(driver, window, config):
     driver.hotkey(window, ["cmd", ","], "快捷键打开设置")
     after(lambda: driver.has_button(window, "返回编辑器"), "设置页未打开")
     border = [driver.settings_focus_border(window, "返回编辑器", "settings-first")]
@@ -199,6 +248,7 @@ def check_settings(driver, window):
     driver.press_shift_tab(window, "从首项向后回绕")
     # 返回按钮应该失去焦点，下一次正向 Tab 回到首项。
     border.append(driver.settings_focus_border(window, "重置此分区", "settings-wrap-backward", last=True))
+    end = driver.settings_section(window, "settings-keyboard-section-end", "代码高亮", "通用")
     driver.press(window, "tab", "从末项正向回到首项")
     border.append(driver.settings_focus_border(window, "返回编辑器", "settings-wrap-forward"))
     driver.record_check("settings_tab_and_shift_tab_cycle",
@@ -233,8 +283,61 @@ def check_settings(driver, window):
     first_body = driver.settings_focus_border(window, "跟随系统语言", "settings-forward-reveal")
     driver.record_check("settings_tab_reveals_offscreen_control", first_body > 30,
                         {"focus_border_pixels": first_body})
+    start = driver.settings_section(window, "settings-keyboard-section-start", "通用", "代码高亮")
+    driver.record_check("settings_keyboard_scroll_keeps_section_in_sync",
+                        end["matches"] and start["matches"], {"last": end, "first": start})
+    check_inline_formula(driver, window, config)
     driver.press(window, "escape", "Escape 关闭设置页")
     after(lambda: driver.has_button(window, "源码"), "Escape 未关闭设置页")
+
+
+def check_inline_formula(driver, window, config):
+    trigger = "自定义背景颜色…"
+
+    def editor_open():
+        state = driver.exact(window, "核对公式颜色输入框")
+        return any(element.get("label") == "#RRGGBB" for element in state["elements"])
+
+    def edit_color(value):
+        driver.activate(window, "公式")
+        state = after(lambda: driver.has_button(window, trigger), "公式颜色按钮未出现")
+        driver.click_element(window, driver.button(state, trigger), "打开公式颜色输入", pixel=True)
+        after(editor_open, "公式颜色输入未打开")
+        driver.hotkey(window, ["cmd", "a"], "选中公式背景色")
+        driver.type_text(window, value)
+
+    def offscreen_confirm():
+        driver.scroll_settings_to_top(window)
+        return after(lambda: driver.settings_button_below_window(window, "确认"),
+                     "确认控件仍在窗口内")
+
+    def background():
+        formula = config.read_text().partition("\n[formula]\n")[2].partition("\n[")[0]
+        return next((line.removeprefix('background = "').removesuffix('"')
+                     for line in formula.splitlines() if line.startswith('background = "')), None)
+
+    edit_color("#19A8D1")
+    offscreen_forward = offscreen_confirm()
+    driver.press(window, "tab", "向前 Tab 聚焦屏外确认")
+    forward = driver.settings_focus_border(window, "确认", "settings-inline-tab")
+    driver.press(window, "tab", "聚焦取消")
+    offscreen_backward = offscreen_confirm()
+    driver.press_shift_tab(window, "反向 Shift-Tab 聚焦屏外确认")
+    backward = driver.settings_focus_border(window, "确认", "settings-inline-shift-tab")
+    driver.press(window, "return", "Enter 保存公式背景色")
+    saved = after(lambda: background() == "#19a8d1" and not editor_open(),
+                  "确认后背景色未保存或内联面板仍打开")
+
+    edit_color("#33A921")
+    driver.press(window, "tab", "聚焦确认")
+    driver.press(window, "tab", "聚焦取消")
+    cancel = driver.settings_focus_border(window, "取消", "settings-inline-cancel")
+    driver.press(window, "return", "Enter 取消公式背景色修改")
+    after(lambda: not editor_open(), "取消后内联面板仍打开")
+    driver.record_check("settings_inline_tab_reveal_preserves_confirm_and_cancel",
+                        min(forward, backward, cancel) > 30 and saved and background() == "#19a8d1",
+                        {"offscreen_forward": offscreen_forward, "offscreen_backward": offscreen_backward,
+                         "focus_border_pixels": [forward, backward, cancel], "persisted": background()})
 
 
 def check_document(driver, window, files, originals):
@@ -399,7 +502,7 @@ def main():
                 "locale": "zh-CN",
             })
             check_overflow(driver, window, files, sample["window_bounds"])
-            check_settings(driver, window)
+            check_settings(driver, window, settings_file(home))
             check_document(driver, window, files, originals)
             check_tree_and_move(driver, window, folder)
         finally:
