@@ -1,6 +1,6 @@
 # Aline V1 实现前验证清单
 
-更新日期：2026-11-25
+更新日期：2026-12-06
 需求依据：[V1 PRD 0.9](./v1-prd.md)  
 评审记录：[产品问题批阅归档](./archive/2026-10-28-v1-open-questions.md) · [架构问题确认归档](./archive/2026-10-29-v1-architecture-decisions.md) · [Rust 与引擎问题确认归档](./archive/2026-10-29-rust-style-decisions.md) · [UI 问题确认归档](./archive/2026-10-29-ui-decisions.md) · [插件问题确认归档](./archive/2026-10-29-plugin-decisions.md) · [主题决定归档](./archive/2026-10-29-theme-decisions.md)
 
@@ -84,6 +84,30 @@
 | V-04 主题与字体 | 用合法与越界主题包、授权/未授权字体、静态预览与原生能力样本衡量 schema 数值、包体/解压上限、字体激活与透明背景；预期非法包拒绝且不改当前主题，字体失败有回退，透明不支持时同色不透明。 | M4 任务 1.4 冻结默认配置与上限，5.1/5.2/5.3 按其实现，1.5 完成依赖准入，M6 回归。 |
 | V-06 资源 | 对文档、单段、表格、图片像素/解码、公式/图表及主题 ZIP/字体分别试验正常、边界、越界和取消；预期保留源文并给出拒绝或降级，无部分发布。4 MiB 为默认源码视图的切换条件，阈值可配置。 | M4 任务 1.4 用实测确定各预算，任务 5.5 核对会话汇总生命周期，M6 回归。 |
 
+## M5 阶段出口核对
+
+2026-12-06 按[架构 §13](./v1-architecture.md)及[决定 §45](./decisions.md#45-2026-11-23-当前开发验收仅限-macos)，M5 当前开发出口在 macOS 27.2.1 (26B131) arm64、简体中文、已测 2× 与对应文件夹具范围内通过。标签、多窗与关闭、文件树与同卷路径事务、系统打开与单实例、末次工作区偏好均有相应证据。M6 的 M5 开发阶段前置已满足。正式发布仍须核验三平台及各 V 项，Windows、Linux、Intel Mac、其他系统版本和缩放明确未测。现场证据在 `logs/validation/m5-application-shell/`，下表的运行号均相对该目录。
+
+| PRD 验收项 | M5 已核对的证据 | 失败、拒绝及未覆盖边界 |
+|---|---|---|
+| AC-05 保存与恢复 | `run-20261204-m5-2.4-post-migration/` 的真实窗复验涵盖去抖自动保存、恢复代落盘和恢复只入内存。无头用例涵盖分文档计时、后台文档和迟到写盘回执按所有者结算。 | 批量关闭遇保存失败时停止，剩余标签保留（`run-6947zv1n/`）。组合等待沿用 V-08 既有真实 IME 分项，M5 不把全套输入法与关闭交错推定为通过。 |
+| AC-06 外改与可撤销重载 | 无头用例覆盖同尺寸同 mtime 外改、干净重载和冲突后可撤销载入，后台回执只更新原文档。临时 APFS 卷实窗删除后，两个已开文档保持内存内容并显示磁盘缺失（`run-vt_vpxru/`）。 | 回收站拒绝、脏文档拦截及取消均保全原件与恢复材料。两种重载入口与所有外改时序的联合原生矩阵、其他文件系统仍待验证。 |
+| AC-07 多标签、多窗口与工作区 | `run-db2fqxsa/` 标签栏 15/15，`run-6947zv1n/` 关闭与退出 17/17，`run-g1qqfim6/` 工作区偏好及恢复 21/21。常规重启单窗无标签，关闭工作区保留输入和撤销，旧根不复活。Finder、命令行及重复启动证据见 V-01。 | 取消原生关窗或退出保持进程可操作，保存失败停止关闭，恢复认领只由一个窗口执行（`run-2djentsp/`）。其他平台的关闭、关联和单实例实现待验。 |
+| AC-10 生产图片与事务 | `run-2_6aoir8/` 17/17 补上 M4 未测的未命名插图链，覆盖两文档资源隔离、首存重试、跨目录另存、重命名、撤销后的恢复代及重做。 | 取消选址、部分复制和文档写失败均核对了源字节和仍被引用的材料。早轮重命名后原生标题陈旧，修复后文档复验通过，图片旁证 2/2（`run-jcekb1t4/`）。卷、其他资源策略及掉电矩阵仍开放。 |
+| AC-15 界面与键盘 | 文件菜单与门控 22/22（`run-wrxic0dm/`），中文键盘链 13/13（`run-afddzoz3/`）。420×580 点窄窗双向揭示标签，关闭中间标签后可直接在右邻输入，设置焦点描边、查找归还和切语言保选区均有实窗记录。双语 catalog 自动检查通过。 | 早轮复现设置焦点在屏外及分区指示不随键盘滚动，返修后正反向揭示和分区同步复验通过。滚动条拖动及惯性滚动的分区同步沿用 §47/48 登记边界。完整界面与降级反馈矩阵仍开放。 |
+| AC-18 文件树移动、删除与路径同步 | 拖动及键盘移动 12/12（`run-ru5ioi6e/`），真实文件竞争 7/7（`run-z6s119b2/`），回收站 11/11（`run-vt_vpxru/`）。无头实文件集成核验脏文档、图片及另一窗根的重绑，恢复记录按新路径重新发布。 | 冲突、权限失败、源身份替换与取消保留原件。已发布未确认的分支在受控故障中停止后续写入并重观测。跨卷探针双向返回 EXDEV，生产移动拒绝该情形。树外拖入可作为打开文件的入口，未作为树内移动或导入开放。 |
+| AC-19 图片标签 | 生产配置 17/17（`run-79lu7i0w/`），两图一文、独立视口、同路径复用、树选中、损坏后重试、插件停复及重启均已核对。延迟注入单列 4/4（`run-6zv_06y2/`）。 | 停用拦截新预览且正文图片仍可读。后台图片标签关闭后，10 秒注入的迟到结果未使其复活。完整图片格式、网络资源边界和跨缩放矩阵仍归 V-03。 |
+| AC-20 设置、语言与布局 | 两窗设置、换行、主题和插件传播 11/11（`run-8pjhhg1s/`），双窗设置合并、过期或写入失败 9/9（`run-2djentsp/`）。工作区偏好 21/21（`run-g1qqfim6/`），切语言保输入及撤销见 `run-afddzoz3/`。 | 设置写入失败保留磁盘，迟到偏好不复活旧根。按决定 §24 人工界面取证使用中文，语言切换用例验证编辑状态连续性。完整外观、换行与跨平台持久化矩阵待验。 |
+
+| 发布验证 | 当前平台阶段依据 | 仍待完成 |
+|---|---|---|
+| V-01 | 系统 URL、命令行、原生文件拖入 19/19（`run-5z41hq26/`），实际双进程 19/19（`run-i98rb27w/`），Finder、真实替身与默认处理程序 22/22（`run-57j1dhs3/`）。延迟解析错帧用例单列为无头故障验证。 | 一轮 Finder 前台切换失败已保留，最终轮确认前台、原窗和原草稿。Windows 命名管道、Linux 套接字、其他系统关联和安装形态见 7.4 待补矩阵。 |
+| V-03 | M4 图片六项回归已在生产配置重跑，关闭后迟到结果另走注入轮。 | 完整图片、公式、Mermaid、协议及其与 DPI/平台组合待验。 |
+| V-08 | 后台保存、外改和恢复，工作区打开/关闭，生产图片迁移，同卷拖动与键盘移动、真实回收站及拒绝均有上表对应证据。 | 未获得跨卷复制、校验、删除的生产证据，未开放树外拖入作为移动。真实系统掉电、网络卷、完整权限与平台事务矩阵待验。 |
+| V-09 | 侧栏与标签、设置快捷键一览、正反向焦点揭示与分区同步、查找与切语言、关闭邻接及树键盘链已按本机尺寸取证。 | 非 2×、其他平台及完整视觉/设置矩阵待验。额外的尾随换行多行源码 Cmd+A 探测输入投递未确认，已留 V-07 待定位（`run-mtv93x1k/`）。 |
+
+独立审查按 8.3 核对身份注册、路径发布、设置传播和退出重入。后续 7.3 的旧输入帧与 8.2 的设置焦点返修复核均无剩余阻塞问题（`run-3ywfu6ue/`、`run-wz3f5ftl/`）。8.4 的格式、Clippy、workspace 测试与隔离离线统一入口通过。统一入口 39 项均 exit 0，八成员 lint 继承有效，workspace 测试共 1831 通过、0 失败、4 忽略，其中 `aline-ui` 989 通过、2 忽略。8.2 的一次恢复配额锁竞争在单跑及 8.4 两次 workspace 测试中均未复现，持锁者未确认。旧隔离缓存缺失的一次启动拒绝已保留，离线副本复跑结果见 `run-20261206-8-4/workspace-gates-retry/summary.json`。
+
 ## V-01 · 三平台兼容与发布矩阵
 
 2026-10-31 M0 组 9 分项：当前 macOS arm64 的正式 workspace 统一门禁为 19/19 exit 0、312 passed，见[9.1 原始记录（历史）](https://github.com/zsxink/Aline/blob/59d601242775db5e08f53d03a5d2b5c46154eaf0/docs/validation/m0-engine-foundation/group-9/step-9.1/report.md)。它只覆盖无窗口工程与纯状态基础；`--all-targets` 和目标依赖图解析不代表其他 OS/架构构建。**2026-11-11 现状更正：** M1 原生 macOS 冒烟已执行（真实单窗显示/退出、文件打开/取消/关闭、14 项主窗窗口矩阵，见 V-09 段），后续 Windows/Linux、Intel Mac/低系统版本与安装/真实输入仍未执行，**V-01 仍未整项通过**；完整交接见[E6（历史）](https://github.com/zsxink/Aline/blob/59d601242775db5e08f53d03a5d2b5c46154eaf0/docs/validation/m0-engine-foundation/group-9/step-9.5/report.md)。
@@ -112,7 +136,7 @@ M0 兼容目标登记（2026-10-30，目标候选，不代表支持或验证通�
 
 **2026-12-04 M5 任务 7.4 三平台实现与真机取证缺口（未新增平台证据）：** 按[决定 §45](./decisions.md#45-2026-11-23-当前开发验收仅限-macos)作阶段判断：当前开发验收只覆盖 macOS arm64、简体中文、已测 2× 缩放；Windows、Linux、Intel Mac、其他系统版本与缩放仍是明确未测项，不由 macOS 结果推定。正式 V1 三平台同发与 V-01～V-09 发布门禁不变。本节只登记可重放步骤、期望与缺口，不运行 Windows/Linux，也不改变任一 V 项或 AC 状态。
 
-**单实例端点。** 现状：`app/src/platform/single_instance.rs` 已实现锁文件选主与转交套接字（端点目录 0700、套接字 0600、锁文件创建为 0600、套接字路径上限 100 字节；请求体上限 64 KiB、最多 64 个绝对路径、单路径 4096 字节；连接期限 2 s、单连接读写期限 5 s、重试 10 ms；同号请求重放首次回执，去重上限 128）。但 `app/src/lib.rs` 只在 `target_os = "macos"` 暴露该模块，`aline-source/src/fs.rs` 的 `try_lock_exclusive` 在非 macOS 返回 `UnsupportedPlatform`；端点尚未接入 `app/src/main.rs` 与窗口打开路由（7.1/7.2 未完成）。
+**单实例端点。** 2026-12-04 任务 7.4 记录时：`app/src/platform/single_instance.rs` 已实现锁文件选主与转交套接字（端点目录 0700、套接字 0600、锁文件创建为 0600、套接字路径上限 100 字节；请求体上限 64 KiB、最多 64 个绝对路径、单路径 4096 字节；连接期限 2 s、单连接读写期限 5 s、重试 10 ms；同号请求重放首次回执，去重上限 128）。但 `app/src/lib.rs` 只在 `target_os = "macos"` 暴露该模块，`aline-source/src/fs.rs` 的 `try_lock_exclusive` 在非 macOS 返回 `UnsupportedPlatform`；端点尚未接入 `app/src/main.rs` 与窗口打开路由（当时 7.1/7.2 未完成）。当前 macOS 已接入，实际双进程与窗口结果见 [M5 阶段出口核对](#m5-阶段出口核对)。
 
 macOS 可重放步骤（当前可执行，仅协议与双进程层）：
 
@@ -657,6 +681,12 @@ M0 编码基础证据（2026-10-31）：行尾边界金样已固定 CR-X-LF 删�
 
 ## V-09 · 视觉尺寸、默认值与平台状态
 
+**2026-12-06 M5 8.2 中文实窗键盘分项（V-09 仍未整项通过）。** macOS 27.2.1（26B131）arm64，原生截图实测 2×，常用窗口 960×672 点、窄窗口 420×580 点。隔离 HOME 执行 `python3 scripts/drive_m5_keyboard.py`，13 项断言全部通过。四标签在窄窗两向回绕时揭示首项及长名末项，且右侧新建及列表按钮仍在窗内。文件树由 Shift-Tab 定位树头，Enter 收起目录。Shift-F10、方向键和 Enter 从树菜单进入“移动到…”，Escape 取消不改源文件或目标目录，回到原树行后可直接重新打开菜单。原生文件菜单名称、顺序与门控另见 M5 3.5 的 `logs/validation/m5-application-shell/run-wrxic0dm/`，键盘移动成功与磁盘结果见 M5 6.4 的 `logs/validation/m5-application-shell/run-ru5ioi6e/`。
+
+设置页快捷键一览实显关闭设置、正反向焦点键，Escape 关闭弹窗并回到触发按钮。逆向环回末项时，焦点描边可见，工具栏标题与侧栏选中均到代码高亮。正向进入原先在视口外的语言控件时，焦点描边可见，两处均归通用。公式颜色确认控件在两向切换前均被滚至 y=3326 点，窗口可见范围为 y=158～830 点。Tab、Shift-Tab 聚焦后控件都出现在 y=793 点，焦点描边可见。Enter 确认写入 `#19a8d1`，再编辑后经取消键按 Enter，持久化值仍为 `#19a8d1`。PDF 页边距确认、取消与主题说明也接入同一几何上报，实窗内联取证使用公式颜色。修复前，环回时末项 AX 框起点 y=3582.5 点，已出窗口，Enter 却能重置隔离配置中的代码高亮。原对照 `logs/validation/m5-application-shell/run-_zd_lw5g/`，早期视觉分区偏差 `logs/validation/m5-application-shell/run-irwbz8hv/settings-wrap-backward.png`。
+
+Cmd+F 将输入送入查找框，Escape 还给原源码选区。应用内切换语言并切回中文后，草稿与选区保留，替换及撤销均作用于原标签，磁盘字节不变。Cmd+W 保护中间脏标签，Escape 保留草稿与选区。明确选择放弃后，右邻 `right.md` 被选中，无需点正文即可继续输入。实窗证据 `logs/validation/m5-application-shell/run-afddzoz3/`。中英 catalog 的键集、占位符和直接文案守卫均通过，证据 `logs/validation/ui-catalog/run-uji3u_u9/` 与 `logs/validation/ui-catalog/run-5jolakly/`。本分项只覆盖上述键盘链，其他系统、缩放、完整主题矩阵和真实输入法组合不计入本轮。另用带尾随换行的多行源码探测 Cmd+A 后键入，截图只有末行光标且正文未变，两次投递均未得到工具确认，原因待 V-07 单独定位，见 `logs/validation/m5-application-shell/run-mtv93x1k/`。
+
 **2026-11-03 M1 启动语言分项（历史，裁决前）：** `aline` 通过锁定 `sys-locale@0.3.2` 读取 macOS 首选语言列表首项，中文/英语选择双语内嵌 catalog；首项缺失或不支持时回退英语并在窗口显示说明。实际 macOS 首选项最初为 `zh-Hans-CN`；临时把系统 `AppleLanguages` 偏好改为 `en-US` 后，以当前用户默认启动参数运行原生 app，窗口标题为 “Aline”，空状态为 “Open a Markdown document to start reading.”，见 `logs/validation/m1-single-window-readonly/2026-11-03-continue-02/catalog-en/english-empty-window.png`。测试后恢复 `zh-Hans-CN`；`AppleLocale` 为 `zh_CN`，provider 依据首选语言列表而非 locale 字段。当前截图是在回退提示接线前取得；正常英语文案相同。catalog 正反例与启动语言映射/空列表回退测试已运行，当前新增 catalog keys 的专项复跑待记录。此分项不表示完整 V-09/AC-15 通过。按[决定 §24](./decisions.md#24-2026-11-03-验证取证只做中文)，后续该分项复跑只核对中文启动，英文观测不再作为必需步骤。
 
 **2026-11-03 M1 主窗骨架分项（部分，非 V-09 整项通过）：** 按 UI §4.1 的原型对照实现工具栏行 44px、内容区 `flex_1`、状态栏行 28px 的三段主窗。内容列按 border-box 880（含左右各 56，文本宽 768），首末行垂直留白 40/100，窄窗 ≤900 取 28/30/80、≤600 取 20/24/60，正文 16px/行高 28（16×1.75）；这些仍是实验候选，未冻结。代码侧实际取得：`geometry.rs` 为唯一几何数值源（`rg` 仅一处定义），5 例几何边界、5 例统计口径、12 例只读布局、9 例只读文档测试通过，`cargo test -p aline-ui --lib` 61 passed/1 ignored；完整 workspace 门禁、`check_workspace.py` 与 engineering/lints/safety/public-api 检查全部通过，证据 `logs/validation/m1-single-window-readonly/2026-11-03-continue-04/`。工具栏只渲染品牌区与文档打开时的“编辑模式”组，状态栏只渲染字符数、行数、未就绪占位与模式标签，无文档态不显示统计。**未测边界：** 真实 macOS 窗口的三段顺序截图、模式按钮键盘焦点、统计 A→B 序列与未就绪/零值截图、双视图往返列宽对比、三档窄窗截图、中文界面裁切仍未取得；验证期间多数检查在会话锁定（`CGSSessionScreenIsLocked`）下进行，未尝试解锁或绕过。2026-11-03 会话解锁后仅补做 11.3：无文档态与打开 README 后的窗口品牌区截图、图标资源身份检查通过，证据 `logs/validation/m1-single-window-readonly/2026-11-03-continue-05/brand/`；该截图不替代其余 V-09 项。Windows 10/Intel Mac/Linux、显示缩放与完整主题/字体矩阵未测。本分项不表示 V-09、AC-15 或 AC-20 整项通过。
@@ -715,10 +745,12 @@ M0 编码基础证据（2026-10-31）：行尾边界金样已固定 CR-X-LF 删�
 
 | 编号 | 当前状态 | 规范/实验/产物证据 | 受影响需求 | 结论及回写日期 |
 |---|---|---|---|---|
-| V-01 | M0 工程/目标登记已有分项；M1 macOS arm64 原生冒烟已按分项执行；Windows 10/Intel Mac/Linux 原生发布矩阵未完成 | [E1（历史）](https://github.com/zsxink/Aline/blob/59d601242775db5e08f53d03a5d2b5c46154eaf0/docs/validation/m0-engine-foundation/group-9/step-9.2/report.md)、[E6/M1 交接（历史）](https://github.com/zsxink/Aline/blob/59d601242775db5e08f53d03a5d2b5c46154eaf0/docs/validation/m0-engine-foundation/group-9/step-9.5/report.md) | FILE-02～03、第 7.1 节 | 未整项通过，2026-11-11 |
-| V-02～V-05、V-09 | V-03/V-04/V-05/V-09 已按 M1 分项执行（基础夹具、字体分项、Release 360 样本矩阵、14 项主窗窗口矩阵）；完整产物/平台/性能/视觉实验仍未执行；ED-01 等纯协议不代替产物 | [未测与交接清单（历史）](https://github.com/zsxink/Aline/blob/59d601242775db5e08f53d03a5d2b5c46154eaf0/docs/validation/m0-engine-foundation/group-9/step-9.5/report.md) | 见各条目 | 未整项通过，2026-11-12 |
+| V-01 | macOS arm64 当前样本通过系统打开、关联及双进程分项。Windows、Intel Mac、Linux 和三平台发布矩阵待验 | [M5 阶段出口核对](#m5-阶段出口核对)、V-01 任务 7.4 与 7.3 | FILE-02～03、第 7.1 节 | 未整项通过，2026-12-06 |
+| V-02/V-04/V-05 | V-04/V-05 已按 M1 分项执行（字体分项、Release 360 样本矩阵）；完整产物/平台/性能/视觉实验仍未执行；ED-01 等纯协议不代替产物 | [未测与交接清单（历史）](https://github.com/zsxink/Aline/blob/59d601242775db5e08f53d03a5d2b5c46154eaf0/docs/validation/m0-engine-foundation/group-9/step-9.5/report.md) | 见各条目 | 未整项通过，2026-11-12 |
+| V-03 | 共栏图片标签六项实窗回归与迟到结果另轮通过。完整媒体、协议、缩放和平台矩阵待验 | [M5 阶段出口核对](#m5-阶段出口核对)、V-03 任务 8.1 | AC-19、PREVIEW-01～04 | 未整项通过，2026-12-06 |
 | V-06～V-07 | 无头基础分项已执行；V-07 已补 2026-11-06 内容/导航/代码分项与 2026-11-11 五样本七步真实窗口分项；限额、真实输入/显示及完整语法命令未完成 | [E2/E3/E5（历史）](https://github.com/zsxink/Aline/blob/59d601242775db5e08f53d03a5d2b5c46154eaf0/docs/validation/m0-engine-foundation/group-9/step-9.3/report.md)、[E4/E7（历史）](https://github.com/zsxink/Aline/blob/59d601242775db5e08f53d03a5d2b5c46154eaf0/docs/validation/m0-engine-foundation/group-9/step-9.4/report.md) | SAFE-01～03、EDIT、MD、FORMAT 等，见各条目 | 未整项通过，2026-11-12 |
-| V-08 | 身份/快照与 create-only 原语是设计准备；真实保存/恢复/资源事务未完成 | [M2 前独立出口（历史）](https://github.com/zsxink/Aline/blob/59d601242775db5e08f53d03a5d2b5c46154eaf0/docs/validation/m0-engine-foundation/group-9/step-9.5/report.md#m2-前独立安全出口)、[8.5（历史）](https://github.com/zsxink/Aline/blob/59d601242775db5e08f53d03a5d2b5c46154eaf0/docs/validation/m0-engine-foundation/group-8/step-8.5/report.md) | FILE、SAFE、IMAGE 等，见本项 | 未整项通过，2026-10-31 |
+| V-08 | 当前 macOS 保存、恢复、生产图迁移、同卷移动及回收站已有分项。跨卷、网络卷、掉电及平台事务矩阵待验 | [M5 阶段出口核对](#m5-阶段出口核对)、V-08 任务 6.5 与 6.6 | FILE、SAFE、IMAGE 等，见本项 | 未整项通过，2026-12-06 |
+| V-09 | 当前 macOS、中文、已测 2× 实窗键盘链通过。完整视觉、设置和平台矩阵待验 | [M5 阶段出口核对](#m5-阶段出口核对)、V-09 任务 8.2 | AC-15/19/20、APP-01～06 | 未整项通过，2026-12-06 |
 
 完成标准：证据可检查、支持和拒绝边界明确、PRD/专门规范已同步、相关验收通过。范围决定不再重复询问；尚未确定的规范细节由方案和样本收口，不能仅通过归档动作标记验证完成。
 
