@@ -396,6 +396,36 @@ Mermaid 护眼模式使用亮色映射；固定主题不跟随应用，主题是
 
 按 V-01 顺序选择各发布平台代表设备，使用 Release 构建。准备 32/128 KiB、1/4 MiB 及巨型段落/表格、资源密集和错误输入夹具，分别记录冷/热缓存情况。
 
+**2026-12-10 设备与取证范围登记（本轮基线尚未采集）：** 按 V-01 先 macOS、后 Windows/Linux 的顺序登记。当前开发取证沿用决定 §24 的中文人工验证口径和决定 §45 的 macOS arm64、简体中文、已测 backing scale 2 范围；这项范围决定不改变 PRD §9 的正式 V1 三平台同发要求，也不使任何平台性能格自动通过。
+
+| 发布平台 | 代表设备与本轮实际观察 | 系统/显示候选及缺口 |
+|---|---|---|
+| macOS | 当前开发主机为 Apple M5、arm64、32 GiB 内存；macOS 27.2.1（26B131）。内建 Liquid Retina XDR 显示器为 3024×1964 像素；同时连接的外接显示器为 4096×2304 像素、逻辑 2048×1152、75 Hz。当前 M6 开发取证范围为简体中文与已测 backing scale 2。 | macOS 14 是 V-01 既有的最低系统候选，尚未冻结或在该系统取证。Intel Mac 未接入。当前记录只说明本轮可用设备与显示环境，不代表 V-05 Release 性能基线已采集。 |
+| Windows | 本轮没有接入 Windows 代表设备。 | V-01 登记的 Windows 10 22H2 x86_64 为候选，最终最低 build、ARM64 是否纳入及显示/缩放环境待定。Windows 10 与其它目标环境均无本轮 V-05 运行证据。 |
+| Linux | 本轮没有接入 Linux 设备或虚拟机。 | V-01 登记的 Ubuntu 24.04 LTS、Debian 12，x86_64/aarch64 与 X11/Wayland 均为待验证候选，最终发行版及最低版本待定。没有本轮 V-05 运行证据。 |
+
+Intel Mac、Windows 10、Linux、其它系统版本及不同缩放均保留在发布矩阵缺口中。V-05 先在当前 macOS 设备执行适用开发基线；发布候选与其它平台仍须按 V-01 顺序补齐，缺失格保持未测。
+
+**2026-12-10 M6 待采场景冻结。** 在同一新证据根依次运行 `python3 scripts/generate_m1_fixtures.py --output-dir <evidence>/fixtures-generated` 和 `python3 scripts/generate_m6_v05_fixtures.py --m1-manifest <evidence>/fixtures-generated/expected.json --output-dir <evidence>/m6-fixtures`。`m6-fixtures/scenarios.json` 登记 19 个场景及 40 个文件条目，包含证据根相对路径、字节数、SHA-256、冷/热条件、操作和预期。两次独立生成的清单与逐文件字节一致，已核对哈希、大小、UTF-8、边界值、锚点和别名。复用 M1 实测 32/128 KiB、4 MiB 和 5 MiB 中文长文。5 MiB 密集实体用于映射预算压力，同哈希别名只计一次。夹具涵盖普通多块 1 MiB、默认及自定义阈值等于/超过一字节、中文组合符和 emoji 编辑、结构压力、多图、损坏 PNG、图片像素边界、有效及错误公式/Mermaid、非法 UTF-8 与 V-06 有效 `%PDF`/`PK` 前缀。资源在途与空闲从各自的原始副本开始，重复同一编辑。原生行为和性能仍待采集。运行记录位于 `logs/validation/m6-v05-performance-release-gate/fixtures-t003nuwr/verification.json`。
+
+**2026-12-10 M6 证据记录校验。** `python3 scripts/check_m6_v05_records.py --plan <evidence>/plan.json --records <evidence>/records.jsonl --output-dir <evidence>/summary` 回读构建命令、锁及二进制、源码清单、夹具、启动回执和各操作的原始证据指纹，并按计划格重算 P50/P95。`python3 scripts/check_m6_v05_records_self_test.py` 的 16 项 CLI 正反例通过，包含错误指纹、时钟乱序、缺样、缺指标、重复采样、替代指标和路径逃逸。校验覆盖已登记的格和记录关系。原生轨迹所记帧与实际操作的因果关联、业务预期和发布预算仍需对应验证。
+
+**2026-12-10 M6 macOS Release 构建通过，原生取证受阻。** 在 Apple M5、macOS 27.2.1 arm64、Xcode 27.2、Rust 1.98.1 下执行 `cargo build -p aline --release --locked --message-format=json`，退出码 0。构建前后源码清单一致，应用二进制为 arm64，SHA-256 为 `37d6fb819c73505ae2cd11fda4ecd4153771c0146b33ecaeaeec7e85c4401d2c`，通过 2.1 构建身份回读。显示探针检测到屏幕已锁定、显示器休眠，实窗样本为 0，首屏、输入、切换、滚动呈现、主线程忙碌、排队及应用/worker RSS 仍待采集。既有 M1 探针提供首屏 Metal 显示链，切换和滚动只记录 draw 提交，编辑与渲染 worker 指标仍需 M6 采集。构建和环境记录在 `logs/validation/m6-v05-native/run-puaz3vd8/`。
+
+**2026-12-10 M6 解锁后实窗补证。** 同一 Release 的 32 KiB 冷打开取得一条 Metal 显示链样本。首屏约 73.828 ms，外部时钟起点不确定度 1 ms；打开至最后探针阶段的最长主线程忙碌段 15.357 ms；应用进程生命周期峰值 RSS 146,898,944 B。打开后台与主线程采纳排队分别为 47,250 ns、41,125 ns。同一二进制另经生产窗口完成可视化输入、切换源码再切回、滚动和保存关闭。版本从 0 到 1，只有一个撤销步，源码、存储和磁盘均匹配只插入一个 `X` 的独立预期。首屏与行为记录分别位于 `logs/validation/m6-v05-native/run-g1rs7vc6/` 与 `logs/validation/m6-v05-native/run-oquaxmjn/`。本次 Metal commit 晚于 draw 回调 2.909 ms。旧探针尚无法给输入、切换和滚动的真实帧绑定操作及版本，worker 峰值也待测。单样本不用于计算预算或发布分位数。
+
+**2026-12-10 M6 macOS 帧采集适配。** `scripts/m6_window_frames.swift` 为指定 PID 的唯一合成夹具窗口读取 WindowServer 帧时间 `SCStreamFrameInfo.displayTime` 并转换到 `CLOCK_UPTIME_RAW`。8 Hz 诊断取得 101 个完整帧及 16 张抽样图，抽查确认输入 `X`、模式变化和滚动位移发生在各自的驱动调用窗口。该轮主动降采样并在回调中编码图片，首帧时延、扫描输出、滚动帧率及静默丢帧未取证。原始记录在 `logs/validation/m6-v05-native/run-2rpbodzs/`。
+
+**2026-12-10 M6 原生模式切换关联。** `scripts/m6_mode_switch_trace.py capture --build <evidence>/build-identity.json --fixture <evidence>/sample.md --xy <窗口内X> <窗口内Y>` 限定锁定 Release 与测试窗口，记录直接投递、WindowServer 内容帧与 Metal 原始表。`match` 依人工核对的切换前后内容指纹、UTC/uptime 校准区间及唯一的 Metal 帧/CA 请求归属作匹配。旧真实 Metal 原始表可离线重算已知帧，空候选、歧义及漂移反例已核对。实窗运行启动了 Metal 与窗口帧采集，系统拒绝该驱动的 `CGEvent` 投递权限，尚无有效的原生操作匹配。现有 CUA 只提供调用包络。证据在 `logs/validation/m6-v05-native/run-c3i3k8ag/`。
+
+**2026-12-10 M6 应用和渲染子进程驻留内存。** `scripts/m6_process_rss.swift` 用 `libproc` 同钟采样 PID、启动身份和驻留字节。采样器约 10 ms 请求周期，记录实际起止。用同一 Release 从正常入口打开隔离的 128 条边 Mermaid 文档，在约 3 秒窗口观察应用 248 个样本、同二进制 renderer 子进程 26 个样本及退出。应用和 renderer 的观察峰值分别为 153,845,760 B、18,513,920 B，原文件 SHA-256 一致。运行证据在 `logs/validation/m6-v05-native/run-413qkdyw/`。校验器从计划预先指定的 RSS 原始样本重算峰值并报告实际采样间隔，新增三项 CLI 自测通过。短于采样间隔的峰值或进程可能遗漏，此轮不用于确定进程生命周期高水位或冻结发布预算。
+
+**2026-12-10 M6 事件权限复核。** 用户在本机「隐私与安全 → 设备控制和数据访问」开启 ChatGPT 后，`CGPreflightPostEventAccess()`、`CGPreflightListenEventAccess()` 和 `CGPreflightScreenCaptureAccess()` 均返回 `true`。前台唯一测试窗口通过 `CGEvent.postToPid` 记录到定向移动与点击的单调时刻。窗口内容仍处于可视化模式，按预期结果校验拒绝该次切换，未形成原生呈现时延。附属采集指示器相关的拒绝与定向尝试分别保留在 `logs/validation/m6-v05-native/run-wstr1qua/`、`run-a9fw6u9u/` 和 `run-a8bua9jr/`。
+
+**2026-12-10 M6 单窗事件与呈现关联复核。** `m6_mode_switch_trace.py capture --via-cua` 复用正常窗口操作，同次启用仅绑定测试 Aline PID 的只读事件监听、WindowServer 内容帧及 Metal System Trace。目标监听收到 2 组鼠标按下/松开与 50 条滚轮事件。646 个完整窗口帧中，内容抽查确认进入源码模式并发生滚动。注入事件附带的原始时间戳落在本轮启动之前，诊断改用监听回调到达时刻。该时刻之前的投递链未纳入。点击和滚轮到选定窗口内容帧约 149.510 ms 和 32.773 ms。两者的时钟校准区间内均无唯一 Metal 扫描候选，匹配器均以非零状态退出。此轮只确认操作、同窗及 WindowServer 内容的关联。输入到真实呈现、切换与滚动的 Metal 帧归属、滚动帧间隔及编辑队列边界仍未获证。原始数据、候选与复算见 `logs/validation/m6-v05-native/run-48nzy594/`。2.2 保持未完，当前未执行其他平台或发布矩阵。
+
+**2026-12-11 M6 限定窗口的显示器流诊断。** `m6_mode_switch_trace.py capture --via-cua --display-backed` 将显示器流限定为目标 PID 的唯一合成夹具窗口，并裁到该窗口在内置 120 Hz 显示器上的 960×672 点区域。同一 Release 的一次短试运行实际切到源码并滚动。系统报告 375 条完整帧，其中 139 条通过基本像素与时间检查，236 条因像素或显示时间不符合校验而拒绝。结束检查还发现窗口遮挡。切换与滚动的严格校准区间内均有零个 Metal 扫描候选，采集与匹配都退出 1。该轮数据仅用于诊断，见 `logs/validation/m6-v05-native/run-txe6ran3/readback.json`。既有公开窗口回调提供布局/提交边界，未暴露内容帧到 Metal drawable 的身份。若接入后端同帧取点，须按本 change design §2 单独审查 GPUI 来源或接口变更，再做针对性复验。
+
 产物：打开、输入、块提交、查找、模式切换、滚动、图片/图表处理的 P50/P95、最长主线程停顿和内存报告。引擎处理与端到端输入到呈现分别计时；先有实际基准，再固化尚缺的打开耗时、帧率及内存门槛。PRD 的处理预算仍是目标，不是实测成绩。
 
 由 [Splat 静态源码研究 §5](./splat-study.md#5-解析局部更新性能与异常输入)补充的实验问题（**未执行**）：紧凑映射、块复用、批量/分批派生刷新是否在保持同一来源关系的前提下降低实际成本。沿用上述规模，另加“许多短块/单个巨块”、密集实体/转义/emoji、远处引用定义变化、光标块与相邻相同块样本。分别计快照/坐标转换、解析、映射构建、布局、主线程应用、等待排队及最终呈现，记录分配和峰值内存；对优化分支与全量/未压缩路径做差分并记录优化命中率。正确性通过条件是块/源范围/映射精确性/保护/导航一致、复用后重新定位、占位与完成态同一投影文字和来源不变，且没有旧结果覆盖输入；性能结论按实际端到端报告评估，不复制 Splat 的 300/120 块或 16ms 参数，不把分批循环预算冒充巨块最长停顿保证。此实验不预先启用局部 Markdown 解析，不更改 PRD 性能门禁。
