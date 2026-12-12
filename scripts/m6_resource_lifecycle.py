@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 
 from check_m6_v05_records import check_build, evidence_file, json_object, require
 from evidence_paths import write_json
@@ -108,6 +109,22 @@ def audit(d, result, capture, native):
                   sampled_workers_absent=True, original_captured=capture)
 
 
+def observe_short(d, tools, fast):
+    # 极短的关闭臂在原生窗口激活后不足 100 ms 就可能退出。提前在 gate
+    # 关闭时绑定本次 PID；不启动额外窗口，不影响启动器自己的焦点验证。
+    from m6_resource_baseline import clock_bounds
+    deadline = time.monotonic() + 10
+    while not (d / "launch.json").is_file() and time.monotonic() < deadline:
+        time.sleep(.005)
+    pid = json_object(evidence_file(d, "launch.json"))["pid"]
+    require(evidence_file(d, "gate.ready").read_text().strip() == f"pid={pid}", "启动 PID 不匹配")
+    stamp = clock_bounds()
+    with (d / "rss.json").open("xb") as sink:
+        subprocess.run([tools / "rss", str(pid), "40", d / "done", "--fast"],
+                       check=True, stdout=sink, timeout=45)
+    write_json(d / "clock.json", [stamp, clock_bounds()])
+
+
 def run(args):
     base = require_validation_path(args.base)
     if args.version == 21:
@@ -130,7 +147,12 @@ def run(args):
             for tool, source in (("state", "m1_display_state"), ("mode", "m6_display_mode"), ("rss", "m6_process_rss")):
                 subprocess.run(["swiftc", "-O", ROOT / "scripts" / (source + ".swift"), "-o", tools / tool],
                                check=True, timeout=45)
-            observer = pool.submit(observe, d, tools, True)
+            if args.version == 21:
+                # 对新编译的观察器做无 PID 的参数自检，移出首次启动成本。
+                ready = subprocess.run([tools / "rss"], capture_output=True, timeout=5)
+                require(ready.returncode == 1 and "需要 Aline PID" in ready.stderr.decode(),
+                        "采样器参数检查不符")
+            observer = pool.submit(observe_short if args.version == 21 else observe, d, tools, True)
             collect(raw, profile, "cold", d, tools, bp, build, True, resources=assets, resource_events=args.version == 21)
             observer.result()
     result = check(d, profile, raw, other, assets, args.phase, args.capture_original, build["binary"]["sha256"])
