@@ -635,6 +635,9 @@ Intel Mac、Windows 10、Linux、其它系统版本及不同缩放均保留在�
 
 **3.2 · v21 再验。** 同上 R 与 v21，`v21-worker` 15 项管道检查、`v21-contract` 的 PNG/GIF 边界和四类采纳条件通过。以下两条命令增加 `--version 21` 重放到新目录；库链接必须用同一构建产物，不能借用其他目标目录。仅当前已实现条件，未批准或冻结任何新限额。
 
+- 同锁定构建的行为对照 `R/v21-controls-a`，每个独立进程一次，不进入性能分位。多图正确、损坏、像素恰好 4096²、4097×4096、未知公式命令、错误图表的新版本首个目标实际结果帧依次为 25（图）、24（替代文字）、29（图）、24（替代文字）、35（诊断）、34（诊断）。错误与超限均保留较新输入及文件字节。复算与资源先导同命令，换 `--scope controls --name v21-controls-a`。原 `error-formula` 的预期不符单独保留，未知命令仅补充真实后端失败。
+- `R/v21-life-{a,c}-<sample>-{replace,close}-{direct,snapshot}` 共 12 个独立应用进程。sample 为 multi-image-pressure、scaled-formula（300 项）或 heavy-mermaid（128 边）。图片替换使用 a，其余使用 c。direct 不在换文档前人为还原，直接查原任务丢弃/取消、观察到的同源子进程在退出后消失；snapshot 另存原文内存字节。两臂均检查版本、盘上字节和最终空窗；替换后第二文档另验 IN。切换关闭这里只作应用行为证据，不报告显示时延或未记录的解码完成时间。首两次图片直接关闭（a、b）RSS 采集器未赶上应用退出，原始证据保留，不计入。c 在隔离 gate 前先校验采样器参数，随后绑定本次启动 PID，不修改生产时序。复算 `python3 scripts/m6_resource_lifecycle.py --version 21 --base <R> --sample scaled-formula --phase close --name v21-life-c-scaled-formula-close-direct --replay`，snapshot 后缀另加 `--capture-original`。
+
 **M6 3.2 · 2026-12-13 · macOS arm64 生产入口回归，未冻结新限额。** 同上 V-05 的 R 和候选。R/pilot-03、pilot-04-* 的独立窗口可见公式占位与分式、中文图表、错误图表“无法生成预览，已保留源码”、4096² 红图，以及损坏和 4097×4096 图片的替代文字；后两者没有不同的错误文案，原 1×1 图片也不能仅凭替代文字断定成功。原 error-formula 的未闭合花括号使 Markdown 未形成 Math 块，原文可见但未出现预期诊断；不把它当公式渲染器失败，保留不符。另设已识别的未知命令对照。原图保真、占位和错误诊断均不替代实际显示时延。
 
 - `python3 scripts/m6_resource_worker.py --base <R> --output-dir <新目录>`（worker-02）：15 项独立子进程协议检查，包括原始 UTF-8 65536 B / +1、非法 UTF-8、无效语法与两个 SVG 临界值。当前固定输入的最小可用 SVG 预算为公式 1017 B、图表 5478 B，少 1 B 时均拒绝且零输出；worker-01 曾误以净化后 1013 B 为公式预算，实际还受净化前大小约束。空格填充只测管道，不证明窗口 trim 后的源码上限。
