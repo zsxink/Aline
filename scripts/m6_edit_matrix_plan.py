@@ -6,6 +6,7 @@ import hashlib
 from check_m6_v05_records import checked_file, json_object, require
 from m1_trace_record import sha256
 from m6_async_seal import METHOD
+from m6_scroll_evidence import NOTICE
 from m6_daily_evidence import plan as daily_plan
 from validation_output import require_validation_path
 
@@ -128,6 +129,7 @@ def edit_plan(family, key, name, scenario, original, scope):
         raise ValueError("未知原生场景")
     condition = "m6-" + key
     ops = ";".join(tokens + ["undo-all"])
+    limited = name in ("complexity-single-giant-paragraph", "complexity-long-line")
     warm = f"warm|{condition}|hot|0|fixture.md|warmup|{ops}|{expected}\n"
     cases = {t: (warm if t == "hot" else "")
              + f"measured|{condition}|{t}|1|fixture.md|perf|{ops}|{expected}\n"
@@ -139,6 +141,7 @@ def edit_plan(family, key, name, scenario, original, scope):
             "fixture_sha256": hashlib.sha256(original).hexdigest(),
             "expected_edit_sha256": hashlib.sha256(content).hexdigest(),
             "temperature_scope": scope, "cases": cases, "steps": steps, "hits": hits,
+            "scroll_surfaces": {"visual": NOTICE if limited else "content", "source": "content"},
             "threshold_bytes": threshold, "settings": settings, "final_revision": final,
             "open_mode": initial.title(), "final_mode": mode.title(),
             "expect": "SourceReason" if source else "Visual",
@@ -188,6 +191,6 @@ def matrix_plan(manifest):
             require(key not in profiles, "场景别名重复")
             profiles[key] = edit_plan(family, key, name, scenario, paths[name].read_bytes(),
                                       base["temperature_scope"])
-    return paths, {"schema": "aline-m6-edit-matrix/v3", "fixture_manifest_sha256": MANIFEST_SHA256,
+    return paths, {"schema": "aline-m6-edit-matrix/v4", "fixture_manifest_sha256": MANIFEST_SHA256,
                    "minimum_independent_trials": N, "profiles": profiles, "pending_native": [],
                    "release_matrix_complete": False, "diagnostic_only": True}

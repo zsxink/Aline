@@ -439,6 +439,12 @@ Mermaid 护眼模式使用亮色映射；固定主题不跟随应用，主题是
 
 以上是探针对照，不把提示键等同于提示逐字可见，不把探针显式提交、直接查找等同于用户逐键输入、跨块切入及后台查找全链路。
 
+**2026-12-12 拒绝、阈值和热态诊断。** 提交 `f18accbe48eabbc3ddba32946148bf11cb93374b`、锁定 SHA-256 `10154b72cdcdd076e1269022e22608e7e8ff1375d7a181805114edec4a3483c4`。同机内屏、120 Hz、2×、960×640，冷/热按空窗口校准后有无同文档预热区分。以该提交执行 `python3 scripts/m6_edit_matrix.py --scope "$scope" --fixtures "$p/fresh-fixtures/m6-fixtures/scenarios.json" --build "$p/isolated-release-v12/build-identity.json" --output-dir "$p/native-${scope}-v12" --replay`。诊断各格单次，不合并不同构建、不同温度或正式采样。
+
+- `boundary` 5/5。非法 UTF-8（PID 3843，偏移 16、错误长 1）、5 MiB 密集实体（3885，映射预算耗尽）均读到确切失败类型，对应解码/内部错误提示键，保留原文档 ID、工作版本、磁盘与内存字节，拒绝后画面分别在 37.887 / 79.642 ms 呈现。独立配置阈值 1 MiB 的相等/加一（3923/3967）分别为正文、源码且反馈原因。5 MiB 中文（4006）默认源码，输入呈现 32.862 ms、异步封口 326.145 ms、主线程最长忙段 73.757 ms、进程峰值 1,872,904,192 字节。
+- `temperatures` 6/6。32 KiB 冷/热（4124/4191）打开 64.382/42.911 ms，输入 39.405/30.129 ms。128 KiB 热（4263）、1 MiB 热正文/源码（4318/4361）、Unicode 热（4411）分别验证输入 40.051、拒绝旧结果后继续输入 34.382、输入 33.444、替换 30.891 ms。
+- `structure` 第一格（4059）因 Visual 三次翻页均无位移拒绝，后续五格未启动。128 KiB 巨段超过现行单项映射预算，不能把静止受限提示视为正常滚动。Source 的编辑行经 `wrap_input_row` 提前返回，旧只读计数亦会漏记，不能据此判断空屏；旧证据保留为失败。新版仍在两种模式各发三次翻页、到末尾和回开头；仅巨段、单长行的正文另验唯一提示行、真实字节预算分支、可见交集、零位移、无可滚区域以及逐帧实际呈现，不给提示计算滚动帧率。所有正常滚动仍要求持续前进、到达首尾、可见行与独立呈现证据；不减少性能格数或轮数。
+
 **任务 3.1 离线与分批复算入口（未完成）**：`python3 scripts/m6_edit_matrix_self_test.py` 只检查合成反例和固定计划，另跑 `python3 scripts/m6_daily_pair_self_test.py` 回归单对采集。夹具根按 M1/M6 生成器命令创建，`$fixtures` 指向其中的 `m6-fixtures/scenarios.json`，`$build` 为同一干净源码经 `scripts/build_m6_release.py` 登记的锁定构建身份。以下输出均须在 `logs/validation` 下用独立目录。
 
 - `python3 scripts/m6_edit_matrix_engine.py --fixtures "$fixtures" --build "$build" --output-dir "$p/engine"`：使用本机同一 Release 目录的唯一 Rust 库做无窗口行为对照，不把它当应用二进制或原生样本。可复查 17 种输入、源码补丁/撤销与拒绝时原文档保持；无窗口不能确认实际提示、可见内容和显示时刻。

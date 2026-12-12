@@ -143,7 +143,7 @@ def validate_probe(rows, launch, plan_data):
         elif name == "stale-result":
             require(row["behavior"] == f"stale-rejected old-search=1 revision={revision}", "旧查找结果未拒绝")
         elif name.startswith("scroll"):
-            geometry(row)
+            geometry(row, plan_data.get("scroll_surfaces", {}).get(mode))
         elif name == "commit":
             if "seal_method" in plan_data or row["behavior"].startswith("native-seal"):
                 require(plan_data.get("seal_method", METHOD) == METHOD, "封口方法不匹配")
@@ -305,7 +305,7 @@ def first_display(toc, tables, frames, row, buffers):
     return selected
 
 
-def link_operations(toc, tables, frames, operations, control_buffer, steps=EXPECTED):
+def link_operations(toc, tables, frames, operations, control_buffer, steps=EXPECTED, surfaces=None):
     # M1 的线程格式允许子串匹配；这里 42 不能匹配 421，显式进程与线程也不得互相矛盾。
     def belongs(row):
         pids = re.findall(r"\((\d+)\)", row["process"]["fmt"])
@@ -327,7 +327,9 @@ def link_operations(toc, tables, frames, operations, control_buffer, steps=EXPEC
         if mode is None:
             continue
         if row["op"].startswith("scroll"):
-            (frame, link, skipped), item["scroll"] = scroll_displays(toc, tables, frames, row, buffers, first_display)
+            surface = surfaces[mode] if surfaces is not None else None
+            (frame, link, skipped), item["scroll"] = scroll_displays(
+                toc, tables, frames, row, buffers, first_display, surface)
         else:
             frame, link, skipped = first_display(toc, tables, frames, row, buffers)
         display_ns = toc["start_epoch_ns"] + link["display_start_trace_ns"]
@@ -405,7 +407,8 @@ def finish(directory, plan_data, kind, build_path, build, *, smoke=False):
             "app_sha256": launch["binary_sha256"], "spec_sha256": launch["spec_sha256"],
             "raw_sha256": sha256(directory / "raw.tsv"),
             "presentation_sha256": sha256(directory / "presentation.tsv"),
-            "operations": link_operations(toc, tables, frames, operations, calibration["command_buffer"], steps),
+            "operations": link_operations(toc, tables, frames, operations, calibration["command_buffer"], steps,
+                                          plan_data.get("scroll_surfaces")),
             "app_rss": process_peak(receipt, pid),
             "main_thread_stall": stall(toc, tables, int(operations[0]["trigger_epoch_ns"]),
                                        int(operations[-1]["display_cutoff_epoch_ns"])),

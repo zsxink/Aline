@@ -7,19 +7,40 @@ from check_m6_v05_records import require
 from m1_trace_metrics import TRACE_UNCERTAINTY_NS
 
 
-def geometry(row):
+# 固定的 128 KiB 单段/单长行超过已确认的 64 KiB 单项映射预算。
+# 须由计划选择、实际提示绘制和完整零位移证据同时证明，不能从失败数据推断。
+NOTICE = "item-bytes-131072-65536"
+
+
+def geometry(row, surface=None):
+    require(surface in (None, "content", NOTICE), "未知滚动表面")
     positions = []
     ids = [int(f) for f in row["frames"].split(",")]
     for raw in row["behavior"].split(","):
-        frame, top, count, offset, maximum, rendered = raw.split(":")
+        fields = raw.split(":")
+        require(len(fields) == (6 if surface is None else 9), "滚动诊断字段不完整")
+        frame, top, count, offset, maximum, readonly = fields[:6]
+        rendered = int(readonly)
+        detail = {}
+        if surface is not None:
+            editable, visible, status = fields[6:]
+            require(status == surface and int(readonly) >= 0 and int(editable) >= 0
+                    and math.isfinite(float(visible)) and float(visible) > 0, "行未与视口相交或提示与预期不同")
+            rendered += int(editable)
+            detail = {"readonly_rows": int(readonly), "input_rows": int(editable),
+                      "visible_top_px": float(visible), "surface": surface}
         y, limit = float(offset), float(maximum)
         require(math.isfinite(y) and math.isfinite(limit) and 0 <= y <= limit + 1
                 and 0 <= int(top) < int(count) and int(rendered) > 0, "滚动视口无效或没有可见项")
         positions.append({"frame_id": int(frame), "top_item": int(top), "items": int(count),
-                          "offset_px": y, "estimated_limit_px": limit, "rendered": int(rendered)})
+                          "offset_px": y, "estimated_limit_px": limit, "rendered": int(rendered), **detail})
     require(ids == [p["frame_id"] for p in positions] == sorted(set(ids))
             and len(ids) == (3 if row["op"] == "scroll" else 1), "滚动位置与动作锚点不一一对应")
-    if row["op"] == "scroll":
+    if surface == NOTICE:
+        require(all(p["items"] == p["readonly_rows"] == 1 and p["input_rows"] == p["top_item"] == 0
+                    and p["offset_px"] == p["estimated_limit_px"] == 0 for p in positions),
+                "预算提示不是完整、静止的唯一内容")
+    elif row["op"] == "scroll":
         require(positions[0]["offset_px"] > 0 and all(
             a["items"] == b["items"] and a["offset_px"] < b["offset_px"]
             for a, b in zip(positions, positions[1:])), "滚动未持续前进")
@@ -32,8 +53,8 @@ def geometry(row):
     return positions
 
 
-def scroll_displays(toc, tables, frames, row, buffers, first_display):
-    positions = geometry(row)
+def scroll_displays(toc, tables, frames, row, buffers, first_display, surface=None):
+    positions = geometry(row, surface)
     candidates = [int(v) for v in row["candidate_frames"].split(",")]
     bounds = [candidates.index(p["frame_id"]) for p in positions] + [len(candidates)]
     receipts = []
@@ -55,6 +76,9 @@ def scroll_displays(toc, tables, frames, row, buffers, first_display):
                     "滚动显示乱序或更换显示器")
         receipts.append({"position": position, "presented_frame": frame["frame_id"],
                          "display_epoch_ns": shown, "metal": link, "not_presented": skipped})
+    if surface == NOTICE:
+        # 仍验证每帧独立显示与顺序，但静止的诊断文案没有滚动帧率。
+        return first, {"frames": receipts, "layout_notice": surface, "motion": False}
     intervals = [b["display_epoch_ns"] - a["display_epoch_ns"] for a, b in zip(receipts, receipts[1:])]
     details = {"frames": receipts, "intervals_ns": intervals}
     if intervals:

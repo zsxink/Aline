@@ -802,6 +802,9 @@ pub(super) struct ReaderSurface {
     mode: EditorMode,
     heights: Rc<RefCell<LayoutCache>>,
     rendered: Rc<Cell<usize>>,
+    // 编辑行提前返回，不走只读 render_row。分开记录，保留原 M1 只读计数含义。
+    rendered_input: Cell<usize>,
+    layout_notice: Cell<Option<(usize, usize)>>,
     rail_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     measured: Rc<RefCell<VecDeque<MeasuredRow>>>,
     restores: Rc<RefCell<RestoreState>>,
@@ -862,6 +865,8 @@ impl ReaderSurface {
             mode,
             heights: Rc::new(RefCell::new(LayoutCache::new(HEIGHT_CACHE_CAPACITY))),
             rendered: Rc::new(Cell::new(0)),
+            rendered_input: Cell::new(0),
+            layout_notice: Cell::new(None),
             rail_bounds: Rc::new(Cell::new(None)),
             measured: Rc::new(RefCell::new(VecDeque::new())),
             restores,
@@ -940,6 +945,8 @@ impl ReaderSurface {
             self.mode = mode;
         }
         self.rendered.set(0);
+        self.rendered_input.set(0);
+        self.layout_notice.set(None);
         Ok(reset)
     }
 
@@ -1227,6 +1234,8 @@ impl ReaderSurface {
         on_context: Rc<ContextCallback>,
         code: Option<(SharedString, AnyElement)>,
     ) -> AnyElement {
+        self.rendered_input
+            .set(self.rendered_input.get().saturating_add(1));
         let metrics = self.metrics.get();
         let last_row = self.index.row_count(self.mode).saturating_sub(1);
         let outer = div().w_full().flex().justify_center().child(
@@ -1807,10 +1816,11 @@ impl ReaderSurface {
         let source_start = content.source.start;
         let token = self.heights.borrow().token();
         let document_id = document.core().document_id().clone();
-        let projection = self
-            .index
-            .projection(document.parsed(), EditorMode::Visual, row, MAX_ITEM_BYTES)
-            .ok();
+        let projected =
+            self.index
+                .projection(document.parsed(), EditorMode::Visual, row, MAX_ITEM_BYTES);
+        let layout_error = projected.as_ref().err().copied();
+        let projection = projected.ok();
         let (old_top, old_bottom) = block_spacing(content);
         let (top, bottom) = if let Some(level) = content.heading {
             let key = heading_key(level);
@@ -1894,7 +1904,17 @@ impl ReaderSurface {
                 let text = match &projection {
                     Some(projection) => SharedString::from(projection.drawn_text().to_owned()),
                     None if content.drawn.is_none() => SharedString::from(""),
-                    None => failure.clone(),
+                    None => {
+                        // 只记实际选中非空预算文案的分支，不由夹具体量或零位移猜测。
+                        if row == 0
+                            && self.index.row_count(EditorMode::Visual) == 1
+                            && !failure.is_empty()
+                            && let Some(LayoutError::ItemBytes { needed, limit }) = layout_error
+                        {
+                            self.layout_notice.set(Some((needed, limit)));
+                        }
+                        failure.clone()
+                    }
                 };
                 let runs = if projection.is_some() {
                     build_runs(&text, base_offset, leaves, &base)
@@ -2905,13 +2925,28 @@ impl ReaderSurface {
     }
     /// 仅操作探针在真实滚动提交回调取样；估算的滚动条长度不代表源码偏移。
     pub(super) fn probe_scroll_position(&self) -> String {
+        let top = self.list.logical_scroll_top().item_ix;
+        let viewport = self.list.viewport_bounds();
+        let visible = self.list.bounds_for_item(top).map_or(0.0, |row| {
+            let left = f32::from(row.left().max(viewport.left()));
+            let right = f32::from(row.right().min(viewport.right()));
+            if left >= right {
+                return 0.0;
+            }
+            let y = row.top().max(viewport.top());
+            f32::from(row.bottom().min(viewport.bottom()) - y).max(0.0)
+        });
+        let status = self.layout_notice.get().map_or_else(
+            || "content".to_owned(),
+            |(needed, limit)| format!("item-bytes-{needed}-{limit}"),
+        );
         format!(
-            "{}:{}:{}:{}:{}",
-            self.list.logical_scroll_top().item_ix,
+            "{top}:{}:{}:{}:{}:{}:{visible}:{status}",
             self.list.item_count(),
             -f32::from(self.list.scroll_px_offset_for_scrollbar().y),
             f32::from(self.list.max_offset_for_scrollbar().y),
-            self.rendered_item_count()
+            self.rendered_item_count(),
+            self.rendered_input.get()
         )
     }
     pub(super) fn page(&self, direction: f32, viewport_height: Pixels) {

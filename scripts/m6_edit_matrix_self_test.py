@@ -204,6 +204,36 @@ class MatrixTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             restore(directory, self.plan, "smoke", jobs, self.manifest, {})
 
+    def test_only_known_surface_can_prove_explicit_budget_notice(self):
+        from m6_scroll_evidence import NOTICE
+        limited = [(name, mode) for name, data in self.plan["profiles"].items()
+                   for mode, surface in data.get("scroll_surfaces", {}).items() if surface == NOTICE]
+        self.assertEqual(limited, [("structure-single-giant-paragraph", "visual"),
+                                   ("structure-long-line", "visual")])
+        row = {"op": "scroll", "frames": "5,6,7", "candidate_frames": "5,6,7",
+               "behavior": ",".join(f"{i}:0:1:0:0:1:0:29:{NOTICE}" for i in (5, 6, 7)),
+               "display_cutoff_epoch_ns": "100000000"}
+        frames = {i: {"frame_id": i, "utc_ns": i * daily.MS} for i in (5, 6, 7)}
+        def shown(toc, tables, frames, packet, buffers):
+            i = int(packet["candidate_frames"])
+            return frames[i], {"display_start_trace_ns": i * 10 * daily.MS,
+                               "commit_trace_ns": i * 5 * daily.MS, "display": "test"}, []
+        _, notice = scroll_displays({"start_epoch_ns": 0}, {}, frames, row, set(), shown, NOTICE)
+        self.assertIs(notice["motion"], False)
+        self.assertEqual(len(notice["frames"]), 3)
+        self.assertNotIn("effective_fps", notice)
+        for before, after in ((NOTICE, "content"), (":29:", ":0:"), (":29:", ":nan:"),
+                              (":0:1:0:0:", ":0:1:1:1:"), ("131072", "131071")):
+            with self.assertRaises(ValueError):
+                geometry({**row, "behavior": row["behavior"].replace(before, after)}, NOTICE)
+        with self.assertRaises(ValueError):
+            geometry(row, "content")
+        source = {"op": "scroll", "frames": "5,6,7",
+                  "behavior": ",".join(f"{i}:0:32:{i*100}:3000:0:1:400:content" for i in (5,6,7))}
+        self.assertEqual(geometry(source, "content")[0]["input_rows"], 1)
+        with self.assertRaises(ValueError):
+            geometry({**source, "behavior": source["behavior"].replace(":1:400:", ":0:400:")}, "content")
+
     def test_scroll_positions_and_display_intervals(self):
         row = {"op": "scroll", "frames": "5,7,8", "candidate_frames": "5,6,7,8",
                "behavior": "5:1:99:100:900:8,7:2:99:200:900:8,8:3:99:300:900:8",

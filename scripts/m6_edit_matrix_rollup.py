@@ -9,6 +9,7 @@ from m1_trace_record import sha256
 from m6_daily_evidence import finish
 from m6_async_seal import STAGES
 from m6_edit_matrix_plan import N, SMOKE
+from m6_scroll_evidence import NOTICE
 from run_m1_readonly import nearest_rank
 
 
@@ -106,7 +107,13 @@ def summarize(data, rows, scope):
         if name == "commit":
             item["seal"] = {field: stats([r["seal"][field] for r in samples])
                             for field in [*(name + "_ns" for name in STAGES), "unassigned_ns", "total_ns"]}
-        if name == "scroll":
+        if name.startswith("scroll") and data.get("scroll_surfaces", {}).get(mode) == NOTICE:
+            require(all(s["scroll"].get("layout_notice") == NOTICE and s["scroll"]["motion"] is False
+                        and "effective_fps" not in s["scroll"] for s in samples), "预算诊断不能替代正常滚动")
+            item["expected_layout_limit"] = NOTICE
+            item["motion"] = False
+            item["scroll_fps_applicable"] = False
+        elif name == "scroll":
             # 不能把每轮两个相邻间隔当成两次独立操作。另保留原始间隔供逐轮复查。
             scroll = [s["scroll"] for s in samples]
             item["frame_interval_ns_by_ordinal"] = [stats([s["intervals_ns"][j] for s in scroll])
