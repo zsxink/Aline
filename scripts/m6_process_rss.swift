@@ -6,7 +6,9 @@
 import Darwin
 import Foundation
 
-private let intervalNs: UInt64 = 10_000_000
+// 3.2 短命子进程诊断可显式请求 0.5ms；只作交错证明，不与低频计时对照混用。
+private let intervalNs: UInt64 = CommandLine.arguments.count == 5 && CommandLine.arguments[4] == "--fast"
+    ? 500_000 : 10_000_000
 
 private struct ProcessIdentity: Encodable, Equatable {
     let pid: pid_t
@@ -74,11 +76,11 @@ private func readProcess(_ pid: pid_t) -> Observation? {
 }
 
 private func collect(_ args: [String]) throws -> Report {
-    guard (3...4).contains(args.count), let pid = pid_t(args[1]), pid > 0,
+    guard (3...4).contains(args.count) || (args.count == 5 && args[4] == "--fast"), let pid = pid_t(args[1]), pid > 0,
           let seconds = UInt64(args[2]), (1...60).contains(seconds) else {
         throw ProbeError.arguments
     }
-    let stopPath = args.count == 4 ? args[3] : nil
+    let stopPath = args.count >= 4 ? args[3] : nil
     func stopRequested() -> Bool {
         guard let stopPath else { return false }
         return FileManager.default.fileExists(atPath: stopPath)

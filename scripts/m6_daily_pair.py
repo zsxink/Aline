@@ -110,10 +110,16 @@ def launch_probe(app, env, directory, launch, tools, smoke, *, until=None):
             _kill_process_group(trace)
 
 
-def collect(fixture, data, kind, directory, tools, build_path, build, smoke, *, until=None):
+def collect(fixture, data, kind, directory, tools, build_path, build, smoke, *, until=None, resources=None):
     directory.mkdir()
     (directory / "memory").mkdir()
     (directory / "fixture.md").write_bytes(fixture)
+    if resources:
+        (directory / "resources").mkdir()
+        for filename, payload in resources.items():
+            require(re.fullmatch(r"[a-z0-9-]+[.](png|gif)", filename), "无效资源夹具名")
+            with (directory / "resources" / filename).open("xb") as sink:
+                sink.write(payload)
     spec_path = directory / "spec.txt"
     spec_path.write_text(materialize(data, kind, directory), encoding="utf-8")
     app = evidence_file(build_path.parent, build["binary"]["path"])

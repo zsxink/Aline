@@ -26,16 +26,17 @@ def current_build(path):
     return build
 
 
-def compile_engine(output, build):
+def compile_engine(output, build, *, resource=False):
     deps = ROOT / "target/release/deps"
-    src = ROOT / "scripts/m6_edit_matrix_engine.rs"
+    src = ROOT / "scripts" / ("m6_resource_contract.rs" if resource else "m6_edit_matrix_engine.rs")
     exe = output / "engine"
     require(subprocess.check_output(["rustc", "--version"], text=True).strip() == build["toolchain"],
             "工具链变化")
     require(sha256(ROOT / "target/release/aline") == build["binary"]["sha256"], "Release 目录与登记构建不符")
     command = ["rustc", "--edition=2024", "-C", "opt-level=2", "-L", f"dependency={deps}"]
     libraries = {}
-    for name in ("aline_buffer", "aline_markdown", "aline_ui", "aline_source"):
+    libs = ("aline_buffer", "aline_markdown", "aline_ui", "aline_source")
+    for name in libs + (("aline_plugin",) if resource else ()):
         choices = list(deps.glob(f"lib{name}-*.rlib"))
         require(len(choices) == 1, f"{name} Release 工件缺失或不唯一")
         lib = choices[0]

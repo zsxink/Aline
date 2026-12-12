@@ -394,6 +394,23 @@ Mermaid 护眼模式使用亮色映射；固定主题不跟随应用，主题是
 
 ## V-05 · 性能设备、测量和发布门禁
 
+**M6 3.2 · 2026-12-13 · 同候选第一组原生对照（未通过整项）。** macOS arm64 简中 2×，1512×982 逻辑点、120 Hz、窗口 960×672；复用 3.1 的锁定 Release `e8d81d904d932f41518096c9d8775346f048f0e1`、二进制 SHA-256 `393fb48d8bcc508284ccd92c6ba184cba96a5baa7b0daebcf0df0ccff108acbb`。证据根下称 R：`logs/validation/m6-v05-performance-release-gate/task-3.2/`；`build/`、`fixtures/` 分别为 3.1 的 `isolated-release-v19/` 和 `fresh-fixtures/m6-fixtures/` 的独立副本。每个冷进程只测一次，未控系统缓存。两臂从相同基线在锚点后输入 ASCII IN、提交、撤销；校验视口可见字形、操作→同 PID Metal 首个实际呈现、revision 0→1→2、提交后独立内存补丁、原文与图片磁盘字节。停留用的 scroll-start 不作滚动样本。**下表是输入到显示，不是资源耗时。** 主线程最长忙段取打开到末屏障的完整循环扣除等待；进程峰值为 Darwin wait4，Worker 单列 libproc 采样最大值，不作并发总量。
+
+| R 中的配对记录（前 / 后） | PID | 输入到显示 ms | 最长忙段 ms | 应用峰值 B | worker 观测最大值 B |
+| --- | --- | --- | --- | --- | --- |
+| metal-01 / 02，valid-formula | 29873 / 29971 | 33.485 / 41.125 | 30.372 / 30.673 | 143687680 / 143425536 | 11550720 / 11501568 |
+| metal-03 / 04，valid-mermaid | 30039 / 30177 | 31.497 / 33.645 | 35.309 / 31.698 | 145620992 / 145719296 | 14221312 / 15646720 |
+| metal-05 / 06，multi-image-at-pixel-limit | 30312 / 30407 | 31.523 / 33.191 | 8.824 / 8.740 | 479772672 / 479723520 | 进程内 |
+| metal-busy-04-dense-formula-{active,control}，1000 项分式 | 30817 / 30866 | 32.912 / 33.271 | 32.440 / 23.256 | 147996672 / 148324352 | 43171840 / 43843584 |
+| metal-busy-04-heavy-mermaid-{active,control}，128 边 | 30929 / 31017 | 31.252 / 39.867 | 36.861 / 35.585 | 156827648 / 156876800 | 19202048 / 19759104 |
+
+前三对为 early / settled，10ms 采样；公式/图表早输入仍在 300ms 防抖，不能证明正在渲染。后两对用 0.5ms 请求间隔，分别在输入触发两侧（留 1ms 裕量）观察到同一测试子进程 PID 30832、30945 与相同启动时间，对照臂前一 worker 已结束。采样含 4／19、9／13 次不可读子项，无法保证捕获真实峰值或退出码。busy-01、02 未捕到双侧同进程，busy-03 为行为对照。图片在同一进程，file-01～04 另行匹配测试文件读取偏移仍不足以证明输入时正在解码。以上每格 n=1，非分位、性能预算或发布判定。
+
+`life-02-{dense-formula,heavy-mermaid,multi-image-at-pixel-limit}-{replace,close}` 6 例保存原文内存快照后替换或关闭，终态无文档；替换臂第二文档另验 IN 和独立内存字节。另有 `life-04-{dense-formula,heavy-mermaid}-{replace,close}` 4 例不预先撤销，未取原文内存；两例子进程在替换触发后仍可观察到约 5.47 / 3.49 ms，关闭臂仅知最后一帧为空且末次采样无子进程。仅此不能证明迟到结果从未被错误采纳。life-01 采样器启动过迟、life-03 第二文档漏快照、pilot-01 显示器归属失败及 smoke-01 诊断字段不符均不计入。
+
+复算：`python3 scripts/m6_resource_baseline.py --base <R> --sample dense-formula --phase active --name metal-busy-04-dense-formula-active --replay`；按表替换样本、阶段和目录名。metal-01 首次汇总读错 Swift 字段，现从原始表复算，未补造原收据。`python3 scripts/m6_resource_lifecycle.py --base <R> --sample heavy-mermaid --phase replace --name life-02-heavy-mermaid-replace --capture-original --replay`；life-04 去掉 --capture-original。新采改用全新名及 --native-idle。仅限隔离空闲桌面。原候选无资源请求/采纳/舍弃和预览结果逐帧绑定，3.2 留待补证，不能直接扩成 20 轮。
+
+
 按 V-01 顺序选择各发布平台代表设备，使用 Release 构建。准备 32/128 KiB、1/4 MiB 及巨型段落/表格、资源密集和错误输入夹具，分别记录冷/热缓存情况。
 
 **2026-12-12 任务 3.1 诊断切片，非整项通过。** 32 KiB 日常编辑，Apple M5 / 32 GiB / macOS arm64 / 内建 2× 120 Hz，锁定 Release 提交 `7aa45dbb9206c2ea4ce212201f8802269beb6c4d`，二进制 SHA-256 `355adc905fd12b694925fd80ef14900693d9f98fd8b9e8f3b29373f24b3c2273`。两臂各一个独立进程。附加 Metal System Trace 后先记录无文档空窗对照；两次对照的 assignment 均称未呈现而 CA 有 surface，保留矛盾且不计入测量。冷指新进程首次开文档，不是冷启动或冷磁盘；热为同一进程完整预热并撤销后重开。宿主读写过夹具，OS 缓存不受控。进程创建至探针就绪另记为冷 783.348 / 热 317.560 ms，不是首屏。
@@ -601,6 +618,12 @@ Intel Mac、Windows 10、Linux、其它系统版本及不同缩放均保留在�
 方法与边界：滚轮一次 12 页约产生 71 条回调事件（每次视口移动都会重新渲染并触发滚动回调），而应用的回调序列上限是 256 条，因此真实滚轮只投递两次、跨文档的长距离跳转交给应用自带的 `End`/`Home` 键（`ReadEnd`/`ReadStart`，走同一条滚动路径）；上限一旦被滚轮占满，后续事件会被丢弃并只留一条 `event-limit-exceeded`，本轮已显式拒绝该状态。截图读数只证明「可见内容变了」与「滚到了末尾」，**不**证明首屏呈现时延或帧率——那属上段 V-05 矩阵；本分项也不冻结任何性能门槛，不表示 V-05/V-06 整项通过。
 
 ## V-06 · 资源上限与可恢复降级
+
+**M6 3.2 · 2026-12-13 · macOS arm64 生产入口回归，未冻结新限额。** 同上 V-05 的 R 和候选。R/pilot-03、pilot-04-* 的独立窗口可见公式占位与分式、中文图表、错误图表“无法生成预览，已保留源码”、4096² 红图，以及损坏和 4097×4096 图片的替代文字；后两者没有不同的错误文案，原 1×1 图片也不能仅凭替代文字断定成功。原 error-formula 的未闭合花括号使 Markdown 未形成 Math 块，原文可见但未出现预期诊断；不把它当公式渲染器失败，保留不符。另设已识别的未知命令对照。原图保真、占位和错误诊断均不替代实际显示时延。
+
+- `python3 scripts/m6_resource_worker.py --base <R> --output-dir <新目录>`（worker-02）：15 项独立子进程协议检查，包括原始 UTF-8 65536 B / +1、非法 UTF-8、无效语法与两个 SVG 临界值。当前固定输入的最小可用 SVG 预算为公式 1017 B、图表 5478 B，少 1 B 时均拒绝且零输出；worker-01 曾误以净化后 1013 B 为公式预算，实际还受净化前大小约束。空格填充只测管道，不证明窗口 trim 后的源码上限。
+- `python3 scripts/m6_resource_contract.py --base <R> --output-dir <新目录>`（contract-03，需要原锁定 target/release 及其 rlib）：独立链接生产库，非原生时间样本。8 项图片预检涵盖坏头、4096² 成功、4097×4096 像素拒绝、有效 PNG 64 MiB / +1、512² GIF 64 / 65 帧、513×512×64 解码 67239936 B 超限。现行插件门控分别验证正常、草稿、提交、其他文档和关闭后采纳资格；IMAGE_PREVIEW 非正文缓存。原错误公式未产生 Math 块，另设未知命令产生 Math 块。contract-01 仅编译、02 锚点位于半开区间右端导致查块失败。没有以这些结果冻结总内存、队列、平台、完整资源安全矩阵或 V-06。
+
 
 组 9 证据归集（2026-10-31）：预算/取消/非法输入基础已在最终 312 项 workspace 测试中执行，并按四核心公共 API 及原始输出建立[E2 发现清单（历史）](https://github.com/zsxink/Aline/blob/59d601242775db5e08f53d03a5d2b5c46154eaf0/docs/validation/m0-engine-foundation/group-9/step-9.3/report.md)。本次未扩量性能/资源实验，注入预算与合作取消不冻结发布限额，也不证明第三方长调用可中断；V-06 未通过。
 
