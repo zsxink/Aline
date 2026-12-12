@@ -7,13 +7,19 @@ from check_m6_v05_records import require
 from m1_trace_metrics import TRACE_UNCERTAINTY_NS
 
 
-# 固定的 128 KiB 单段/单长行超过已确认的 64 KiB 单项映射预算。
+# 固定 128 KiB 压力夹具的独立预期，分别锁住字节、节点和截断表格分支。
 # 须由计划选择、实际提示绘制和完整零位移证据同时证明，不能从失败数据推断。
 NOTICE = "item-bytes-131072-65536"
+LIMITS = {
+    "complexity-single-giant-paragraph": NOTICE,
+    "complexity-long-line": NOTICE,
+    "complexity-giant-table": "truncated-table-bytes-115007-65536",
+    "complexity-dense-entities": "item-nodes-29958-4096",
+}
 
 
 def geometry(row, surface=None):
-    require(surface in (None, "content", NOTICE), "未知滚动表面")
+    require(surface in (None, "content") or surface in LIMITS.values(), "未知滚动表面")
     positions = []
     ids = [int(f) for f in row["frames"].split(",")]
     for raw in row["behavior"].split(","):
@@ -36,7 +42,7 @@ def geometry(row, surface=None):
                           "offset_px": y, "estimated_limit_px": limit, "rendered": int(rendered), **detail})
     require(ids == [p["frame_id"] for p in positions] == sorted(set(ids))
             and len(ids) == (3 if row["op"] == "scroll" else 1), "滚动位置与动作锚点不一一对应")
-    if surface == NOTICE:
+    if surface in LIMITS.values():
         require(all(p["items"] == p["readonly_rows"] == 1 and p["input_rows"] == p["top_item"] == 0
                     and p["offset_px"] == p["estimated_limit_px"] == 0 for p in positions),
                 "预算提示不是完整、静止的唯一内容")
@@ -76,7 +82,7 @@ def scroll_displays(toc, tables, frames, row, buffers, first_display, surface=No
                     "滚动显示乱序或更换显示器")
         receipts.append({"position": position, "presented_frame": frame["frame_id"],
                          "display_epoch_ns": shown, "metal": link, "not_presented": skipped})
-    if surface == NOTICE:
+    if surface in LIMITS.values():
         # 仍验证每帧独立显示与顺序，但静止的诊断文案没有滚动帧率。
         return first, {"frames": receipts, "layout_notice": surface, "motion": False}
     intervals = [b["display_epoch_ns"] - a["display_epoch_ns"] for a, b in zip(receipts, receipts[1:])]

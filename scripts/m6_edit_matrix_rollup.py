@@ -9,7 +9,7 @@ from m1_trace_record import sha256
 from m6_daily_evidence import finish
 from m6_async_seal import STAGES
 from m6_edit_matrix_plan import N, SMOKE
-from m6_scroll_evidence import NOTICE
+from m6_scroll_evidence import LIMITS
 from run_m1_readonly import nearest_rank
 
 
@@ -107,10 +107,11 @@ def summarize(data, rows, scope):
         if name == "commit":
             item["seal"] = {field: stats([r["seal"][field] for r in samples])
                             for field in [*(name + "_ns" for name in STAGES), "unassigned_ns", "total_ns"]}
-        if name.startswith("scroll") and data.get("scroll_surfaces", {}).get(mode) == NOTICE:
-            require(all(s["scroll"].get("layout_notice") == NOTICE and s["scroll"]["motion"] is False
+        notice = data.get("scroll_surfaces", {}).get(mode)
+        if name.startswith("scroll") and notice in LIMITS.values():
+            require(all(s["scroll"].get("layout_notice") == notice and s["scroll"]["motion"] is False
                         and "effective_fps" not in s["scroll"] for s in samples), "预算诊断不能替代正常滚动")
-            item["expected_layout_limit"] = NOTICE
+            item["expected_layout_limit"] = notice
             item["motion"] = False
             item["scroll_fps_applicable"] = False
         elif name == "scroll":

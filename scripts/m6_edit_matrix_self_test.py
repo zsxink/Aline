@@ -204,6 +204,20 @@ class MatrixTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             restore(directory, self.plan, "smoke", jobs, self.manifest, {})
 
+    def test_budget_causes_are_pinned_per_fixture_and_never_apply_to_source(self):
+        from m6_scroll_evidence import LIMITS
+        profiles = self.plan["profiles"]
+        self.assertEqual(len(LIMITS), 4)
+        for name, reason in LIMITS.items():
+            data = profiles[name.replace("complexity-", "structure-")]
+            self.assertEqual(data["scroll_surfaces"], {"visual": reason, "source": "content"})
+            row = {"op": "scroll-end", "frames": "3", "behavior": f"3:0:1:0:0:1:0:100:{reason}"}
+            geometry(row, reason)
+            for wrong in (set(LIMITS.values()) | {"content"}) - {reason}:
+                with self.assertRaises(ValueError):
+                    geometry(row, wrong)
+        self.assertEqual(profiles["structure-many-short-blocks"]["scroll_surfaces"]["visual"], "content")
+
     def test_only_known_surface_can_prove_explicit_budget_notice(self):
         from m6_scroll_evidence import NOTICE
         limited = [(name, mode) for name, data in self.plan["profiles"].items()

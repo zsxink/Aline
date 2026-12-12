@@ -804,7 +804,7 @@ pub(super) struct ReaderSurface {
     rendered: Rc<Cell<usize>>,
     // 编辑行提前返回，不走只读 render_row。分开记录，保留原 M1 只读计数含义。
     rendered_input: Cell<usize>,
-    layout_notice: Cell<Option<(usize, usize)>>,
+    layout_notice: Cell<Option<(&'static str, usize, usize)>>,
     rail_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     measured: Rc<RefCell<VecDeque<MeasuredRow>>>,
     restores: Rc<RefCell<RestoreState>>,
@@ -1905,14 +1905,7 @@ impl ReaderSurface {
                     Some(projection) => SharedString::from(projection.drawn_text().to_owned()),
                     None if content.drawn.is_none() => SharedString::from(""),
                     None => {
-                        // 只记实际选中非空预算文案的分支，不由夹具体量或零位移猜测。
-                        if row == 0
-                            && self.index.row_count(EditorMode::Visual) == 1
-                            && !failure.is_empty()
-                            && let Some(LayoutError::ItemBytes { needed, limit }) = layout_error
-                        {
-                            self.layout_notice.set(Some((needed, limit)));
-                        }
+                        self.record_layout_notice(row, &failure, layout_error, false);
                         failure.clone()
                     }
                 };
@@ -2158,6 +2151,9 @@ impl ReaderSurface {
                 // 超过结构上限或投影失败的表格不逐行渲染：显示受限提示，
                 // 完整源码保留在源码视图中。
                 if *truncated || projection.is_none() {
+                    if *truncated && rows.is_empty() {
+                        self.record_layout_notice(row, &failure, layout_error, true);
+                    }
                     bounded_notice(&self.theme, failure.clone())
                 } else {
                     let last_row = rows.len().saturating_sub(1);
@@ -2923,6 +2919,32 @@ impl ReaderSurface {
     pub(super) fn rendered_item_count(&self) -> usize {
         self.rendered.get()
     }
+    /// 只记实际选中非空预算文案的分支，不由夹具体量或零位移猜测。
+    fn record_layout_notice(
+        &self,
+        row: usize,
+        message: &str,
+        error: Option<LayoutError>,
+        truncated_table: bool,
+    ) {
+        if row != 0 || self.index.row_count(EditorMode::Visual) != 1 || message.is_empty() {
+            return;
+        }
+        let notice = match (truncated_table, error) {
+            (false, Some(LayoutError::ItemBytes { needed, limit })) => {
+                ("item-bytes", needed, limit)
+            }
+            (false, Some(LayoutError::ItemNodes { needed, limit })) => {
+                ("item-nodes", needed, limit)
+            }
+            (true, Some(LayoutError::ItemBytes { needed, limit })) => {
+                ("truncated-table-bytes", needed, limit)
+            }
+            _ => return,
+        };
+        self.layout_notice.set(Some(notice));
+    }
+
     /// 仅操作探针在真实滚动提交回调取样；估算的滚动条长度不代表源码偏移。
     pub(super) fn probe_scroll_position(&self) -> String {
         let top = self.list.logical_scroll_top().item_ix;
@@ -2938,7 +2960,7 @@ impl ReaderSurface {
         });
         let status = self.layout_notice.get().map_or_else(
             || "content".to_owned(),
-            |(needed, limit)| format!("item-bytes-{needed}-{limit}"),
+            |(kind, needed, limit)| format!("{kind}-{needed}-{limit}"),
         );
         format!(
             "{top}:{}:{}:{}:{}:{}:{visible}:{status}",
@@ -3291,6 +3313,65 @@ mod tests {
             snapshot.slice(&full, aline_buffer::TextBudget::new(4096))?,
             source
         );
+        Ok(())
+    }
+
+    #[test]
+    fn m6_large_visual_items_keep_their_native_limit_and_source_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use aline_buffer::{TextBudget, TextSnapshot};
+        use aline_markdown::{ParseBudget, ParseConfig};
+
+        let examples = [
+            ("paragraph", "single paragraph word ".repeat(6400)),
+            ("line", "0123456789abcdef".repeat(8192)),
+            (
+                "table",
+                format!(
+                    "| left | right |\n| --- | --- |\n{}",
+                    "| repeated cell value | another repeated value |\n".repeat(2800)
+                ),
+            ),
+            (
+                "entities",
+                "&amp;&lt;&gt;&quot;&#39; &#x1F642; ".repeat(4000),
+            ),
+        ];
+        for (name, mut text) in examples {
+            text.truncate(128 * 1024);
+            let budget = TextBudget::new(text.len());
+            let snapshot = TextSnapshot::new(text, budget)?;
+            let parsed = aline_markdown::parse(&snapshot, ParseConfig::m0(), ParseBudget::m0())?;
+            let index = ReaderIndex::from_parsed(&parsed, MAX_ROWS, budget)?;
+            let visual = index.projection(&parsed, EditorMode::Visual, 0, MAX_ITEM_BYTES);
+            let expected = match name {
+                "table" => {
+                    assert!(matches!(&index.content_row(0).ok_or("table row")?.block,
+                        Block::Table { rows, truncated: true, .. } if rows.is_empty()));
+                    LayoutError::ItemBytes {
+                        needed: 115_007,
+                        limit: 65_536,
+                    }
+                }
+                "entities" => LayoutError::ItemNodes {
+                    needed: 29_958,
+                    limit: 4_096,
+                },
+                _ => LayoutError::ItemBytes {
+                    needed: 131_072,
+                    limit: 65_536,
+                },
+            };
+            assert_eq!(index.row_count(EditorMode::Visual), 1);
+            assert_eq!(visual.err(), Some(expected));
+            let source_rows = index.row_count(EditorMode::Source);
+            assert_eq!(source_rows, if name == "table" { 2677 } else { 32 });
+            for row in [0, source_rows - 1] {
+                let projection =
+                    index.projection(&parsed, EditorMode::Source, row, MAX_ITEM_BYTES)?;
+                assert!(!projection.drawn_text().is_empty());
+            }
+        }
         Ok(())
     }
 
