@@ -19,6 +19,7 @@ from m6_edit_matrix import restore
 from m6_edit_matrix_plan import matrix_plan
 from m6_edit_matrix_rollup import checkpoint, distribution, schedule, summarize, trace_digest, validate_independence
 from m6_scroll_evidence import geometry, scroll_displays
+from m6_visible_evidence import MESSAGES, validate_visible
 from validation_output import require_validation_path
 
 
@@ -216,6 +217,31 @@ class MatrixTests(unittest.TestCase):
                              ("delivery_finished_epoch_ns", 1150), ("queue_mono_finish_ns", 38)]:
             with self.assertRaises(ValueError):
                 verify({**row, "stage_find_"+field: value})
+
+    def test_visible_frame_cannot_borrow_label_or_search_hit(self):
+        frame = {"frame_id": 8, "mode": "source", "viewport_width": 960, "viewport_height": 640}
+        pos = "0:127:0:777:4:2:18:content"
+        notice = MESSAGES["large-source"].encode().hex()
+        label = f"{notice}:20:30:310:33"
+        earlier = f"7/{pos}/{label}/none"
+        row = {"op": "reopen", "behavior": "applied mode=source large-source", "candidate_frames": "7,8",
+               "visible_frames": f"{earlier},8/{pos}/{label}/none"}
+        self.assertEqual(validate_visible(row, frame, {})["message"], MESSAGES["large-source"])
+        for bad in ("none", "missing", "ff:2:2:1:1", f"{notice}:950:20:310:33", f"{notice}:20:30:0:33"):
+            with self.assertRaises(ValueError):
+                validate_visible(dict(row, visible_frames=f"{earlier},8/{pos}/{bad}/none"), frame, {})
+        data = self.plan["profiles"]["daily32"]
+        hit = "3:10:" + "Section".encode().hex() + ":26:87:83:87"
+        row = {"op": "find", "op_index": "5", "behavior": "matches=728", "candidate_frames": "8",
+               "visible_frames": f"8/{pos}/none/{hit}"}
+        self.assertEqual(validate_visible(row, frame, data)["query"], "Section")
+        for bad in ("missing", hit.replace("3:10", "4:11"), hit.replace("26:", "-1:"),
+                    hit.replace("83:87", "83:640"), hit.replace("53", "54")):
+            with self.assertRaises(ValueError):
+                validate_visible(dict(row, visible_frames=f"8/{pos}/none/{bad}"), frame, data)
+        for bad in (row["visible_frames"].replace("8/", "9/"), row["visible_frames"].replace(":18:", ":0:")):
+            with self.assertRaises(ValueError):
+                validate_visible(dict(row, visible_frames=bad), frame, data)
 
     def test_duplicate_runs_or_environment_mixing(self):
         def row(i):

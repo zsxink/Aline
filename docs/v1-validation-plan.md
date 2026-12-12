@@ -457,6 +457,10 @@ Mermaid 护眼模式使用亮色映射；固定主题不跟随应用，主题是
 
 **设置更改对照。** `--scope threshold` 仅跑两格行为诊断。隔离 HOME 初始只有关闭自动保存，经偏好设置阈值字段提交 1 MiB，验证代次发布与文件持久化、原文档身份及正文模式不变。正常关闭后在同窗请求打开同一路径，要求全新文档序号、相等时为正文，超过一字节时为源码且有原因提示。首开是冷文档，重开不当作另一冷样本，二者均不进性能分位数。
 
+**2026-12-12 原生设置复核。** 首次隔离试验 `native-threshold-v16` 已成功写入，但关闭最后一页后没有重新申请标签，返回 `ClosedWindow`。该记录作失败保留。使用生产打开路径的 `prepare_open_target` 后，提交 `23d53e642a320a66ae64af593c93b06eccb92ead`、锁定 Release SHA-256 `04e366b2b30785a054e042184ae3a42c04b4a3631053fa8d237648a42d590081` 在 `native-threshold-v16b` 复算 2/2：两者最初以正文打开，原生设置保存前后当前文档不变，核对独立配置文件，关闭后同窗以新文档序号分别打开正文/源码，超出时有反馈键。
+
+**可见内容复核。** 只用同一次实际呈现帧的应用几何记录：列表项须与视口相交，原因文案来自真实通知子项，逐字与固定中文预期核对，并要求预绘制矩形未裁切。查找还须从当前预绘制行投影回读固定 ASCII 词、字节范围及首尾字形位置。关联到 Metal 显示，不从后续重绘补证；这是应用实际布局与系统显示的联合观测，不是屏幕像素识别或系统输入事件采集。
+
 **任务 3.1 离线与分批复算入口（未完成）**：`python3 scripts/m6_edit_matrix_self_test.py` 只检查合成反例和固定计划，另跑 `python3 scripts/m6_daily_pair_self_test.py` 回归单对采集。夹具根按 M1/M6 生成器命令创建，`$fixtures` 指向其中的 `m6-fixtures/scenarios.json`，`$build` 为同一干净源码经 `scripts/build_m6_release.py` 登记的锁定构建身份。以下输出均须在 `logs/validation` 下用独立目录。
 
 - `python3 scripts/m6_edit_matrix_engine.py --fixtures "$fixtures" --build "$build" --output-dir "$p/engine"`：使用本机同一 Release 目录的唯一 Rust 库做无窗口行为对照，不把它当应用二进制或原生样本。可复查 17 种输入、源码补丁/撤销与拒绝时原文档保持；无窗口不能确认实际提示、可见内容和显示时刻。

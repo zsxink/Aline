@@ -14,6 +14,7 @@ from m1_trace_metrics import TRACE_UNCERTAINTY_NS, load_tables, parse_toc, parse
 from m1_trace_record import MARKER, TABLES, build_export_argv, build_record_argv, sha256
 from m6_mode_switch_trace import frame_links, load_presentation, raw, submission_for_frame
 from m6_daily_metrics import process_peak, stall
+from m6_visible_evidence import validate_visible
 from m6_scroll_evidence import geometry, scroll_displays
 from m6_async_seal import METHOD, FIND_METHOD, FIND_STAGES, validate_seal, validate_segments
 from m6_daily_calibration import check_empty_control, startup_receipt, trace_control
@@ -443,13 +444,18 @@ def finish(directory, plan_data, kind, build_path, build, *, smoke=False):
                 "application_frames": len(presentation)}
     toc, tables = trace_inputs(directory, pid, gate)
     calibration = trace_control(toc, tables, control, empty)
+    linked = link_operations(toc, tables, frames, operations, calibration["command_buffer"], steps,
+                             plan_data.get("scroll_surfaces"))
+    if "steps" in plan_data:
+        for row, item in zip(operations, linked):
+            if item["operation"] in ("open", "reopen", "set-threshold", "find"):
+                item["visible"] = validate_visible(row, item["frame"], plan_data)
     return {"startup": startup, "empty_control": calibration, "temperature_scope": plan_data["temperature_scope"],
             "temperature": kind, "pid": pid, "run_id": launch["run_id"],
             "app_sha256": launch["binary_sha256"], "spec_sha256": launch["spec_sha256"],
             "raw_sha256": sha256(directory / "raw.tsv"),
             "presentation_sha256": sha256(directory / "presentation.tsv"),
-            "operations": link_operations(toc, tables, frames, operations, calibration["command_buffer"], steps,
-                                          plan_data.get("scroll_surfaces")),
+            "operations": linked,
             "app_rss": process_peak(receipt, pid),
             "main_thread_stall": stall(toc, tables, int(operations[0]["trigger_epoch_ns"]),
                                        int(operations[-1]["display_cutoff_epoch_ns"])),

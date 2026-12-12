@@ -12,6 +12,7 @@ mod async_seal;
 mod display_barrier;
 mod rejection;
 mod threshold;
+mod visible;
 
 use rejection::{CandidateFailure, PriorDocument};
 
@@ -203,6 +204,7 @@ struct M6Active {
     frame_serial: u64,
     frame_done: bool,
     candidates: Vec<u64>,
+    visible: Vec<String>,
     barrier: Option<DisplayBarrier>,
     pending_presentation_frame: Option<u64>,
     scroll_remaining: usize,
@@ -802,6 +804,9 @@ impl ProbeState {
             "\tcandidate_frames={candidates}\tdisplay_turns={turns}\tdisplay_cutoff_epoch_ns={}",
             trigger.finished_epoch_ns,
         );
+        if !active.visible.is_empty() {
+            stage_fields.push_str(&format!("\tvisible_frames={}", active.visible.join(",")));
+        }
         for (name, timing) in &active.stages {
             stage_fields.push_str(&format!(
                 "\tstage_{name}_started_epoch_ns={}\tstage_{name}_finished_epoch_ns={}\tstage_{name}_duration_ns={}",
@@ -1306,6 +1311,7 @@ impl NativeDocumentWindow {
             frame_serial: 0,
             frame_done: false,
             candidates: Vec::new(),
+            visible: Vec::new(),
             barrier: None,
             pending_presentation_frame: None,
             scroll_remaining: 0,
@@ -2252,6 +2258,7 @@ mod tests {
                 frame_serial: 0,
                 frame_done: false,
                 candidates: Vec::new(),
+                visible: Vec::new(),
                 barrier: None,
                 pending_presentation_frame: None,
                 scroll_remaining: 0,

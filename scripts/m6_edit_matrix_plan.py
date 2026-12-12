@@ -53,7 +53,7 @@ def edit_plan(family, key, name, scenario, original, scope):
     mode, revision, final, content = initial, 0, 0, original
     threshold = (1 if family in {"equal1", "plus1"} else 4) * 1024 * 1024
     expected = "source-reason" if source else "visual"
-    tokens, steps, hits = [], [], {}
+    tokens, steps, hits, hit_text = [], [], {}, {}
 
     def step(token, label, stage, visible=True):
         tokens.append(token)
@@ -67,6 +67,7 @@ def edit_plan(family, key, name, scenario, original, scope):
     def find(query):
         pattern = query.encode()
         start = content.index(pattern)
+        hit_text[str(len(steps))] = query
         hits[str(len(steps))] = [content.count(pattern), start, start + len(pattern)]
         step("find:" + query, "find", "find_processing")
 
@@ -149,7 +150,7 @@ def edit_plan(family, key, name, scenario, original, scope):
     return {"sample": name, "scenario": scenario["id"], "condition": condition, "seal_method": METHOD, "find_method": FIND_METHOD,
             "fixture_sha256": hashlib.sha256(original).hexdigest(),
             "expected_edit_sha256": hashlib.sha256(content).hexdigest(),
-            "temperature_scope": scope, "cases": cases, "steps": steps, "hits": hits,
+            "temperature_scope": scope, "cases": cases, "steps": steps, "hits": hits, "hit_text": hit_text,
             "scroll_surfaces": {"visual": LIMITS.get(name, "content"), "source": "content"},
             "threshold_bytes": threshold, "settings": settings, "change_threshold": change_threshold, "final_revision": final,
             "open_mode": initial.title(), "final_mode": mode.title(),
@@ -200,6 +201,6 @@ def matrix_plan(manifest):
             require(key not in profiles, "场景别名重复")
             profiles[key] = edit_plan(family, key, name, scenario, paths[name].read_bytes(),
                                       base["temperature_scope"])
-    return paths, {"schema": "aline-m6-edit-matrix/v7", "fixture_manifest_sha256": MANIFEST_SHA256,
+    return paths, {"schema": "aline-m6-edit-matrix/v8", "fixture_manifest_sha256": MANIFEST_SHA256,
                    "minimum_independent_trials": N, "profiles": profiles, "pending_native": [],
                    "release_matrix_complete": False, "diagnostic_only": True}

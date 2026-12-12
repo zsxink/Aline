@@ -2945,6 +2945,58 @@ impl ReaderSurface {
         self.layout_notice.set(Some(notice));
     }
 
+    /// 用预绘制后与活动版本匹配的正文/源码投影回读命中字形；不凭滚动指令猜测。
+    pub(super) fn probe_find_glyphs(&self, document: &ReadonlyDocument) -> Option<String> {
+        let selection = document.core().current_selection();
+        let (start, end) = (selection.anchor(), selection.head());
+        let snapshot = document.parsed().snapshot();
+        let left = snapshot.src_offset(start).ok()?;
+        let right = snapshot.src_offset(end.checked_sub(1)?).ok()?;
+        let token = self.layout_token()?;
+        let viewport = self.list.viewport_bounds();
+        self.measured.borrow().iter().rev().find_map(|row| {
+            if row.token != token
+                || !row.geometry.matches_viewport_anchor(document)
+                || !row.bounds.intersects(&viewport)
+            {
+                return None;
+            }
+            let projection = row.geometry.projection();
+            let a = projection
+                .drawn_at(&left, Affinity::After)
+                .ok()?
+                .value()
+                .byte_offset();
+            let b = projection
+                .drawn_at(&right, Affinity::After)
+                .ok()?
+                .value()
+                .byte_offset();
+            // 固定夹具的查找词为 ASCII。明确拒绝把字节中间当作 Unicode 字形。
+            let text = projection.drawn_text().get(a..=b)?;
+            if !text.is_ascii() || text.len() != end.checked_sub(start)? || text.len() > 64 {
+                return None;
+            }
+            let first = row.geometry.prepared().position_for_index(a).ok()??;
+            let last = row.geometry.prepared().position_for_index(b).ok()??;
+            if !viewport.contains(&first) || !viewport.contains(&last) {
+                return None;
+            }
+            let hex = text
+                .as_bytes()
+                .iter()
+                .map(|n| format!("{n:02x}"))
+                .collect::<String>();
+            Some(format!(
+                "{start}:{end}:{hex}:{}:{}:{}:{}",
+                f32::from(first.x),
+                f32::from(first.y),
+                f32::from(last.x),
+                f32::from(last.y)
+            ))
+        })
+    }
+
     /// 仅操作探针在真实滚动提交回调取样；估算的滚动条长度不代表源码偏移。
     pub(super) fn probe_scroll_position(&self) -> String {
         let top = self.list.logical_scroll_top().item_ix;

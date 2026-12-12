@@ -8431,16 +8431,20 @@ impl Render for NativeDocumentWindow {
             })
         });
         let mut notices: Vec<SharedString> = Vec::new();
+        let mut probe_notice = None;
         if let Some(phase) = phase {
             notices.push(phase);
         }
         if let Some(key) = self.state.feedback_key()
             && let Some(message) = self.copy.errors.get(key)
         {
-            notices.push(
-                self.export_feedback(key, message)
-                    .unwrap_or_else(|| message.clone()),
-            );
+            let text = self
+                .export_feedback(key, message)
+                .unwrap_or_else(|| message.clone());
+            if self.probe.is_some() {
+                probe_notice = Some((notices.len(), text.clone()));
+            }
+            notices.push(text);
         }
         notices.extend(self.detached_export_feedback());
         let downgrade_notices = self
@@ -8472,6 +8476,9 @@ impl Render for NativeDocumentWindow {
                         .and_then(|session| session.document())
                         .is_some_and(|document| target.matches(document))
                 });
+        let watch = self.probe.as_ref().and_then(|probe| {
+            probe.observe_visible_frame(presentation_frame, probe_notice, window, cx)
+        });
         let notice =
             (!notices.is_empty() || !downgrade_notices.is_empty() || cancel_pending).then(|| {
                 div()
@@ -8487,6 +8494,11 @@ impl Render for NativeDocumentWindow {
                     .border_color(rgb(tokens::BORDER))
                     .text_xs()
                     .text_color(rgb(tokens::SECONDARY))
+                    .when_some(watch, |banner, watch| {
+                        banner.on_children_prepainted(move |children, window, _| {
+                            watch(&children, window);
+                        })
+                    })
                     .children(notices)
                     .children(downgrade_notices.into_iter().map(|(key, message)| {
                         div()
