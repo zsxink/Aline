@@ -394,6 +394,30 @@ Mermaid 护眼模式使用亮色映射；固定主题不跟随应用，主题是
 
 ## V-05 · 性能设备、测量和发布门禁
 
+**3.3 其余发布平台预检（2026-12-13，阻塞，未完成）。** 当前 macOS arm64 简中 2× 开发证据见下文。依 V-01 先 macOS，再 Windows/Linux；下面是设备清点、离线交叉检查和用例比对，**未在其他目标设备上运行 Aline**。各目标有效原生样本均为 0，未取得 P50/P95、帧间隔、主线程忙段、应用/子进程峰值或行为判定；不是零耗时、超预算、产品失败或无条件通过。未启动相应采集，无可纳入或拒收的原生试次，未冻结预算，也未改动 V-01 的候选范围。
+
+| 目标 | 预检事实与阻塞 | 继续取证条件 |
+|---|---|---|
+| Intel Mac、macOS 低版本候选 14 | 本机 M5 对 x86_64 Darwin 交叉检查通过；另交叉链接得到 x86_64 单架构 Release，未运行。无 Intel 设备，未测低版本。构建登记和编辑/资源采集器限定 Apple Silicon | 接入可用原生桌面和 Metal System Trace 的 Intel Mac；补齐候选系统版本，分别登记实际版本。扩展构建、架构、设备和呈现身份检查并验证，不能用转译进程代替 |
+| Windows 10 x64（22H2 候选） | 无设备；注册的 MSVC 目标只解析依赖树，未装该标准库。额外 GNU x64 交叉检查不能替代 MSVC | 原生 Windows 桌面、匹配的编译工具链、可关联窗口和实际显示的原生追踪，并接入下面的产品后端 |
+| Linux x64/arm64（Ubuntu 24.04 LTS / Debian 12、X11 / Wayland 为候选） | x64 GNU 交叉检查通过，arm64 只解析依赖树，未装该标准库。另查到 Debian 13 x64 云环境：未见 rustc/cargo、DISPLAY、WAYLAND_DISPLAY 或 /dev/dri，xrandr --query 返回 1，无法连接显示 | 接入相应架构的代表性图形桌面和可观测实际呈现的合成器；记录发行版、会话与显示环境。无显示的容器不能代替 |
+
+**Intel 单独预检。** 使用 `cargo build -p aline --target x86_64-apple-darwin --release --locked --offline -j 3`，`lipo -archs` 为 x86_64，SHA-256 `a7eb22e8efe0198287ea11db548f62d42765f7a6621aa47ad94ae46a5fc066c0`。这是交叉链接的开发工件，不是已登记的 V-05 原生候选；加载命令中的系统版本字段不证明最低系统支持。未运行转译桌面，也未复制到用户应用目录。
+
+**设备之外的前置条件。** `app/src/main.rs` 的非 macOS 分支调用 `crates/aline-ui/src/lib.rs::run_application_internal`，后者明确返回 `app.platform_unavailable`；`crates/aline-ui/Cargo.toml` 仅在 macOS 接入原生后端，`crates/aline-source/src/fs.rs` 的多项文件原语在其他平台返回 `UnsupportedPlatform`。故即使拿到 Windows/Linux 设备也须先接入相应生产窗口和文件路径。现有 `scripts/build_m6_release.py`、`m6_edit_matrix.py`、`m6_resource_candidate.py` 与 Swift/Metal 取证链不可通过更改目标名直接复用。各平台须单独锁定二进制和工具链，先用可拒绝旧帧的最小对照验证操作、窗口、版本到真实呈现的唯一关联及计时误差、主线程等待与资源回收/内存观测，再重放各格；截图、提交时间与交叉编译均不能代替。仓库单个工作流 `.github/workflows/m0.yml` 指向自托管 macOS ARM64 工程检查；只读查询 `gh api repos/zsxink/Aline/actions/runners --jq .total_count` 当时返回 0，未触发远程任务。
+
+**本地证据与复现。** 根目录 P = `logs/validation/m6-v05-performance-release-gate/task-3.3/`。基于 `6481b41b62b478cd0458e8d9e8629f278eb4c2d9`，与 v21 的 `18eb76a0` 相比只增改脚本与文档。Rust/Cargo 1.98.1，锁文件 SHA-256 `83d3579f42e023c8467fc1f3e55ed38391591b17b57a71ef3e8e862dbfbb4e24`。离线检查有警告，不是 Clippy 或完整工程门禁。设备/工具收据 `P/cloud-log.json`、`P/runners.json`、`P/intel-link.json`、`P/offline-02/summary.json`（各命令含参数、实际退出码与输出指纹）。离线汇总 SHA-256 `80d190564c202192068fb819964cae2c906122c7d987e02149bab62b2150811c`。以下在干净工作树使用已核对的隔离 CARGO_HOME，选择未用过的证据目录；默认不安装目标、不开窗口，离线预检只在已装标准库的额外目标上跑 `cargo check`。
+
+```sh
+p=logs/validation/m6-v05-performance-release-gate/task-3.3/new
+python3 scripts/preflight_m6_platforms.py --output-dir "$p/offline" --check
+python3 scripts/generate_m1_fixtures.py --output-dir "$p/fixtures-generated"
+python3 scripts/generate_m6_v05_fixtures.py --m1-manifest "$p/fixtures-generated/expected.json" --output-dir "$p/m6-fixtures"
+python3 scripts/plan_m6_platform_cases.py --fixtures "$p/m6-fixtures" --output-dir "$p/targets"
+```
+
+`P/plan-01`、`P/plan-02` 独立生成 `targets/cases.json` 字节一致（SHA-256 `7548a754a53a3b61bd90de48961c060d1aab9fc34e1de4623af37f947c8bdba6`）。与 v21 已采调度及参数比对：366 个编辑、160 个资源忙闲、6 个正常/错误结果对照，以及 12 个切换/关闭的操作和资源身份相符（`P/match-v21.json`）。三项反例（越界目录、试图覆盖原记录、图片字节变化）均拒绝。清单仅描述待跑场景，不包含发布结果，也不替代 worker 协议及库级边界对照。
+
 **3.2 正式开发基线（macOS 单配置，2026-12-13）。** 下述为独立于先导与 v19 的 v21 锁定候选采集，构建、设备、窗口、操作和预期与后面的 v21 先导相同。证据根 R = `logs/validation/m6-v05-performance-release-gate/task-3.2/`。160 个有效独立进程，8 格各 20，nearest-rank。时间列为 ms，斜线前后为 P50/P95，忙段与 RSS 为格内最大值；无预算判定。“结果”起于**输入提交后的新版本资源请求**，含排队、防抖、渲染、采纳及呈现，不是首次打开或输入触发到预览。执行指真实首图解码、公式或图表 worker 调用本身。
 
 | 条件 | 输入→显示 | 执行 | 请求→结果显示 | 最长忙段 | 应用峰值 B | 子进程采样最大 B |
