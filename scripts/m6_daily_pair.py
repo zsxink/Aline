@@ -113,7 +113,8 @@ def collect(fixture, data, kind, directory, tools, build_path, build, smoke):
               "spec_sha256": sha256(spec_path), "fixture_sha256": data["fixture_sha256"],
               "build_sha256": sha256(build_path)}
     env = {key: value for key, value in os.environ.items() if not key.startswith("ALINE_")}
-    with tempfile.TemporaryDirectory(prefix="aline-v05-") as home:
+    # macOS 默认 TMPDIR 很长，可能超过 InstancePaths 的 100 字节套接字上限。
+    with tempfile.TemporaryDirectory(prefix="aline-v05-", dir="/tmp") as home:
         settings = Path(home) / "Library/Application Support/Aline/settings.toml"
         settings.parent.mkdir(parents=True)
         settings.write_text("[general]\nautosave = false\n", encoding="utf-8")
