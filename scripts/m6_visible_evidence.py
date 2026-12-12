@@ -31,6 +31,9 @@ def validate_visible(row, frame, data):
     result = {"frame_id": frame["frame_id"], "surface": surface, "visible_row": int(row_index),
               "row_width_px": float(width), "row_height_px": float(visible), "estimated_top_px": float(estimate)}
     reason = next((key for key in MESSAGES if key in row["behavior"]), None)
+    editing = row["op"] in ("input", "replace", "stale-result")
+    if editing and label != "none" and data["open_behavior"] == "applied mode=source large-source":
+        reason = "large-source"
     if reason:
         require(label not in ("none", "missing"), "缺少真实原因文案子项")
         text, x, y, width, height = label.split(":")
@@ -40,15 +43,19 @@ def validate_visible(row, frame, data):
         result.update({"message": MESSAGES[reason], "bounds": [x, y, width, height]})
     else:
         require(label == "none", "正常后态存在意外反馈")
-    if row["op"] == "find":
-        require(glyphs not in ("none", "missing"), "查找命中的字形未出现在实际列表视口")
+    if editing or row["op"] == "find":
+        require(glyphs not in ("none", "missing"), "输入或查找命中字形未出现在实际列表视口")
         start, end, text, ax, ay, bx, by = glyphs.split(":")
-        _, left, right = data["hits"][row["op_index"]]
-        query = data["hit_text"][row["op_index"]]
+        if editing:
+            left, query = data["edits"][row["op_index"]]
+            right = left + len(query.encode())
+        else:
+            _, left, right = data["hits"][row["op_index"]]
+            query = data["hit_text"][row["op_index"]]
         require((int(start), int(end)) == (left, right) and bytes.fromhex(text).decode() == query
                 and 0 <= float(ax) < w and 0 <= float(bx) < w and 0 <= float(ay) < h and 0 <= float(by) < h
                 and (float(ay), float(ax)) < (float(by), float(bx)), "命中投影、原文范围或字形坐标不符")
-        result.update({"query": query, "glyphs": list(map(float, (ax, ay, bx, by)))})
+        result.update({"edit" if editing else "query": query, "glyphs": list(map(float, (ax, ay, bx, by)))})
     else:
         require(glyphs == "none", "非查找操作借用选区")
     return result

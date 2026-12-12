@@ -243,6 +243,20 @@ class MatrixTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_visible(dict(row, visible_frames=bad), frame, data)
 
+    def test_displayed_draft_is_not_a_memory_only_patch(self):
+        frame = {"frame_id": 4, "mode": "visual", "viewport_width": 960, "viewport_height": 640}
+        data = self.plan["profiles"]["unicode"]
+        glyphs = "124:130:" + "新文".encode().hex() + ":50:227:86:227"
+        row = {"op": "replace", "op_index": "1", "behavior": "mode=visual revision=0",
+               "candidate_frames": "4", "visible_frames": "4/0:100:0:400:5:1:0:content:0:698:70/none/" + glyphs}
+        self.assertEqual(validate_visible(row, frame, data)["edit"], "新文")
+        for bad in ("none", "missing", glyphs.replace("124:", "125:"), glyphs.replace("86:", "1860:"),
+                    glyphs.replace("新文".encode().hex(), "原文".encode().hex())):
+            with self.assertRaises(ValueError):
+                validate_visible(dict(row, visible_frames=row["visible_frames"].replace(glyphs, bad)), frame, data)
+        for key in ("long-visual", "long-source"):
+            self.assertIn("find:ALINE_V05_END;scroll-start;", self.plan["profiles"][key]["cases"]["cold"])
+
     def test_duplicate_runs_or_environment_mixing(self):
         def row(i):
             return {"spawn_epoch_ns": i * 4, "operations": [{"trigger_epoch_ns": i * 4 + 1,

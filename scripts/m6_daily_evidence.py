@@ -448,7 +448,8 @@ def finish(directory, plan_data, kind, build_path, build, *, smoke=False):
                              plan_data.get("scroll_surfaces"))
     if "steps" in plan_data:
         for row, item in zip(operations, linked):
-            if item["operation"] in ("open", "reopen", "set-threshold", "find"):
+            if item["operation"] in ("open", "reopen", "set-threshold", "find", "input", "replace",
+                                     "stale-result", "switch-source", "switch-visual", "cross-block"):
                 item["visible"] = validate_visible(row, item["frame"], plan_data)
     return {"startup": startup, "empty_control": calibration, "temperature_scope": plan_data["temperature_scope"],
             "temperature": kind, "pid": pid, "run_id": launch["run_id"],

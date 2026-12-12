@@ -21,12 +21,25 @@ impl ProbeState {
         if active.candidates.last() != Some(&frame)
             || !matches!(
                 active.op,
-                M6Op::Open | M6Op::Reopen | M6Op::SetThreshold | M6Op::Find { .. }
+                M6Op::Open
+                    | M6Op::Reopen
+                    | M6Op::SetThreshold
+                    | M6Op::Find { .. }
+                    | M6Op::Input { .. }
+                    | M6Op::Replace { .. }
+                    | M6Op::Stale { .. }
+                    | M6Op::Switch(_)
+                    | M6Op::CrossBlock { .. }
             )
         {
             return None;
         }
         let find = matches!(active.op, M6Op::Find { .. });
+        let edit = match &active.op {
+            M6Op::Input { at, text } | M6Op::Replace { at, text, .. } => Some((*at, text.len())),
+            M6Op::Stale { at, text } => Some((*at, text.len().saturating_mul(2))),
+            _ => None,
+        };
         let receipt = Rc::new(RefCell::new(
             if feedback.is_some() {
                 "missing"
@@ -53,7 +66,13 @@ impl ProbeState {
                 if active.candidates.last() != Some(&frame) {
                     return;
                 }
-                let hit = if find {
+                let hit = if let Some((start, len)) = edit {
+                    this.state
+                        .session()
+                        .and_then(|s| s.document())
+                        .and_then(|d| reader.probe_edited_glyphs(d, start, len))
+                        .unwrap_or_else(|| "missing".into())
+                } else if find {
                     this.state
                         .session()
                         .and_then(|s| s.document())

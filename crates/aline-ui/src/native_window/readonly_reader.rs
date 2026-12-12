@@ -2979,6 +2979,72 @@ impl ReaderSurface {
             })
     }
 
+    /// 输入行是当前工作快照的恒等投影，不能拿上次解析的只读行证明草稿可见。
+    pub(super) fn probe_edited_glyphs(
+        &self,
+        document: &ReadonlyDocument,
+        start: usize,
+        len: usize,
+    ) -> Option<String> {
+        let end = start.checked_add(len)?;
+        let selection = document.core().current_selection();
+        if len == 0 || len > 64 || selection.anchor() != end || selection.head() != end {
+            return None;
+        }
+        let token = self.layout_token()?;
+        let viewport = self.list.viewport_bounds();
+        let painted = self.probe_rows.as_ref()?.0.borrow();
+        self.measured.borrow().iter().rev().find_map(|row| {
+            let RowGeometry::Input(input) = &row.geometry else {
+                return None;
+            };
+            if !painted.iter().any(|(index, _)| *index == row.row)
+                || row.token != token
+                || !input.matches_current_input(document)
+                || !row.bounds.intersects(&viewport)
+            {
+                return None;
+            }
+            let projection = &input.projection;
+            let source = projection.source_range().byte_range();
+            if start < source.start || end > source.end {
+                return None;
+            }
+            let a = start - source.start;
+            let b = end - source.start;
+            for (local, global) in [(a, start), (b, end)] {
+                let offset = projection.drawn_offset(local).ok()?;
+                if projection
+                    .source_at(&offset, Affinity::After)
+                    .ok()?
+                    .value()
+                    .byte_offset()
+                    != global
+                {
+                    return None;
+                }
+            }
+            let text = projection.drawn_text().get(a..b)?;
+            let first = input.prepared.position_for_index(a).ok()??;
+            let caret = input.prepared.position_for_index(b).ok()??;
+            if !viewport.contains(&first) || !viewport.contains(&caret) {
+                return None;
+            }
+            let hex = text
+                .as_bytes()
+                .iter()
+                .map(|n| format!("{n:02x}"))
+                .collect::<String>();
+            Some(format!(
+                "{start}:{end}:{hex}:{}:{}:{}:{}",
+                f32::from(first.x),
+                f32::from(first.y),
+                f32::from(caret.x),
+                f32::from(caret.y)
+            ))
+        })
+    }
+
     /// 用预绘制后与活动版本匹配的正文/源码投影回读命中字形；不凭滚动指令猜测。
     pub(super) fn probe_find_glyphs(&self, document: &ReadonlyDocument) -> Option<String> {
         let selection = document.core().current_selection();

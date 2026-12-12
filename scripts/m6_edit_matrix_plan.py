@@ -53,7 +53,7 @@ def edit_plan(family, key, name, scenario, original, scope):
     mode, revision, final, content = initial, 0, 0, original
     threshold = (1 if family in {"equal1", "plus1"} else 4) * 1024 * 1024
     expected = "source-reason" if source else "visual"
-    tokens, steps, hits, hit_text = [], [], {}, {}
+    tokens, steps, hits, hit_text, edits = [], [], {}, {}, {}
 
     def step(token, label, stage, visible=True):
         tokens.append(token)
@@ -79,6 +79,7 @@ def edit_plan(family, key, name, scenario, original, scope):
         before = old.encode()
         require(content[at:at + len(before)] == before, "补丁目标不一致")
         content = content[:at] + insert.encode() * (2 if stale else 1) + content[at + len(before):]
+        edits[str(len(steps))] = [at, insert * (2 if stale else 1)]
         op = "replace" if old else "stale" if stale else "input"
         size = f"{len(before)}:" if old else ""
         step(f"{op}:{at}:{size}{insert}", "stale-result" if stale else op, "text_processing")
@@ -118,8 +119,9 @@ def edit_plan(family, key, name, scenario, original, scope):
         scroll("scroll")
         scroll("scroll-end")
         find("ALINE_V05_END")
-        edit(content.index("常规文档".encode()), stale=mode == "visual")
+        # 在编辑之前真正返回首屏，不能在末屏把文档头的内存变化当作输入呈现。
         scroll("scroll-start")
+        edit(content.index("常规文档".encode()), stale=mode == "visual")
         find("ALINE_V05_START")
     elif family == "signature":
         switch()
@@ -150,7 +152,7 @@ def edit_plan(family, key, name, scenario, original, scope):
     return {"sample": name, "scenario": scenario["id"], "condition": condition, "seal_method": METHOD, "find_method": FIND_METHOD,
             "fixture_sha256": hashlib.sha256(original).hexdigest(),
             "expected_edit_sha256": hashlib.sha256(content).hexdigest(),
-            "temperature_scope": scope, "cases": cases, "steps": steps, "hits": hits, "hit_text": hit_text,
+            "temperature_scope": scope, "cases": cases, "steps": steps, "hits": hits, "hit_text": hit_text, "edits": edits,
             "scroll_surfaces": {"visual": LIMITS.get(name, "content"), "source": "content"},
             "threshold_bytes": threshold, "settings": settings, "change_threshold": change_threshold, "final_revision": final,
             "open_mode": initial.title(), "final_mode": mode.title(),
@@ -201,6 +203,6 @@ def matrix_plan(manifest):
             require(key not in profiles, "场景别名重复")
             profiles[key] = edit_plan(family, key, name, scenario, paths[name].read_bytes(),
                                       base["temperature_scope"])
-    return paths, {"schema": "aline-m6-edit-matrix/v8", "fixture_manifest_sha256": MANIFEST_SHA256,
+    return paths, {"schema": "aline-m6-edit-matrix/v9", "fixture_manifest_sha256": MANIFEST_SHA256,
                    "minimum_independent_trials": N, "profiles": profiles, "pending_native": [],
                    "release_matrix_complete": False, "diagnostic_only": True}

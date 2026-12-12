@@ -1714,6 +1714,11 @@ fn input_viewport_anchor_matches(identity: &InputIdentity, document: &ReadonlyDo
 }
 
 impl InputRowLayout {
+    /// 探针核对实际输入行的文档、工作版本及派生请求，不重新申请输入身份。
+    pub(super) fn matches_current_input(&self, document: &ReadonlyDocument) -> bool {
+        input_geometry_matches(&self.identity, document)
+    }
+
     /// 关块会使输入回调失效；字节和快照仍相同时，旧几何可以换算只读滚动锚点。
     pub(super) fn matches_viewport_anchor(&self, document: &ReadonlyDocument) -> bool {
         input_viewport_anchor_matches(&self.identity, document)

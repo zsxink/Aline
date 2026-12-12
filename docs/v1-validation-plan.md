@@ -461,6 +461,10 @@ Mermaid 护眼模式使用亮色映射；固定主题不跟随应用，主题是
 
 **可见内容复核。** 只用同一次实际呈现帧的应用几何记录：列表项须与视口相交，原因文案来自真实通知子项，逐字与固定中文预期核对，并要求预绘制矩形未裁切。查找还须从当前预绘制行投影回读固定 ASCII 词、字节范围及首尾字形位置。关联到 Metal 显示，不从后续重绘补证；这是应用实际布局与系统显示的联合观测，不是屏幕像素识别或系统输入事件采集。
 
+**2026-12-12 可见性复核。** 首轮 `native-temperatures-v17` 中列表顶部估算在初帧为零，不可据此确认实际绘制，未通过。改按预绘制项与实际裁切和列表视口的交集绑定帧号。提交 `18b72da4223ef4ba33be8139b36ca8f1db327202`、锁定 Release SHA-256 `bd3895e3d77eb7b0cced169f56ded16169c86e9f84578ef35c508616491a8cba` 分别以 `temperatures` 首格、`threshold` 两格、`boundary` 前两格与 `structure` 首格复算，共六个独立进程。32 KiB 首帧实际可见行 698×85，标题两视图均从投影回读 Section，超阈值重开、解码拒绝和内部拒绝逐字核对，巨段受限行 698×168。仍只是单次对照。
+
+输入呈现另需当前输入行的文档身份、工作版本、请求和预绘制几何。回读光标之前的固定补丁，双向核对源码字节端点及输入区起止坐标。1 MiB 场景从末尾命中后先真实返回顶部，再执行首段输入，避免以屏外内存变化代替屏内反馈。
+
 **任务 3.1 离线与分批复算入口（未完成）**：`python3 scripts/m6_edit_matrix_self_test.py` 只检查合成反例和固定计划，另跑 `python3 scripts/m6_daily_pair_self_test.py` 回归单对采集。夹具根按 M1/M6 生成器命令创建，`$fixtures` 指向其中的 `m6-fixtures/scenarios.json`，`$build` 为同一干净源码经 `scripts/build_m6_release.py` 登记的锁定构建身份。以下输出均须在 `logs/validation` 下用独立目录。
 
 - `python3 scripts/m6_edit_matrix_engine.py --fixtures "$fixtures" --build "$build" --output-dir "$p/engine"`：使用本机同一 Release 目录的唯一 Rust 库做无窗口行为对照，不把它当应用二进制或原生样本。可复查 17 种输入、源码补丁/撤销与拒绝时原文档保持；无窗口不能确认实际提示、可见内容和显示时刻。
