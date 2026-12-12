@@ -107,7 +107,7 @@ struct ProbeCase {
     path: PathBuf,
     suite: Suite,
     ops: Vec<M6Op>,
-    expect: M6Expect,
+    expected_outcome: M6Expect,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -320,7 +320,7 @@ fn parse_spec(text: &str) -> Result<Vec<ProbeCase>, String> {
             path: PathBuf::from(fields[4]),
             suite,
             ops,
-            expect,
+            expected_outcome: expect,
         });
     }
     if cases.is_empty() {
@@ -1334,7 +1334,7 @@ impl NativeDocumentWindow {
         } else {
             "rejected".to_owned()
         };
-        match case.expect {
+        match case.expected_outcome {
             M6Expect::Visual => {
                 if !applied || mode != EditorMode::Visual {
                     failure = true;
@@ -1344,7 +1344,7 @@ impl NativeDocumentWindow {
                 if !applied || mode != EditorMode::Source {
                     failure = true;
                 }
-                if case.expect == M6Expect::SourceReason
+                if case.expected_outcome == M6Expect::SourceReason
                     && feedback != Some(LARGE_SOURCE_REASON_KEY)
                 {
                     failure = true;
@@ -1471,7 +1471,7 @@ impl NativeDocumentWindow {
                 case.condition,
                 case.temperature,
                 case.sample_id,
-                case.expect,
+                case.expected_outcome,
                 run.open_mode,
                 run.open_behavior.replace(['\t', '\n'], " "),
                 final_file,
@@ -1976,7 +1976,7 @@ mod tests {
         );
         let cases = parse_spec("edit-cold|c|1|1|sample.md|perf|open;input:0:x|visual")?;
         assert_eq!(cases[0].ops.len(), 2);
-        assert_eq!(cases[0].expect, M6Expect::Visual);
+        assert_eq!(cases[0].expected_outcome, M6Expect::Visual);
         assert!(parse_spec("bad|c|1|1|sample.md|perf|input:0:x|visual").is_err());
         assert!(parse_spec("bad|c|1|1|sample.md|perf|open;open|visual").is_err());
         Ok(())
@@ -1992,7 +1992,7 @@ mod tests {
                 path: PathBuf::from("sample.md"),
                 suite: Suite::Performance,
                 ops: Vec::new(),
-                expect: M6Expect::Any,
+                expected_outcome: M6Expect::Any,
             }],
             index: 0,
             phase: Phase::WaitingRead,
