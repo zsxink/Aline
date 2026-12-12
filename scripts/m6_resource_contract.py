@@ -47,15 +47,22 @@ def prepare(root, out):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", type=int, choices=(19, 21), default=19)
     parser.add_argument("--base", required=True)
     parser.add_argument("--output-dir", required=True)
     args = parser.parse_args()
     base = require_validation_path(args.base)
     output = require_validation_path(args.output_dir)
-    build = json_object(evidence_file(base, "build/build-identity.json"))
-    check_build(base / "build", build, {})
-    require(build["commit"] == COMMIT and build["binary"] == {"path": "aline", "sha256": BINARY},
-            "需要已锁定的 3.1 Release 产物")
+    version = args.version
+    if version == 21:
+        from m6_resource_candidate import candidate
+        bp, build = candidate(base, version)
+    else:
+        bp = evidence_file(base, "build/build-identity.json")
+        build = json_object(bp)
+        check_build(bp.parent, build, {})
+        require(build["commit"] == COMMIT and build["binary"] == {"path": "aline", "sha256": BINARY},
+                "非 3.1 的登记候选")
     output.mkdir()
     samples = output / "samples"
     samples.mkdir()

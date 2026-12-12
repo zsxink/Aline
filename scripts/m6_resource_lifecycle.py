@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """3.2 跨文档/关闭的原生行为对照；只观测测试进程，不向其他程序输入。"""
 import argparse
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
@@ -29,7 +30,7 @@ def prepared(raw, sample, phase, capture):
     return {"cases": {"cold": spec}, "fixture_sha256": digest(raw), "prior_sha256": digest(other)}, other
 
 
-def check(d, profile, raw, other, assets, phase, capture):
+def check(d, profile, raw, other, assets, phase, capture, binary=BINARY):
     rows = parse_tsv(evidence_file(d, "raw.tsv"))
     ops = [r for r in rows if r["kind"] == "op"]
     cases = [r for r in rows if r["kind"] == "case"]
@@ -38,7 +39,7 @@ def check(d, profile, raw, other, assets, phase, capture):
     launch = json_object(evidence_file(d, "launch.json"))
     receipt = json_object(evidence_file(d, "exit.json"))
     require(launch["pid"] == receipt["pid"] == pid and receipt["exit_code"] == 0
-            and rows[0]["app_sha256"] == receipt["binary_sha256"] == launch["binary_sha256"] == BINARY,
+            and rows[0]["app_sha256"] == receipt["binary_sha256"] == launch["binary_sha256"] == binary,
             "应用身份或退出状态不匹配")
     require(rows[0]["spec_sha256"] == launch["spec_sha256"] == sha256(evidence_file(d, "spec.txt"))
             and (d / "spec.txt").read_text() == materialize(profile, "cold", d), "操作脚本变化")
@@ -73,16 +74,52 @@ def check(d, profile, raw, other, assets, phase, capture):
             "document_switch_or_empty": boundary, "last_original_cutoff": int([r for r in ops if r["case"] == "asset"][-1]["display_cutoff_epoch_ns"]),
             "last_sample_children": len(rss["samples"][-1]["matching_children"]),
             "final_mode": frames[-1]["mode"], "first_seen": int(ops[0]["trigger_epoch_ns"]),
-            "app_sha256": BINARY, "spec_sha256": launch["spec_sha256"], "clock_width_ns": max(offsets) - min(offsets)}
+            "app_sha256": binary, "spec_sha256": launch["spec_sha256"], "clock_width_ns": max(offsets) - min(offsets)}
+
+
+def audit(d, result, capture, native):
+    """只记录测试进程的派生任务；退出后的存在性抽查不冒充正常退出码。"""
+    from m6_resource_frames import events_in
+    frames = load_presentation(evidence_file(d, "presentation.tsv"))
+    jobs = events_in(d, {row["frame_id"]: row for row in frames})
+    origin = jobs[1]
+    stages = {r["stage"]: r["epoch_ns"] for r in origin}
+    require(all(r["epoch_ns"] < frames[-1]["utc_ns"] for rows in jobs.values() for r in rows
+                if r["stage"].startswith("visible-")), "关闭后出现结果")
+    receipt = d / "after-exit.json"
+    if native:
+        terminated = []
+        for pid in result["children"]:
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                terminated.append(pid)
+        write_json(receipt, {"pid":result["pid"], "absent":sorted(terminated)})
+    require(json_object(evidence_file(d, "after-exit.json")) ==
+            {"pid":result["pid"], "absent":sorted(result["children"])}, "退出后仍有测试子进程")
+    if not capture:
+        require("adopt" not in stages and "diagnose" not in stages and
+                {"dropped", "reject", "cancel"}.intersection(stages), "原任务完成过早或未看到舍弃")
+        if origin[0]["kind"] == "image":
+            require("decode-start" in stages, "未启动图片解码")
+        else:
+            require("render-start" in stages and result["children"], "未观察到渲染子进程")
+    result.update(events_sha256=sha256(d / "resources.tsv"), first_stages=stages,
+                  sampled_workers_absent=True, original_captured=capture)
 
 
 def run(args):
     base = require_validation_path(args.base)
-    bp = evidence_file(base, "build/build-identity.json")
-    build = json_object(bp)
-    check_build(bp.parent, build, {})
-    require(build["commit"] == COMMIT and build["binary"]["sha256"] == BINARY, "非 3.1 候选")
-    raw, assets = fixture_files(base / "fixtures", args.sample)
+    if args.version == 21:
+        from m6_resource_candidate import candidate, inputs
+        bp, build = candidate(base, 21)
+        raw, assets = inputs(base / "fixtures", args.sample)
+    else:
+        bp = evidence_file(base, "build/build-identity.json")
+        build = json_object(bp)
+        check_build(bp.parent, build, {})
+        require(build["commit"] == COMMIT and build["binary"]["sha256"] == BINARY, "非 3.1 候选")
+        raw, assets = fixture_files(base / "fixtures", args.sample)
     require(re.fullmatch("[a-z0-9-]{1,64}", args.name), "无效运行名")
     d = require_validation_path(base / args.name / "cold")
     profile, other = prepared(raw, args.sample, args.phase, args.capture_original)
@@ -94,10 +131,12 @@ def run(args):
                 subprocess.run(["swiftc", "-O", ROOT / "scripts" / (source + ".swift"), "-o", tools / tool],
                                check=True, timeout=45)
             observer = pool.submit(observe, d, tools, True)
-            collect(raw, profile, "cold", d, tools, bp, build, True, resources=assets)
+            collect(raw, profile, "cold", d, tools, bp, build, True, resources=assets, resource_events=args.version == 21)
             observer.result()
-    result = check(d, profile, raw, other, assets, args.phase, args.capture_original)
+    result = check(d, profile, raw, other, assets, args.phase, args.capture_original, build["binary"]["sha256"])
     result.update(id=args.name, sample=args.sample, phase=args.phase)
+    if args.version == 21:
+        audit(d, result, args.capture_original, args.native_idle)
     if args.native_idle:
         write_json(d / "lifecycle.json", result)
     else:
@@ -107,8 +146,9 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", type=int, choices=(19, 21), default=19)
     parser.add_argument("--base", required=True)
-    parser.add_argument("--sample", choices=("dense-formula", "heavy-mermaid", "multi-image-at-pixel-limit"), required=True)
+    parser.add_argument("--sample", choices=("dense-formula", "heavy-mermaid", "multi-image-at-pixel-limit", "scaled-formula", "multi-image-pressure", "valid-formula", "valid-mermaid"), required=True)
     parser.add_argument("--phase", choices=("replace", "close"), required=True)
     parser.add_argument("--name", required=True)
     parser.add_argument("--capture-original", action="store_true")
