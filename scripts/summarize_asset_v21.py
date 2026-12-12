@@ -19,7 +19,11 @@ def ranks(values):
 
 
 def audit(base, name, scope):
-    path = base / name
+    if scope == "matrix":
+        from continue_v21_assets import REVIEWED, segment
+        path = segment(base, len(REVIEWED))
+    else:
+        path = base / name
     bp, _ = candidate(base, 21)
     plan = json_object(evidence_file(path, "plan.json"))
     expected = planned(scope)
@@ -31,7 +35,8 @@ def audit(base, name, scope):
     for index, (job, row) in enumerate(zip(expected, checkpoint["rows"]), 1):
         sample, phase, kind, trial = job
         key = "/".join(job[:3])
-        original = path / f"{name}-{index:03d}"
+        root = path if scope == "smoke" else segment(base, sum(index > r[0] for r in REVIEWED))
+        original = root / f"{root.name}-{index:03d}"
         diagnostic = evidence_file(original, "diagnostic.json")
         raw = evidence_file(original / kind, "resources.tsv")
         require(row["events_sha256"] == sha256(raw) and row["diagnostic"] == sha256(diagnostic),
