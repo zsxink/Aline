@@ -15,6 +15,7 @@ from m1_trace_record import MARKER, TABLES, build_export_argv, build_record_argv
 from m6_mode_switch_trace import frame_links, load_presentation, raw, submission_for_frame
 from m6_daily_metrics import process_peak, stall
 from m6_scroll_evidence import geometry, scroll_displays
+from m6_async_seal import METHOD, validate_seal
 from m6_daily_calibration import check_empty_control, startup_receipt, trace_control
 from sample_m1_performance import TRACE_TIME_LIMIT, _require_activation, _require_display_ready, fixed_utf8
 from validation_output import ROOT
@@ -140,8 +141,13 @@ def validate_probe(rows, launch, plan_data):
         elif name.startswith("scroll"):
             geometry(row)
         elif name == "commit":
-            require(row["behavior"] == "outcome=Committed { revision: DocumentRevision(1) } revision=1",
-                    "块未提交")
+            if "seal_method" in plan_data or row["behavior"].startswith("native-seal"):
+                require(plan_data.get("seal_method", METHOD) == METHOD, "封口方法不匹配")
+                validate_seal(row)
+            else:
+                # v8/v9 的旧版单独复算：只认可同步探针事实，不合并入新版矩阵。
+                require(row["behavior"] == "outcome=Committed { revision: DocumentRevision(1) } revision=1",
+                        "块未提交")
         elif name.startswith("switch-"):
             require(row["behavior"] == f"mode={mode}", "切换模式不符")
         elif name == "find":
@@ -311,6 +317,8 @@ def link_operations(toc, tables, frames, operations, control_buffer, steps=EXPEC
                 "操作或显示屏障不在 trace 时间窗")
         item = {"op_index": index, "operation": row["op"], "trigger_epoch_ns": start,
                 "stage": stage, "stage_duration_ns": int(row[f"stage_{stage}_duration_ns"])}
+        if row["op"] == "commit" and row["behavior"].startswith("native-seal"):
+            item["seal"] = validate_seal(row)
         result.append(item)
         if mode is None:
             continue

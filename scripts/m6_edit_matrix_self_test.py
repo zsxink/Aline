@@ -13,12 +13,24 @@ from generate_m1_fixtures import generate
 from generate_m6_v05_fixtures import scenarios
 from m1_trace_metrics import parse_tsv
 from m6_daily_evidence import validate_probe
+from m6_async_seal import STAGES, validate_seal
 import m6_daily_pair_self_test as daily
 from m6_edit_matrix import restore
 from m6_edit_matrix_plan import matrix_plan
 from m6_edit_matrix_rollup import checkpoint, distribution, schedule, summarize, trace_digest, validate_independence
 from m6_scroll_evidence import geometry, scroll_displays
 from validation_output import require_validation_path
+
+
+def async_commit(row):
+    row["behavior"] = "native-seal distinct-worker revision=1"
+    base = int(row["stage_block_commit_started_epoch_ns"])
+    for name, a, b in [("block_commit", 0, 1_000_000)] + [
+            (n, i * 200_000 + 50, (i + 1) * 200_000 - 50) for i, n in enumerate(STAGES)]:
+        prefix = f"stage_{name}_"
+        row.update({prefix + "mono_start_ns": a + 1, prefix + "mono_finish_ns": b + 1,
+                    prefix + "started_epoch_ns": base + a, prefix + "finished_epoch_ns": base + b,
+                    prefix + "duration_ns": b - a})
 
 
 class MatrixTests(unittest.TestCase):
@@ -78,6 +90,8 @@ class MatrixTests(unittest.TestCase):
         for r in rows:
             if "condition" in r:
                 r["condition"] = data["condition"]
+            if r.get("op") == "commit":
+                async_commit(r)
             if r.get("op") == "find":
                 r["behavior"] += " hit=3:10 selection=3:10"
             if r["kind"] == "case":
@@ -91,6 +105,27 @@ class MatrixTests(unittest.TestCase):
                 validate_probe(changed, launch, data)
         with self.assertRaises(ValueError):
             trace_digest(case.directory)
+
+    def test_seal_is_not_a_synchronous_or_overlapping_commit(self):
+        row = {"op": "commit", "revision": "1", "stage_block_commit_started_epoch_ns": 10**16}
+        async_commit(row)
+        self.assertEqual(validate_seal(row)["unassigned_ns"], 500)
+        for key, bad in [("stage_seal_freeze_duration_ns", 0), ("stage_seal_engine_duration_ns", 9),
+                         ("stage_seal_publish_mono_finish_ns", 2_000_001),
+                         ("behavior", "outcome=Committed { revision: DocumentRevision(1) } revision=1"),
+                         ("revision", "2")]:
+            with self.assertRaises(ValueError):
+                validate_seal({**row, key: bad})
+        shifted = dict(row)
+        for k in ("mono_start_ns", "mono_finish_ns"):
+            shifted["stage_seal_delivery_" + k] -= 1000
+        with self.assertRaises(ValueError):
+            validate_seal(shifted)
+        for stage in STAGES:
+            missing = dict(row)
+            del missing[f"stage_{stage}_started_epoch_ns"]
+            with self.assertRaises(KeyError):
+                validate_seal(missing)
 
     def test_no_percentiles_for_short_or_smoke(self):
         self.assertEqual(distribution(list(range(1, 21)), True), {"n": 20, "p50": 10, "p95": 19, "max": 20})

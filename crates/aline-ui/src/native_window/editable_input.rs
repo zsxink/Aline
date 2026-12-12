@@ -545,6 +545,19 @@ fn resized(range: Range<usize>, before: usize, after: usize) -> Option<Range<usi
     (range.start <= end).then_some(range.start..end)
 }
 
+/// 冻结「封口旧输入组」，并携带按键时刻的选区作为下一目标。
+pub(super) fn prepare_input_seal(
+    identity: &InputIdentity,
+    current: &CurrentSnapshot,
+    document: &mut ReadonlyDocument,
+    now_millis: u64,
+) -> Result<Option<NativeInputJob>, DocError> {
+    let target = current.selection().range();
+    document
+        .edit_core()?
+        .prepare_native_typing_commit(identity, now_millis, Some(&target))
+}
+
 #[derive(Clone)]
 struct InputView {
     site: InputSite,
@@ -834,7 +847,7 @@ impl InputView {
                     return InputStep::Rejected(error);
                 }
                 if starts_composition(document, text) {
-                    match self.prepare_seal(identity, current, document, now_millis) {
+                    match prepare_input_seal(identity, current, document, now_millis) {
                         Ok(Some(job)) => InputStep::Sealed(job),
                         Ok(None) => self.recover(intent, current, document, now_millis),
                         // 冻结前置条件失败即拒绝：同步重试或退化会得到同一错误。
@@ -867,7 +880,7 @@ impl InputView {
             let intent = InputIntent::Replace(None, text.to_owned());
             return self.apply_checked(&intent, current, document, now_millis);
         }
-        match self.prepare_seal(identity, current, document, now_millis) {
+        match prepare_input_seal(identity, current, document, now_millis) {
             Ok(Some(job)) => InputStep::Sealed(job),
             // 准备段判定需封口却拿不到 job：内部不一致，按 D2b.4 同步应用并反馈。
             Ok(None) => self.recover(
@@ -879,20 +892,6 @@ impl InputView {
             // 冻结前置条件失败即拒绝：同步重试或退化会得到同一错误。
             Err(error) => InputStep::Rejected(error),
         }
-    }
-
-    /// 冻结「封口旧输入组」，并携带按键时刻的选区作为下一目标。
-    fn prepare_seal(
-        &self,
-        identity: &InputIdentity,
-        current: &CurrentSnapshot,
-        document: &mut ReadonlyDocument,
-        now_millis: u64,
-    ) -> Result<Option<NativeInputJob>, DocError> {
-        let target = current.selection().range();
-        document
-            .edit_core()?
-            .prepare_native_typing_commit(identity, now_millis, Some(&target))
     }
 
     /// 计算一次删除覆盖的连续源码范围；到达边界时返回 `None`。
@@ -2106,14 +2105,32 @@ impl NativeDocumentWindow {
 
     /// 把冻结好的输入 job 交给后台执行器；结果回到主线程发布。
     fn start_input_job(&mut self, job: NativeInputJob, window: &Window, cx: &mut Context<Self>) {
-        let work = cx.background_executor().spawn(async move { job.run() });
+        self.dispatch_native_input(window, cx, async move { job.run() }, Self::finish_input_job);
+    }
+
+    /// 原生输入与串行验证共用同一后台执行、弱窗口回送和任务槽。
+    /// 探针只能在调度器无真实输入时进入，不制造键盘意图或改变生产重试行为。
+    pub(super) fn dispatch_native_input<T: Send + 'static>(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        work: impl Future<Output = T> + Send + 'static,
+        finish: impl FnOnce(&mut Self, T, &Window, &mut Context<Self>) + 'static,
+    ) {
+        let task = cx.background_executor().spawn(work);
         self.input_task = Some(cx.spawn_in(window, async move |weak, cx| {
-            let result = work.await;
+            let result = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.input_task = None;
-                this.finish_input_job(result, window, cx);
+                finish(this, result, window, cx);
             });
         }));
+    }
+
+    /// 已观测到准备和采纳边界后，执行与普通输入相同的刷新、重绑和通知。
+    pub(super) fn settle_probe_seal(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let frame = self.active_input_frame();
+        self.settle_after_input(frame.as_ref(), true, None, window, cx);
     }
 
     /// 后台结果发布：独立输入就地结束，封口则重放触发意图并继续排水。
@@ -2181,7 +2198,7 @@ impl NativeDocumentWindow {
     }
 
     /// 在最新文档状态上发布后台结果；返回版本是否变化及发布前后的组合状态。
-    fn publish_native(
+    pub(super) fn publish_native(
         &mut self,
         prepared: PreparedNativeInput,
     ) -> Result<(bool, bool, bool), DocError> {

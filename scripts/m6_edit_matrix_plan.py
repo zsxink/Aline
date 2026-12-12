@@ -5,6 +5,7 @@ import hashlib
 
 from check_m6_v05_records import checked_file, json_object, require
 from m1_trace_record import sha256
+from m6_async_seal import METHOD
 from m6_daily_evidence import plan as daily_plan
 from validation_output import require_validation_path
 
@@ -22,9 +23,8 @@ SCENARIOS = {
     "invalid-utf8-rejection": "invalid",
 }
 BEHAVIOR = {"budget", "invalid", "signature", "equal1", "plus1"}
-SMOKE = (("daily128", "cold"), ("unicode", "cold"), ("long-visual", "cold"),
-         ("long-source", "cold"), ("equal4", "cold"), ("plus4", "cold"),
-         ("structure-many-short-blocks", "cold"))
+SMOKE = (("equal4", "cold"), ("plus4", "cold"), ("structure-many-short-blocks", "cold"),
+         ("long-visual", "cold"), ("long-source", "cold"), ("daily128", "cold"), ("unicode", "cold"))
 
 
 def fixtures(manifest):
@@ -135,7 +135,7 @@ def edit_plan(family, key, name, scenario, original, scope):
     settings = "[general]\nautosave = false\n"
     if family in {"equal1", "plus1"}:
         settings += f"[editor]\nlarge_document_source_threshold_bytes = {threshold}\n"
-    return {"sample": name, "scenario": scenario["id"], "condition": condition,
+    return {"sample": name, "scenario": scenario["id"], "condition": condition, "seal_method": METHOD,
             "fixture_sha256": hashlib.sha256(original).hexdigest(),
             "expected_edit_sha256": hashlib.sha256(content).hexdigest(),
             "temperature_scope": scope, "cases": cases, "steps": steps, "hits": hits,
@@ -167,6 +167,6 @@ def matrix_plan(manifest):
             require(key not in profiles, "场景别名重复")
             profiles[key] = edit_plan(family, key, name, scenario, paths[name].read_bytes(),
                                       base["temperature_scope"])
-    return paths, {"schema": "aline-m6-edit-matrix/v1", "fixture_manifest_sha256": MANIFEST_SHA256,
+    return paths, {"schema": "aline-m6-edit-matrix/v2", "fixture_manifest_sha256": MANIFEST_SHA256,
                    "minimum_independent_trials": N, "profiles": profiles, "pending_native": missing,
                    "release_matrix_complete": False, "diagnostic_only": True}

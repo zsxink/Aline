@@ -7,6 +7,7 @@ import json
 from check_m6_v05_records import evidence_file, json_object, require
 from m1_trace_record import sha256
 from m6_daily_evidence import finish
+from m6_async_seal import STAGES
 from m6_edit_matrix_plan import N, SMOKE
 from run_m1_readonly import nearest_rank
 
@@ -94,6 +95,9 @@ def summarize(data, rows, scope):
                 "stage_ns": stats([s["stage_duration_ns"] for s in samples])}
         if mode:
             item["present_ns"] = stats([s["present_ns"] for s in samples])
+        if name == "commit":
+            item["seal"] = {field: stats([r["seal"][field] for r in samples])
+                            for field in [*(name + "_ns" for name in STAGES), "unassigned_ns", "total_ns"]}
         if name == "scroll":
             # 不能把每轮两个相邻间隔当成两次独立操作。另保留原始间隔供逐轮复查。
             scroll = [s["scroll"] for s in samples]

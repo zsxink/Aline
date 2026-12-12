@@ -405,11 +405,27 @@ Mermaid 护眼模式使用亮色映射；固定主题不跟随应用，主题是
 
 计时单位 ms。除引擎提交外，操作从触发至本进程、窗口、文档、版本、模式、帧号对应的首个真实显示区间；不把自然重绘另计样本。忙段仅取操作窗内完整主线程循环扣除事件等待；Darwin wait4 峰值含预热。已核对字节补丁和命中数，尚非两视图定位证明。每格 n=1，不报 P50/P95。早期重叠或 assignment 矛盾的尝试全部保留，不跨构建合并。原始证据位于 `logs/validation/m6-v05-performance-release-gate/task-3.1`（以下记为 `$p`）。用对应版本执行 `python3 scripts/m6_daily_pair.py --fixtures "$p/fresh-fixtures/m6-fixtures/scenarios.json" --build "$p/isolated-release-v8/build-identity.json" --output-dir "$p/calibration-32-20261212-214229" --replay`。另有 `engine-v8/summary.json` 中 17 个无窗口行为对照，非法 UTF-8 保持原字节换用 .md 扩展名以实际进入解码，5 MiB 密集实体命中映射预算，两者均未改变活动文档身份、版本与源码；这不是原生显示样本。
 
+**2026-12-12 任务 3.1 扩展试跑与同步探针误差（不纳入基线）。** 同一内屏、960×640 逻辑视口、120 Hz，锁定提交 `09ef052a11e5f4b3892b37d258fb4be03b4ec848`，Release SHA-256 `18a36d287292cddfd7f720a4318d3dfef985ab2d39561f0327c25bffc3ec16c4`。按该版本 `--scope smoke --native-idle --max-launches 7 --seconds 240`，达到预留时限后不再启动，5 次启动均可从原始证据重算；4 MiB 加一与短块压力未启动。仅冷文档单次诊断，启动、缓存、预热、校准及峰值口径同上，不与单对结果、修正后的采集器或正式矩阵合并。
+
+| 输入 / PID | 本轮行为 | 提交处理 / 最长主线程忙段（ms） |
+|---|---|---:|
+| 128 KiB / 88788 | 输入呈现 34.593 ms，两模式均命中 2913 个，首命中和选区均为字节 3..10 | 9.074 / 17.917 |
+| Unicode / 88883 | 字节 124..130 替换为「新文」，两模式命中和选区均为 135..148 | 0.062 / 24.166 |
+| 1 MiB 正文 / 88929 | 旧快照查找结果拒绝后继续输入；三页呈现间隔为 8.333、16.666 ms | 39.709 / 39.773 |
+| 1 MiB 源码 / 88996 | 两端位置、命中与补丁验证；两次呈现间隔均约 8.333 ms | 43.818 / 43.872 |
+| 4 MiB / 89107 | 默认正文，切源码输入呈现 24.866 ms；进程峰值 1,684,258,816 字节 | 265.256 / 265.310 |
+
+最后一格提交与最长忙段名义重叠 265.198 ms。按 TOC 时钟两端各剔除 1 ms 后，主线程 263 个运行采样中 252 个包含输入准备，11 个无栈；231 个含 Markdown 解析，其中规划 78、校验 79、其它 74。采样点不是独占 CPU 毫秒。旧探针调用同步 `commit_open_block`，使 `commit_typing_group` 在主线程执行 `NativeInputJob::run`。这不是关闭块，后续刷新解析另有 73 个后台样点，主线程仍负责采纳及列表准备。生产原生输入封口原本使用后台任务，因此不能由此推断产品输入卡顿 265 ms。旧版各格的提交、主线程忙段和相关时序只留作诊断；字节补丁、视图、选区、拒绝与端点证据仍按实际覆盖保留，不将旧版计入新版性能样本。
+
+在上述提交用 `python3 scripts/m6_edit_matrix.py --scope smoke --fixtures "$p/fresh-fixtures/m6-fixtures/scenarios.json" --build "$p/isolated-release-v9/build-identity.json" --output-dir "$p/native-smoke-v9" --replay`。在新版用 `python3 scripts/m6_commit_cpu.py --build "$p/isolated-release-v9/build-identity.json" --batch "$p/native-smoke-v9" --output-dir "$p/cpu-v9-replayed"` 从已导出 time-profile 复算；需要从原始追踪导出时另指定空目录并加 `--export`。无窗口 17 个行为对照结果见 `$p/engine-v9/summary.json`。
+
+**异步封口采集修正。** 新计划先测恰好 4 MiB、+1 及短块，再测两种 1 MiB、日常与中文。只共享生产原生封口的冻结、后台执行和回送任务槽、受检发布与刷新，不伪造下一次按键或真实 IME。端到端封口为冻结前至主线程发布后，不含后续刷新；单独记录冻结、调度、后台引擎、回送、发布和未归属开销，不能拿后台服务时间或动作总耗时替代 UI 停顿。迟到、重复、非独立后台线程、阶段重叠或证据缺失均拒绝。新版原始测量和全部性能格未完成。
+
 **任务 3.1 离线与分批复算入口（未完成）**：`python3 scripts/m6_edit_matrix_self_test.py` 只检查合成反例和固定计划，另跑 `python3 scripts/m6_daily_pair_self_test.py` 回归单对采集。夹具根按 M1/M6 生成器命令创建，`$fixtures` 指向其中的 `m6-fixtures/scenarios.json`，`$build` 为同一干净源码经 `scripts/build_m6_release.py` 登记的锁定构建身份。以下输出均须在 `logs/validation` 下用独立目录。
 
 - `python3 scripts/m6_edit_matrix_engine.py --fixtures "$fixtures" --build "$build" --output-dir "$p/engine"`：使用本机同一 Release 目录的唯一 Rust 库做无窗口行为对照，不把它当应用二进制或原生样本。可复查 17 种输入、源码补丁/撤销与拒绝时原文档保持；无窗口不能确认实际提示、可见内容和显示时刻。
 - `python3 scripts/m6_edit_matrix.py --fixtures "$fixtures" --scope matrix --output-dir "$p/plan"`：只列计划，分 17 个实际流程、22 个温度组合。18 个性能组合各 20 次独立新进程，另有 4 个配置/前缀行为对照各一次，计划共 364 次。未纳入性能分母的探针内预热与撤销必须成功。两个拒绝输入的原生活动文档保全、设置更改后关闭再开的操作链、视口可见内容及提示的独立核对仍待补；无效样本不计入分母，不能自动通过。
-- 仅在获准的空闲 macOS 桌面，`python3 scripts/m6_edit_matrix.py --fixtures "$fixtures" --build "$build" --scope smoke --native-idle --max-launches 7 --seconds 240 --output-dir "$p/smoke"` 串行试跑 128 KiB、Unicode、1 MiB 两模式、默认阈值相等/加一、结构短块；与完整 `--scope matrix` 使用独立目录和授权。两模式输入都先产生草稿再提交，旧任务为持有旧快照的真实查找在首次输入后执行并拒绝；滚动为连续三次 0.8 视口翻页，逐个锚点记录回调位置及属于该锚点区间的首个 Metal 呈现，不使用绘制回调计算帧率。最长主线程忙段与 RSS 是每次进程/工作负载的窗口指标，不伪称逐帧独立样本。
+- 仅在获准的空闲 macOS 桌面，`python3 scripts/m6_edit_matrix.py --fixtures "$fixtures" --build "$build" --scope smoke --native-idle --max-launches 7 --seconds 240 --output-dir "$p/smoke"` 串行试跑默认阈值相等/加一、结构短块、1 MiB 两模式、128 KiB 与 Unicode；与完整 `--scope matrix` 使用独立目录和授权。两模式输入都先产生草稿再提交，旧任务为持有旧快照的真实查找在首次输入后执行并拒绝；滚动为连续三次 0.8 视口翻页，逐个锚点记录回调位置及属于该锚点区间的首个 Metal 呈现，不使用绘制回调计算帧率。最长主线程忙段与 RSS 是每次进程/工作负载的窗口指标，不伪称逐帧独立样本。
 - 每一进程留存原始记录、运行身份及检查点；`--replay` 代替 `--native-idle --max-launches 7 --seconds 240` 离线从原始记录复算，`--resume` 仅附加到新获批准的原生分批命令。拒绝、中断、环境改变或身份不一致会阻止续采，须保留原目录并先复核。按操作序号、温度、模式、样本和同一构建/屏幕分格，nearest-rank 满 20 次才报 P50/P95；不跨构建/试跑累积。
 
 **2026-12-10 设备与取证范围登记（本轮基线尚未采集）：** 按 V-01 先 macOS、后 Windows/Linux 的顺序登记。当前开发取证沿用决定 §24 的中文人工验证口径和决定 §45 的 macOS arm64、简体中文、已测 backing scale 2 范围；这项范围决定不改变 PRD §9 的正式 V1 三平台同发要求，也不使任何平台性能格自动通过。

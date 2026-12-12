@@ -7,6 +7,7 @@
 //! 输出是制表符分隔的 `key=value` 行，由 `scripts/collect_m1_readonly.py`
 //! 组装成 `run_m1_readonly.py` 需要的 JSONL/JSON；这里不做结果判定。
 
+mod async_seal;
 mod display_barrier;
 
 use std::fs;
@@ -171,6 +172,7 @@ enum M6Phase {
     Start,
     Calibrating,
     WaitingOpen,
+    WaitingCommit,
     Ready,
     WaitingFrame,
     WaitingParse,
@@ -763,6 +765,13 @@ impl ProbeState {
                 "\tstage_{name}_started_epoch_ns={}\tstage_{name}_finished_epoch_ns={}\tstage_{name}_duration_ns={}",
                 timing.started_epoch_ns, timing.finished_epoch_ns, timing.duration_ns
             ));
+            if active.op == M6Op::Commit
+                && let Some((start, finish)) = timing.monotonic_bounds(self.clock_origin)
+            {
+                stage_fields.push_str(&format!(
+                    "\tstage_{name}_mono_start_ns={start}\tstage_{name}_mono_finish_ns={finish}"
+                ));
+            }
         }
         let behavior = behavior.replace(['\t', '\n'], " ");
         if case.suite != Suite::Warmup && active.op != M6Op::UndoAll {
@@ -1104,6 +1113,10 @@ impl NativeDocumentWindow {
                 self.m6_execute_next(probe, &case, window, cx);
                 false
             }
+            M6Phase::WaitingCommit => {
+                self.m6_check_timeout(probe, &case, window, cx);
+                false
+            }
             M6Phase::WaitingFrame => {
                 let frame_done = probe
                     .m6
@@ -1308,7 +1321,20 @@ impl NativeDocumentWindow {
                 self.m6_edit(window, cx, *at, Some(*len), text, false)
             }
             M6Op::Stale { at, text } => self.m6_edit(window, cx, *at, None, text, true),
-            M6Op::Commit => self.m6_commit(probe, window, cx),
+            M6Op::Commit => {
+                if let Some(run) = probe.m6.as_mut() {
+                    run.active = Some(active);
+                    run.phase = M6Phase::WaitingCommit;
+                }
+                if let Err(error) = self.m6_start_seal(probe, window, cx) {
+                    if let Some(active) = probe.m6.as_mut().and_then(|run| run.active.as_mut()) {
+                        active.failure = true;
+                        active.behavior = error;
+                    }
+                    self.m6_finish_active(probe, case, window, cx, Some("behavior-failure"));
+                }
+                return;
+            }
             M6Op::Find { query } => self.m6_find(probe, window, cx, query),
             M6Op::Switch(mode) => self.m6_switch(probe, cx, *mode),
             M6Op::Scroll(_) | M6Op::ScrollStart | M6Op::ScrollEnd => {
@@ -1350,7 +1376,7 @@ impl NativeDocumentWindow {
                     .m6
                     .as_ref()
                     .and_then(|run| run.active.as_ref())
-                    .is_some_and(|active| active.op == M6Op::Commit || active.op == M6Op::UndoAll);
+                    .is_some_and(|active| active.op == M6Op::UndoAll);
                 if let Some(active) = probe.m6.as_mut().and_then(|run| run.active.as_mut()) {
                     active.behavior = behavior;
                     active.awaiting_parse = true;
@@ -1705,32 +1731,6 @@ impl NativeDocumentWindow {
         };
         self.refresh_after_edit(window, cx);
         Ok((Some("text_processing"), timing, behavior))
-    }
-
-    fn m6_commit(
-        &mut self,
-        probe: &mut ProbeState,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Result<(Option<&'static str>, StageTiming, String), String> {
-        let _ = probe;
-        let now = self.now_millis();
-        let document = self
-            .state
-            .session_mut()
-            .and_then(|session| session.document_mut())
-            .ok_or_else(|| "no-document".to_owned())?;
-        let timer = StageTimer::start();
-        let outcome = document
-            .edit_core()
-            .map_err(|error| format!("{error:?}"))?
-            .commit_open_block(now)
-            .map_err(|error| format!("{error:?}"))?;
-        let timing = timer.finish();
-        let revision = document.core().version().revision().value();
-        let behavior = format!("outcome={outcome:?} revision={revision}");
-        self.refresh_after_edit(window, cx);
-        Ok((Some("block_commit"), timing, behavior))
     }
 
     fn m6_find(
@@ -2142,7 +2142,7 @@ mod tests {
         Ok(())
     }
 
-    fn probe() -> ProbeState {
+    pub(super) fn probe() -> ProbeState {
         ProbeState {
             cases: vec![ProbeCase {
                 name: "sample".to_owned(),
@@ -2188,7 +2188,7 @@ mod tests {
         }
     }
 
-    fn start_test_open(probe: &mut ProbeState, failure: bool) {
+    pub(super) fn start_test_open(probe: &mut ProbeState, failure: bool) {
         probe.m6_begin();
         if let Some(run) = probe.m6.as_mut() {
             run.active = Some(M6Active {
