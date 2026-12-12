@@ -414,9 +414,40 @@ Mermaid 护眼模式使用亮色映射；固定主题不跟随应用，主题是
 - 第 40 次（42344）应用成功退出且原文、补丁核对成功，xctrace 停在收尾且 60 秒无录制完成收据，并非产品超时。第 43 次（42625）第一个停留帧报告高度 0。
 - 第 93 次（45058）旧 worker 末次可观测时刻距输入仅约 0.972 ms，未达 1 ms 余量。第 94、131 次（45271、46952）观测器时钟夹点跨度 2.467、1.396 ms，超过 1 ms。
 
-复算方式：在 v21 锁定工作树把本变更的资源脚本、`continue_v21_assets.py`、`summarize_asset_v21.py` 放在忽略的 R 下。执行 `PYTHONPATH=scripts python3 <R>/continue_v21_assets.py --base <R> --replay` 重读各段原始记录、拒收与检查点，再用 `PYTHONPATH=scripts python3 <R>/summarize_asset_v21.py --base <R> --scope matrix` 单独核算服务时间、排队、提交、采纳和统计。末段 checkpoint SHA-256 `18737098cf4701431c7db285657463fa7b4b3aec38f80b1ce688644bdec0042f`，独立汇总 `R/asset-terminal.log` SHA-256 `9512605231ec9256de4be1cabf82165bdb62c1f5b8e6b87bfd8d355e97b621cd`。同锁定源码工作区 `R/workspace-v21/summary.json` 39 项退出码均为 0，Rust 1855 通过、0 失败、4 忽略；检查结束后外层 zsh 给只读 status 赋值失败，已单独复查全部收据。上述开发证据不等于同版编辑矩阵、其他平台或预算冻结后独立复验。
+复算方式：在 v21 锁定工作树把本变更的资源脚本、`continue_v21_assets.py`、`summarize_asset_v21.py` 放在忽略的 R 下。执行 `PYTHONPATH=scripts python3 <R>/continue_v21_assets.py --base <R> --replay` 重读各段原始记录、拒收与检查点，再用 `PYTHONPATH=scripts python3 <R>/summarize_asset_v21.py --base <R> --scope matrix` 单独核算服务时间、排队、提交、采纳和统计。末段 checkpoint SHA-256 `18737098cf4701431c7db285657463fa7b4b3aec38f80b1ce688644bdec0042f`，独立汇总 `R/asset-terminal.log` SHA-256 `9512605231ec9256de4be1cabf82165bdb62c1f5b8e6b87bfd8d355e97b621cd`。同锁定源码工作区 `R/workspace-v21/summary.json` 39 项退出码均为 0，Rust 1855 通过、0 失败、4 忽略；检查结束后外层 zsh 给只读 status 赋值失败，已单独复查全部收据。同版编辑复测见下。
 
-**M6 3.2 · 新候选的单次先导，不并入 3.1，未过整项。** 以下 R 为 `logs/validation/m6-v05-performance-release-gate/task-3.2/`。原版 v19 对图片解码在途不可判；v20（`26ef4bb772e1871ddfcd504282cf9390f83c6f06`，SHA-256 `15eaefcd3e51c009b0a9cf6ae40d39e94967a56eae9cb204e563610e7d3e6bfd`）观察到解码、真实子进程执行、采纳和舍弃，但元素构造不表示视口相交，故仅保留 14 个输入诊断和一次被拒收的有效分式早输（首个停留帧估算可见高度为零；未再启动原计划的下一条）。复算 `python3 scripts/m6_resource_candidate.py --replay-v20 <R>`。
+**3.2 同一候选的编辑复测（2026-12-13）。** v21 的 366 个编辑进程与上述 160 个资源进程全部来自同一份 Release（下述 `18eb76a0`），不合用 v19。构建清单 SHA-256 `41a4cd2d6a617f4c9c2e2f0bc7a1c4cde8c041c84098ffa9f82f7db5c2054a5e`。两组 526 份有效原生追踪指纹互异，时窗不交叠，显示器、刷新率和视口一致。除下列原始拒收外，未按测量结果筛样。Apple M5，32 GiB，数据卷 926 GiB，系统 27.2.1 (26B131)，Xcode/xctrace 27.2 (27B52)。编辑第三段起始复算时抽查为交流供电，1/5/15 分钟平均负载 1.77/4.49/5.30（`R/v21-host-s03*.log`）。未隔离其他后台活动或清理系统文件缓存；生成夹具副本会预读。
+
+编辑共 2,672 条操作；下表每行 20 个独立进程，各列 P50/P95（ms），末两列为最大值。沿用下文 3.1 场景和计时边界：冷/热均为新进程，热组在同进程完成预演并撤销。打开不含进程启动，输入列为触发至实际呈现，1 MiB 正文为连续输入及拒绝旧结果，Unicode 为替换。提交是跨块处理或异步封口至版本发布，不是按键时延。分号按操作顺序；滚动列为每进程两次间隔中的最长值，短块先正文后源码，其他结构压力样本正文命中布局限制、仅源码有位移。— 为不适用。
+
+| 编辑条件 | 打开 | 输入呈现 | 提交处理 | 查找呈现 | 切换呈现 | 滚动最长间隔 | 忙段 max | RSS max（MiB） |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32 KiB 冷 | 56.21/58.50 | 32.86/40.00 | 4.09/4.81 | 32.94/33.67；31.47/40.04 | 57.33/58.45；31.95/33.61 | — | 34.00 | 147.9 |
+| 32 KiB 热 | 38.61/44.63 | 32.90/39.30 | 3.85/4.20 | 32.83/40.09；32.95/39.04 | 31.39/33.30；31.30/33.03 | — | 7.58 | 150.8 |
+| 128 KiB 冷 | 50.07/65.09 | 31.32/41.67 | 13.14/14.29 | 31.65/34.07；32.09/33.36 | 47.95/57.71；31.33/33.19 | — | 28.37 | 182.9 |
+| 128 KiB 热 | 37.27/40.69 | 31.62/40.48 | 11.69/12.51 | 31.29/33.31；32.11/39.34 | 31.49/33.59；31.29/33.70 | — | 12.65 | 184.8 |
+| 1 MiB 正文 冷 | 76.12/91.04 | 31.46/33.39 | 41.05/42.26 | 41.61/48.38；35.09/46.41 | — | 8.33/16.67 | 18.48 | 352.0 |
+| 1 MiB 正文 热 | 42.85/43.66 | 31.62/33.58 | 41.73/42.70 | 31.61/33.62；37.44/45.88 | — | 8.33/16.67 | 16.70 | 455.0 |
+| 1 MiB 源码 冷 | 89.07/90.88 | 31.56/33.58 | 64.16/65.46 | 41.25/43.56；34.49/41.60 | 48.29/50.35 | 8.33/16.67 | 22.96 | 309.4 |
+| 1 MiB 源码 热 | 49.33/49.99 | 31.08/33.28 | 61.12/62.29 | 39.33/46.83；37.36/45.67 | 31.27/33.60 | 8.33/16.67 | 9.09 | 400.6 |
+| 5 MiB 中文 冷 | 263.40/273.34 | 31.28/33.03 | 380.56/383.94 | — | — | 8.33/8.33 | 72.60 | 1738.9 |
+| 多短块 冷 | 65.47/66.97 | — | — | — | 56.66/67.34 | 8.33/16.67；8.33/16.67 | 35.29 | 174.0 |
+| 单巨段 冷 | 56.31/58.20 | — | — | — | 57.77/59.57 | 8.33/16.67 | 34.41 | 143.6 |
+| 长行 冷 | 56.44/58.12 | — | — | — | 58.34/65.82 | 8.33/16.67 | 36.44 | 145.1 |
+| 巨表 冷 | 49.89/65.09 | — | — | — | 56.95/60.04 | 8.33/16.67 | 34.55 | 160.4 |
+| 密集实体 冷 | 64.55/66.83 | — | — | — | 58.33/66.80 | 8.33/16.67 | 35.54 | 159.9 |
+| 4 MiB 冷 | 199.42/200.48 | 31.17/33.37 | 269.70/278.06 | — | 48.07/50.80 | — | 59.34 | 1409.9 |
+| 4 MiB+1 冷 | 156.96/166.78 | 31.04/33.53 | 165.13/168.96 | — | — | — | 28.37 | 848.6 |
+| Unicode 冷 | 54.37/57.02 | 31.66/33.34 | 0.16/0.22 | 34.91/43.00；30.85/33.23 | 56.44/65.05；31.27/33.88 | — | 37.35 | 140.7 |
+| Unicode 热 | 31.19/42.38 | 32.34/33.69 | 0.13/0.16 | 35.14/38.23；32.91/38.95 | 31.48/33.41；31.44/33.11 | — | 7.93 | 140.8 |
+
+- 两种 1 MiB 模式均有真实编辑与滚动，正文旧结果拒收。短序列内最长帧间隔 16.667 ms，不代表持续帧率。另 6 个单次对照（1 MiB 设置阈值相等/加一、合法 PDF/ZIP 前缀、无效 UTF-8、预算拒绝）核对预期模式或原文保全，不报告分位数。4 MiB 等值默认正文、切源码后可输入，多一字节及 5 MiB 中文默认源码，有原因提示。
+- 32/128 KiB 跨块处理最慢 4.855/16.158 ms（PRD 目标 <10/<50 ms），普通单键正文处理最慢 0.011 ms 以内（目标 <1 ms），4 MiB 源码单键最慢 0.021 ms 以内（目标 <4 ms）。5 MiB 中文输入呈现 P95 33.03 ms，但封口 P95 383.94 ms，最大主线程忙段 72.60 ms，峰值 RSS 1,738.9 MiB；后两项为各自最大值，不能把封口时长视为连续阻塞时长。
+- `R/v21-edit-matrix`、`v21-edit-s02`、`v21-edit-s03` 分段累计有效 230/345/366。拒收两次，原始证据不移动、同条件另启新进程补采。PID 57430 的 5 MiB 中文冷第 13 轮正常退出且补丁与原文正确，录制工具收尾超时 60 s；PID 62137 的 4 MiB+1 冷第 19 轮，源码定位帧 7 的 Metal 提交早于应用帧 1.208625 ms，超 1 ms 容差。末段检查点只记录累计有效结果，不代表无拒收。另有同版无窗口对照 `R/v21-edit-engine/summary.json` 17/17，不计入原生分母。
+- 仅本机原始记录齐全时，在上述 v21 工作树另放 `continue_v21_edits.py`、`summarize_edit_v21.py` 至 R。用 `PYTHONPATH=scripts python3 <R>/continue_v21_edits.py --base <R> --replay` 从原始应用事件、Instruments 包及显示链重算三段，再以 `PYTHONPATH=scripts python3 <R>/summarize_edit_v21.py --base <R>` 从逐次诊断重新排序，复核 536 组统计、终态和两套轨迹的独立性。编辑终段 checkpoint SHA-256 `6f4393d2ff00603a5fe1bd13c96f543a90a3af3ff1175ba919ca31d2714400bf`，`R/edit-terminal.log` SHA-256 `1a8d1f10df1bc421fa9ae9337e4044ad9e1893655e74b3cb9287bf38656246db`。重新采集请按下文 3.1 命令换新空目录及 v21 的夹具和构建清单；不能覆盖证据。
+- 以上仅为该机的开发基线，不替代物理按键、IME、像素识别、无追踪时延、其他平台或预算冻结后的独立复验。V-05、V-06 整项均未通过。
+
+**M6 3.2 · 历史先导，不计入上述正式开发基线。** 以下 R 为 `logs/validation/m6-v05-performance-release-gate/task-3.2/`。原版 v19 对图片解码在途不可判；v20（`26ef4bb772e1871ddfcd504282cf9390f83c6f06`，SHA-256 `15eaefcd3e51c009b0a9cf6ae40d39e94967a56eae9cb204e563610e7d3e6bfd`）观察到解码、真实子进程执行、采纳和舍弃，但元素构造不表示视口相交，故仅保留 14 个输入诊断和一次被拒收的有效分式早输（首个停留帧估算可见高度为零；未再启动原计划的下一条）。复算 `python3 scripts/m6_resource_candidate.py --replay-v20 <R>`。
 
 v21 锁定 `18eb76a0d6c2644bec905ca53b45d2d0c49cc37e`，SHA-256 `7019123c2e50220370b55c0ea485cbc8f9ae62da8f9fc9d56fd72d0a67ca9760`，`R/candidate-v21/build-identity.json`。同 M5、macOS 27.2.1 arm64、简中、2×、120 Hz、内容视口 960×640。仅在隔离探针下，以裁剪后面积为正的子元素帧匹配 Metal 实际呈现。占位、结果和可见输入独立核对。图片替换原多图首图为固定种子 4096² RGB Paeth PNG，另两图不能代替首图。公式与图表复用原始短夹具。所有输入均在各自锚点后插入同一串 IN、提交后截取内存、撤销，独立核对版本 0→1→2、原文加 IN 及磁盘原件。停留不算滚动性能。以下每臂仅 1 个进程，前者在途、后者空闲，不计算分位或回归幅度。
 
@@ -430,7 +461,7 @@ v21 锁定 `18eb76a0d6c2644bec905ca53b45d2d0c49cc37e`，SHA-256 `7019123c2e50220
 - 热态指同一进程完整预热后重新打开，资源仍有实际解码，**不是**像素缓存命中、磁盘热态或预热任务已全部退出；后者可能与重开重叠。只计文档序号 2 新请求。应用峰值含预热；子进程采样请求间隔 0.5 ms，有未读项，非真实峰值。忙臂取渲染开始后发输入，仍须实际输入落在后台起止之内，并观察到同一子进程 PID 及启动时刻跨越触发点，两侧均留 1 ms 余量。旧结果必须取消或丢弃，不能用新预览反推旧任务正确。
 - 同版 3.1 先导 `R/v21-edit-smoke` 2+5 个进程，3.2 先导 3+5 个进程，均从原始记录恢复及整组复核。采集用构建源码干净工作树；把本变更提供的 `m6_resource*.py` 放在忽略的 R 下，`PYTHONPATH=scripts python3 <R>/m6_resource_matrix.py --base <R> --scope smoke --name v21-smoke-a --replay`；编辑用 `python3 scripts/m6_edit_matrix.py --fixtures <R>/v21-edit-fixtures/m6-fixtures/scenarios.json --build <R>/candidate-v21/build-identity.json --scope smoke --output-dir <R>/v21-edit-smoke --replay`。新采必须更换批次名，用 `--native-idle --seconds <秒> --max-launches <次数>` 代替 `--replay`；原批次加 `--resume` 从原始数据复核后继续，拒收则停。选择 `matrix` 才进入开发基线；每个性能格至少 20 次。旧候选、先导、单次行为对照都不计入。预算冻结及发布后续独立复验尚未进行。
 
-**M6 3.2 · 2026-12-13 · 同候选第一组原生对照（未通过整项）。** macOS arm64 简中 2×，1512×982 逻辑点、120 Hz、窗口 960×672；复用 3.1 的锁定 Release `e8d81d904d932f41518096c9d8775346f048f0e1`、二进制 SHA-256 `393fb48d8bcc508284ccd92c6ba184cba96a5baa7b0daebcf0df0ccff108acbb`。证据根下称 R：`logs/validation/m6-v05-performance-release-gate/task-3.2/`；`build/`、`fixtures/` 分别为 3.1 的 `isolated-release-v19/` 和 `fresh-fixtures/m6-fixtures/` 的独立副本。每个冷进程只测一次，未控系统缓存。两臂从相同基线在锚点后输入 ASCII IN、提交、撤销；校验视口可见字形、操作→同 PID Metal 首个实际呈现、revision 0→1→2、提交后独立内存补丁、原文与图片磁盘字节。停留用的 scroll-start 不作滚动样本。**下表是输入到显示，不是资源耗时。** 主线程最长忙段取打开到末屏障的完整循环扣除等待；进程峰值为 Darwin wait4，Worker 单列 libproc 采样最大值，不作并发总量。
+**M6 3.2 · 2026-12-13 · 历史 v19 第一组原生对照（不计入 v21）。** macOS arm64 简中 2×，1512×982 逻辑点、120 Hz、窗口 960×672；复用 3.1 的锁定 Release `e8d81d904d932f41518096c9d8775346f048f0e1`、二进制 SHA-256 `393fb48d8bcc508284ccd92c6ba184cba96a5baa7b0daebcf0df0ccff108acbb`。证据根下称 R：`logs/validation/m6-v05-performance-release-gate/task-3.2/`；`build/`、`fixtures/` 分别为 3.1 的 `isolated-release-v19/` 和 `fresh-fixtures/m6-fixtures/` 的独立副本。每个冷进程只测一次，未控系统缓存。两臂从相同基线在锚点后输入 ASCII IN、提交、撤销；校验视口可见字形、操作→同 PID Metal 首个实际呈现、revision 0→1→2、提交后独立内存补丁、原文与图片磁盘字节。停留用的 scroll-start 不作滚动样本。**下表是输入到显示，不是资源耗时。** 主线程最长忙段取打开到末屏障的完整循环扣除等待；进程峰值为 Darwin wait4，Worker 单列 libproc 采样最大值，不作并发总量。
 
 | R 中的配对记录（前 / 后） | PID | 输入到显示 ms | 最长忙段 ms | 应用峰值 B | worker 观测最大值 B |
 | --- | --- | --- | --- | --- | --- |
@@ -444,7 +475,7 @@ v21 锁定 `18eb76a0d6c2644bec905ca53b45d2d0c49cc37e`，SHA-256 `7019123c2e50220
 
 `life-02-{dense-formula,heavy-mermaid,multi-image-at-pixel-limit}-{replace,close}` 6 例保存原文内存快照后替换或关闭，终态无文档；替换臂第二文档另验 IN 和独立内存字节。另有 `life-04-{dense-formula,heavy-mermaid}-{replace,close}` 4 例不预先撤销，未取原文内存；两例子进程在替换触发后仍可观察到约 5.47 / 3.49 ms，关闭臂仅知最后一帧为空且末次采样无子进程。仅此不能证明迟到结果从未被错误采纳。life-01 采样器启动过迟、life-03 第二文档漏快照、pilot-01 显示器归属失败及 smoke-01 诊断字段不符均不计入。
 
-复算：`python3 scripts/m6_resource_baseline.py --base <R> --sample dense-formula --phase active --name metal-busy-04-dense-formula-active --replay`；按表替换样本、阶段和目录名。metal-01 首次汇总读错 Swift 字段，现从原始表复算，未补造原收据。`python3 scripts/m6_resource_lifecycle.py --base <R> --sample heavy-mermaid --phase replace --name life-02-heavy-mermaid-replace --capture-original --replay`；life-04 去掉 --capture-original。新采改用全新名及 --native-idle。仅限隔离空闲桌面。原候选无资源请求/采纳/舍弃和预览结果逐帧绑定，3.2 留待补证，不能直接扩成 20 轮。
+复算：`python3 scripts/m6_resource_baseline.py --base <R> --sample dense-formula --phase active --name metal-busy-04-dense-formula-active --replay`；按表替换样本、阶段和目录名。metal-01 首次汇总读错 Swift 字段，现从原始表复算，未补造原收据。`python3 scripts/m6_resource_lifecycle.py --base <R> --sample heavy-mermaid --phase replace --name life-02-heavy-mermaid-replace --capture-original --replay`；life-04 去掉 --capture-original。新采改用全新名及 --native-idle。仅限隔离空闲桌面。原候选无资源请求/采纳/舍弃和预览结果逐帧绑定，因此当时不能直接扩成 20 轮；补证见上方 v21。
 
 
 按 V-01 顺序选择各发布平台代表设备，使用 Release 构建。准备 32/128 KiB、1/4 MiB 及巨型段落/表格、资源密集和错误输入夹具，分别记录冷/热缓存情况。
