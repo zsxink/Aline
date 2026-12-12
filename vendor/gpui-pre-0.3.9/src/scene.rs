@@ -22,6 +22,11 @@ pub type PathVertex_ScaledPixels = PathVertex<ScaledPixels>;
 #[expect(missing_docs)]
 pub type DrawOrder = u32;
 
+/// 构造诊断帧在 Metal command buffer 上的标签。
+pub fn diagnostic_frame_label(frame_id: u64) -> String {
+    format!("aline-frame-{frame_id}")
+}
+
 /// A boolean stored as a `u32` so that GPU-facing structs contain no
 /// compiler-inserted padding bytes, which would be undefined behavior to
 /// reinterpret as `&[u8]` when writing instance buffers. Guaranteed to be
@@ -50,6 +55,8 @@ pub struct Scene {
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
+    /// 诊断用帧身份；只在显式取证时由窗口层写入，随当次场景交换。
+    diagnostic_frame_id: Option<u64>,
 }
 
 #[expect(missing_docs)]
@@ -66,6 +73,22 @@ impl Scene {
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        self.diagnostic_frame_id = None;
+    }
+
+    /// 写入诊断帧身份；零值视为无效身份并清除已写值。
+    pub fn set_diagnostic_frame_id(&mut self, frame_id: u64) {
+        self.diagnostic_frame_id = (frame_id != 0).then_some(frame_id);
+    }
+
+    /// 返回当前场景携带的诊断帧身份。
+    pub fn diagnostic_frame_id(&self) -> Option<u64> {
+        self.diagnostic_frame_id
+    }
+
+    /// 取走诊断帧身份；同一场景只允许消费一次。
+    pub fn take_diagnostic_frame_id(&mut self) -> Option<u64> {
+        self.diagnostic_frame_id.take()
     }
 
     pub fn len(&self) -> usize {

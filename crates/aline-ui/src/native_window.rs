@@ -25,6 +25,7 @@ mod m2_evidence;
 mod markdown_commands;
 pub(crate) mod media_assets;
 pub(super) mod preferences;
+mod presentation_evidence;
 mod probe;
 mod readonly_content;
 mod readonly_evidence;
@@ -4054,6 +4055,8 @@ struct NativeDocumentWindow {
     evidence: Option<readonly_evidence::SharedEvidence>,
     /// 显式启用的 M2 状态采样；只在 `ALINE_M2_EVIDENCE_DIR` 存在时创建。
     m2_evidence: Option<m2_evidence::M2Evidence>,
+    /// 显式启用的 M6 呈现取证；只在 `ALINE_M6_PRESENTATION_EVIDENCE_DIR` 存在时创建。
+    presentation_evidence: Option<presentation_evidence::PresentationEvidence>,
     font_invalidation: Option<font_invalidate::FontInvalidation>,
     /// 正文图片预算；生产默认不注入，只有显式设置后才解码图片。
     media_budget: Option<crate::media::MediaBudget>,
@@ -4229,6 +4232,7 @@ impl NativeDocumentWindow {
             probe: probe::ProbeState::from_env(),
             evidence: readonly_evidence::ReadonlyEvidence::from_env(),
             m2_evidence: m2_evidence::M2Evidence::from_env(),
+            presentation_evidence: presentation_evidence::PresentationEvidence::from_env(),
             font_invalidation: font_invalidate::FontInvalidation::from_env(),
             media_budget: Some(native_media_budget()),
             content_plugins,
@@ -4298,6 +4302,24 @@ impl NativeDocumentWindow {
                     cx.background_executor()
                         .timer(m2_evidence::SAMPLE_TICK)
                         .await;
+                }
+            })
+            .detach();
+        }
+        // M6 呈现取证只按固定间隔把内存中的帧记录交给后台追加，不驱动绘制。
+        if state.presentation_evidence.is_some() {
+            cx.spawn_in(window, async move |weak, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(presentation_evidence::FLUSH_TICK)
+                        .await;
+                    let keep = weak.update_in(cx, |this, _window, cx| {
+                        this.flush_presentation_evidence(cx);
+                        this.presentation_evidence.is_some()
+                    });
+                    if !matches!(keep, Ok(true)) {
+                        break;
+                    }
                 }
             })
             .detach();
@@ -5302,6 +5324,7 @@ impl NativeDocumentWindow {
         cx: &mut Context<Self>,
     ) -> Option<CloseFlowProgress> {
         self.sample_m2_evidence();
+        self.flush_presentation_evidence(cx);
         let busy = self.close_flow_input_busy();
         let active = self.state.active_tab();
         let readonly = self.evidence.clone();
@@ -5332,6 +5355,49 @@ impl NativeDocumentWindow {
         self.m2_evidence = if m2_closed { None } else { m2 };
         self.write_close_evidence(batch, cx);
         progress
+    }
+
+    /// 在渲染边界记录当帧身份；未启用时不分配记录，也不修改 Metal 标签。
+    fn record_presentation_frame(&mut self, window: &mut Window) {
+        let Some(evidence) = self.presentation_evidence.as_mut() else {
+            return;
+        };
+        let document = self.state.session().and_then(ReadonlySession::document);
+        let document_id = document.map(|document| document.core().document_id());
+        let revision = document.map_or(0, |document| document.core().version().revision().value());
+        let mode = match document.map(|document| document.core().mode()) {
+            Some(EditorMode::Visual) => "visual",
+            Some(EditorMode::Source) => "source",
+            None => "none",
+        };
+        let viewport = window.viewport_size();
+        let frame_id = evidence.record(
+            window.window_handle().window_id().as_u64(),
+            document_id,
+            mode,
+            revision,
+            f32::from(viewport.width),
+            f32::from(viewport.height),
+        );
+        window.set_diagnostic_frame_id(frame_id);
+    }
+
+    /// 把当前缓冲交给后台追加；绘制线程不做文件 I/O。
+    fn flush_presentation_evidence(&mut self, cx: &mut Context<Self>) {
+        let Some(batch) = self
+            .presentation_evidence
+            .as_mut()
+            .and_then(presentation_evidence::PresentationEvidence::take_pending)
+        else {
+            return;
+        };
+        cx.background_executor()
+            .spawn(async move {
+                if batch.write().is_err() {
+                    eprintln!("m6-presentation-evidence write failed");
+                }
+            })
+            .detach();
     }
 
     /// 关闭前补采一次活动文档状态，保留旧关闭路径的最终采样语义。
@@ -8256,6 +8322,7 @@ impl NativeDocumentWindow {
 
 impl Render for NativeDocumentWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.record_presentation_frame(window);
         // 其它窗口发布设置后由应用级代次唤醒；在布局前应用，首帧即用新文案。
         self.adopt_published_settings(window, cx);
         self.synchronize_appearance(window, cx);

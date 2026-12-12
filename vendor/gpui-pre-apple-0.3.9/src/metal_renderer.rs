@@ -4,7 +4,7 @@ use block2::RcBlock;
 use core_graphics::geometry::CGSize;
 use gpui::{
     AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, PaintSurface, Path, Point,
-    PrimitiveBatch, ScaledPixels, Scene, Size, point, size,
+    PrimitiveBatch, ScaledPixels, Scene, Size, diagnostic_frame_label, point, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -521,6 +521,11 @@ impl MetalRenderer {
                 return;
             }
         };
+
+        // 诊断帧身份随场景交给渲染器；只在显式取证时改写命令缓冲区标签。
+        if let Some(frame_id) = scene.diagnostic_frame_id() {
+            command_buffer.set_label(&diagnostic_frame_label(frame_id));
+        }
 
         if self.presents_with_transaction {
             command_buffer.commit();

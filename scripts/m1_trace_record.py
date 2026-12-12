@@ -26,6 +26,7 @@ TABLES = {
     "request": "ca-client-present-request",
     "display": "displayed-surfaces-interval",
     "runloop": "runloop-events",
+    "submissions": "metal-application-command-buffer-submissions",
 }
 
 
@@ -211,6 +212,10 @@ def self_test(output=None):
             "xcrun", "xctrace", "export", "--input", "native.trace", "--toc"]
         assert build_export_argv("native.trace", "runloop-events")[-1] == (
             '/trace-toc/run[@number="1"]/data/table[@schema="runloop-events"]')
+        assert TABLES["submissions"] == "metal-application-command-buffer-submissions"
+        assert build_export_argv("native.trace", TABLES["submissions"])[-1] == (
+            '/trace-toc/run[@number="1"]/data/table[@schema='
+            '"metal-application-command-buffer-submissions"]')
 
     record_case("录制确认 Starting recording 后写 marker 与收据", "accept",
                 recording_success)

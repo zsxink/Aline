@@ -2929,6 +2929,14 @@ impl Window {
         self.viewport_size
     }
 
+    /// 为正在绘制的场景写入诊断帧身份；零值清除。
+    ///
+    /// 该方法只在 `Render::render` 等绘制回调内调用，写入的是下一帧场景；
+    /// `Window::present` 在平台绘制后消费一次并清除，不会跨帧保留。
+    pub fn set_diagnostic_frame_id(&mut self, frame_id: u64) {
+        self.next_frame.scene.set_diagnostic_frame_id(frame_id);
+    }
+
     /// Returns the platform's visible viewport in window-local logical pixels.
     ///
     /// Unlike `viewport_size`, this can shrink or move when the keyboard opens.
@@ -3607,6 +3615,8 @@ impl Window {
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
         self.platform_window.draw(&self.rendered_frame.scene);
+        // 诊断帧身份只随本次呈现生效；平台绘制已读取，随后立即清除。
+        let _ = self.rendered_frame.scene.take_diagnostic_frame_id();
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,

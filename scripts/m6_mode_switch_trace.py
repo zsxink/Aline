@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -25,6 +26,11 @@ from evidence_paths import write_json, write_text
 from m1_trace_metrics import TRACE_UNCERTAINTY_NS, _request_belongs_to, load_tables, parse_toc
 from m1_trace_record import export_trace, record, sha256
 from validation_output import ROOT, output_directory, require_validation_path
+
+PRESENTATION_FIELDS = (
+    "frame_id", "elapsed_ns", "utc_ns", "document_seq", "revision", "mode",
+    "viewport_width", "viewport_height", "window_id",
+)
 
 
 def uptime():
@@ -84,6 +90,7 @@ def capture(build_receipt, fixture, x, y, output, via_cua, display_backed):
         for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
             env[key] = str(profile)
         env["ALINE_M2_EVIDENCE_DIR"] = str(output)
+        env["ALINE_M6_PRESENTATION_EVIDENCE_DIR"] = str(output)
         with (output / "native.stdout").open("wb") as stdout, (output / "native.stderr").open("wb") as stderr:
             start = uptime()
             process = subprocess.Popen([str(app), str(document)], env=env, stdout=stdout, stderr=stderr)
@@ -145,12 +152,13 @@ def observed_capture(command, target, x, y, output):
             state = json.loads(ready.read_text()) if ready.is_file() else {}
             if (state.get("window_id"), state.get("pid")) != (target["window_id"], target["pid"]):
                 raise ValueError("SCK 未开始采集已声明 CUA 窗口")
-            time.sleep(0.25)
+            time.sleep(float(os.environ.get("ALINE_M6_CUA_PRE_DELAY_MS", "250")) / 1000)
             sx, sy = round(x * 1366 / 960), round(y * 956 / 672)
             operation = {**target, "steps": [
                 {"click": {"x": sx, "y": sy}},
                 {"scroll": {"x": 840, "y": 550, "direction": "down", "amount": 2}},
-            ], "delay_ms": 450, "observe": {"query": "源码|可视化", "max_elements": 10}}
+            ], "delay_ms": int(os.environ.get("ALINE_M6_CUA_STEP_DELAY_MS", "450")),
+                "observe": {"query": "源码|可视化", "max_elements": 10}}
             write_json(output / "cua-actions.command.json", operation)
             start = uptime()
             cua_call("run_steps", operation, output, "cua-actions")
@@ -213,36 +221,146 @@ def raw(row, key):
     return row[key]["raw"]
 
 
-def metal_candidates(tables, pid, process_name, interval):
-    assignments = tables["assignment"]["rows"]
-    commits = {int(raw(row, "commit-time")) for row in assignments if raw(row, "commit-time")}
-    presented = [row for row in assignments if raw(row, "pid") == str(pid)
-                 and raw(row, "has-present") == "1"]
+def load_presentation(path):
+    """读取应用侧帧记录；表头、字段类型、帧号唯一与截断标记都严格校验。"""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if not lines or tuple(lines[0].split("\t")) != PRESENTATION_FIELDS:
+        raise ValueError("presentation.tsv 表头无效")
+    rows = []
+    seen = set()
+    for line_no, line in enumerate(lines[1:], 2):
+        if line == "truncated=true":
+            raise ValueError("presentation.tsv 已截断，不能作为完整证据")
+        fields = line.split("\t")
+        if len(fields) != len(PRESENTATION_FIELDS):
+            raise ValueError("presentation.tsv 第 %d 行列数无效" % line_no)
+        try:
+            row = {
+                "frame_id": int(fields[0]),
+                "elapsed_ns": int(fields[1]),
+                "utc_ns": int(fields[2]),
+                "document_seq": int(fields[3]),
+                "revision": int(fields[4]),
+                "mode": fields[5],
+                "viewport_width": float(fields[6]),
+                "viewport_height": float(fields[7]),
+                "window_id": int(fields[8]),
+            }
+        except ValueError as error:
+            raise ValueError("presentation.tsv 第 %d 行字段类型无效" % line_no) from error
+        frame_id = row["frame_id"]
+        if frame_id <= 0 or frame_id in seen:
+            raise ValueError("presentation.tsv 帧号必须为唯一非零整数")
+        if row["mode"] not in ("visual", "source", "none"):
+            raise ValueError("presentation.tsv 模式未知")
+        if not (math.isfinite(row["viewport_width"]) and math.isfinite(row["viewport_height"])
+                and row["viewport_width"] > 0 and row["viewport_height"] > 0):
+            raise ValueError("presentation.tsv 视口无效")
+        seen.add(frame_id)
+        rows.append(row)
+    if not rows:
+        raise ValueError("presentation.tsv 没有帧记录")
+    return rows
+
+
+def submission_for_frame(tables, pid, frame_id):
+    """按 `aline-frame-<帧号>` 在同 PID submission 中找唯一 command buffer。"""
+    label = "aline-frame-%d" % frame_id
+    matches = []
+    for row in tables["submissions"]["rows"]:
+        parsed = re.fullmatch(r'Committed "(.*)" with ([0-9]+) encoders?',
+                              row["event-label"]["fmt"])
+        if parsed is None or parsed.group(1) != label:
+            continue
+        process = re.search(r"\(([0-9]+)\)$", row["process"]["fmt"])
+        if process is None:
+            raise ValueError("Metal submission 缺少进程身份")
+        if int(process.group(1)) != pid:
+            continue
+        matches.append(row)
+    if len(matches) > 1:
+        raise ValueError("帧 %d 的 Metal submission 重复" % frame_id)
+    return matches[0] if matches else None
+
+
+def assignment_for_buffer(tables, pid, buffer_id):
+    """按 command buffer 找唯一 present assignment；未显示返回 None。"""
+    rows = [row for row in tables["assignment"]["rows"]
+            if raw(row, "cmdbuffer-id") == buffer_id]
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise ValueError("command buffer 的 Metal assignment 重复")
+    row = rows[0]
+    if raw(row, "pid") != str(pid):
+        raise ValueError("Metal assignment 进程不一致")
+    if raw(row, "has-present") != "1":
+        return None
+    return row
+
+
+def display_rows_for_identity(tables, pid, process_name, commit, frame_no, surface):
+    """限定 commit 或精确帧身份出现的显示区间；不使用模糊邻近。
+
+    同一显示器扫描行若已带应用帧身份，则以该身份为唯一判据；只有行内没有
+    应用帧身份时才允许用 commit 与延迟回退，避免另一帧的 commit 借同一次
+    扫描掩盖身份不符。
+    """
+    identity = "%s (%d):Frame %d:Surface %d" % (process_name, pid, frame_no, surface)
+    any_identity = re.compile(r"\b\w+ \(\d+\):Frame \d+:Surface \d+\b")
     for scan in tables["display"]["rows"]:
-        at = int(raw(scan, "start"))
-        if not interval[0] <= at <= interval[1]:
-            continue
         latency = raw(scan, "cpu-to-display-latency")
-        if not latency or (primary_commit := at - int(latency)) not in commits:
+        if not latency:
             continue
+        start = int(raw(scan, "start"))
         label = scan["event-label"]["fmt"].replace(",", "")
-        for frame in presented:
-            commit = int(raw(frame, "commit-time"))
-            frame_no = int(raw(frame, "frame-number"))
-            surface = int(raw(frame, "present-surface-id"))
-            identity = f"{process_name} ({pid}):Frame {frame_no}:Surface {surface}"
-            if commit != primary_commit and not re.search(re.escape(identity) + r"(?![0-9])", label):
-                continue
-            buffer_id = raw(frame, "cmdbuffer-id")
-            requests = [int(raw(request, "timestamp")) for request in tables["request"]["rows"]
-                        if raw(request, "cmdbuffer-id") == buffer_id
-                        and raw(request, "surface-id") == str(surface)
-                        and _request_belongs_to(request, pid)]
-            if len(requests) != 1 or not commit < requests[0] < at:
-                raise ValueError("对应 Metal 帧没有唯一且有序的 CA 请求")
-            yield {"scan_trace_ns": at, "commit_trace_ns": commit, "request_trace_ns": requests[0],
-                   "frame_number": frame_no, "surface_id": surface, "command_buffer": buffer_id,
-                   "display": raw(scan, "display-name")}
+        has_identity = re.search(any_identity, label) is not None
+        if has_identity:
+            if re.search(re.escape(identity) + r"(?![0-9])", label):
+                yield scan
+            continue
+        if start - int(latency) == commit:
+            yield scan
+
+
+def frame_links(tables, pid, process_name, frame_id):
+    """返回应用帧号对应的所有候选显示区间；缺标签/未显示返回空。"""
+    submission = submission_for_frame(tables, pid, frame_id)
+    if submission is None:
+        return []
+    buffer_id = raw(submission, "cmdbuffer-id")
+    if not buffer_id.isdecimal():
+        raise ValueError("Metal submission 的 command buffer 身份无效")
+    assignment = assignment_for_buffer(tables, pid, buffer_id)
+    if assignment is None:
+        return []
+    commit = int(raw(assignment, "commit-time"))
+    frame_no = int(raw(assignment, "frame-number"))
+    surface = int(raw(assignment, "present-surface-id"))
+    links = []
+    for scan in display_rows_for_identity(tables, pid, process_name, commit, frame_no, surface):
+        start = int(raw(scan, "start"))
+        duration = int(raw(scan, "duration"))
+        requests = [int(raw(request, "timestamp")) for request in tables["request"]["rows"]
+                    if raw(request, "cmdbuffer-id") == buffer_id
+                    and raw(request, "surface-id") == str(surface)
+                    and _request_belongs_to(request, pid)]
+        if len(requests) != 1 or not commit < requests[0] < start:
+            raise ValueError("对应 Metal 帧没有唯一且有序的 CA 请求")
+        links.append({
+            "scan_trace_ns": start,
+            "display_start_trace_ns": start,
+            "display_duration_trace_ns": duration,
+            "commit_trace_ns": commit,
+            "request_trace_ns": requests[0],
+            "frame_number": frame_no,
+            "surface_id": surface,
+            "command_buffer": buffer_id,
+            "display": raw(scan, "display-name"),
+            "submission_start_trace_ns": int(raw(submission, "start")),
+            "submission_duration_ns": int(raw(submission, "duration")),
+        })
+    return links
 
 
 def clock_offsets(record):
@@ -308,6 +426,31 @@ def event_window(output, read, frames, name):
     return events[1]["post_after_ns"], frames["capture_stopped_ns"], events, operation["delivery"]
 
 
+def select_operation_frame(presentation, tables, pid, process_name, bracket, operation):
+    """在显示区间内选唯一应用帧，并校验操作模式与文档版本身份。
+
+    WindowServer 的显示时间落在 displayed-surfaces-interval 的
+    [start, start + duration] 内，而不是恰好等于扫描起点；因此用应用帧
+    的 display interval 与内容帧的显示时刻区间求交，而不是拿起点做点匹配。
+    """
+    matches = []
+    for row in presentation:
+        for link in frame_links(tables, pid, process_name, row["frame_id"]):
+            display_end = link["display_start_trace_ns"] + link["display_duration_trace_ns"]
+            if link["display_start_trace_ns"] <= bracket[1] and display_end >= bracket[0]:
+                matches.append((row, link))
+    candidates = [link for _, link in matches]
+    if len(matches) != 1:
+        return None, candidates
+    app_frame = matches[0][0]
+    expected_mode = "source" if operation == "switch-source" else "visual"
+    if app_frame["mode"] != expected_mode:
+        raise ValueError("应用帧记录的模式与已登记操作不一致")
+    if app_frame["document_seq"] < 1:
+        raise ValueError("应用帧记录缺少文档身份")
+    return app_frame, candidates
+
+
 def match(output, baseline, result, name):
     def read(path):
         return json.loads(evidence_file(output, path).read_text())
@@ -343,31 +486,60 @@ def match(output, baseline, result, name):
         raise ValueError("切换前后的内容必须有不同身份")
     before = [frame for frame in content if frame["content_sha256"] == baseline
               and frame["display_ns"] < trigger_ns]
-    after = [frame for frame in content if frame["content_sha256"] == result]
-    if not before or not after or not trigger_ns < after[0]["display_ns"] < end_ns:
+    after = [frame for frame in content if frame["content_sha256"] == result
+             and trigger_ns < frame["display_ns"] < end_ns]
+    if not before or not after:
         raise ValueError("未取得与已登记操作有因果顺序的前后语义帧")
     hashes = {label: sha256(evidence_file(output, f"frames/content-{label}.png"))
               for label in (baseline, result)}
     offset_min, offset_max = clock_offsets(clocks)
-    display = after[0]["display_ns"]
     trace_start = toc["start_epoch_ns"]
-    bracket = (display + offset_min - trace_start - TRACE_UNCERTAINTY_NS,
-               display + offset_max - trace_start)
+    presentation_path = evidence_file(output, "presentation.tsv") if (output / "presentation.tsv").is_file() else None
+    if presentation_path is None:
+        raise ValueError("旧记录缺少 presentation.tsv，无法进行应用帧归属")
+    presentation = load_presentation(presentation_path)
+    table_paths = {name: output / f"trace/{name}.xml"
+                   for name in ("assignment", "request", "display", "submissions")}
+    missing = sorted(path.name for path in table_paths.values() if not path.is_file())
+    if missing:
+        raise ValueError("旧记录缺少 Metal 表，无法进行应用帧归属：" + ", ".join(missing))
     tables = load_tables({name: evidence_file(output, f"trace/{name}.xml")
-                          for name in ("assignment", "request", "display")})
-    candidates = list(metal_candidates(tables, pid, toc["process_name"], bracket))
+                          for name in table_paths})
+
+    def bracket_for(frame):
+        return (frame["display_ns"] + offset_min - trace_start - TRACE_UNCERTAINTY_NS,
+                frame["display_ns"] + offset_max - trace_start)
+
+    # 同一后态可能连续出现在多个 WindowServer 内容帧。按时间顺序取第一个
+    # 能与唯一应用帧/Metal 区间闭合的帧；前后语义仍以内容哈希和事件区间判定。
+    result_frame = after[0]
+    bracket = bracket_for(result_frame)
+    app_frame, candidates = select_operation_frame(
+        presentation, tables, pid, toc["process_name"], bracket, name)
+    for candidate_frame in after:
+        candidate_bracket = bracket_for(candidate_frame)
+        candidate_app, candidate_links = select_operation_frame(
+            presentation, tables, pid, toc["process_name"], candidate_bracket, name)
+        if len(candidate_links) == 1:
+            result_frame, bracket = candidate_frame, candidate_bracket
+            app_frame, candidates = candidate_app, candidate_links
+            break
     summary = {
         "schema": "aline-m6-mode-switch-trace/v1", "pid": pid, "window_id": frames["window_id"],
         "measurement_scope": "diagnostic-only",
         "capture_scope": frames.get("capture_scope", "desktop-independent-window"),
         "event_clock_boundary": ("target-pid-listen-only-tap-observed"
                                  if delivery == "cua-pid-event-tap" else "pid-directed-post-return"),
-        "content_png_sha256": hashes, "windowserver_before": before[-1], "windowserver_after": after[0],
+        "content_png_sha256": hashes, "windowserver_before": before[-1],
+        "windowserver_after": result_frame, "result_content_frames": len(after),
         "metal_trace_match_interval_ns": bracket, "metal_toc_uncertainty_ns": TRACE_UNCERTAINTY_NS,
         "utc_minus_uptime_interval_ns": [offset_min, offset_max], "events": events,
         "event_delivery": delivery, "operation": name, "trigger_uptime_ns": trigger_ns,
         "trace_sha256": {name: table["sha256"] for name, table in tables.items()},
         "trace_toc_sha256": sha256(toc_path),
+        "presentation_sha256": sha256(presentation_path),
+        "app_frame": ({field: app_frame[field] for field in PRESENTATION_FIELDS}
+                      if app_frame is not None else None),
         "candidates": candidates, "evidence_linked": len(candidates) == 1,
     }
     output_file = output / f"alignment-{name}.json"
@@ -375,8 +547,224 @@ def match(output, baseline, result, name):
         json.dump(summary, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
     if len(candidates) != 1:
-        raise ValueError(f"已确认的窗口内容帧对应 {len(candidates)} 个 Metal 候选，不能归属")
+        raise ValueError(f"已确认的窗口内容帧对应 {len(candidates)} 个应用帧/Metal 候选，不能归属")
     return summary
+
+
+def self_test():
+    """合成表验证标签唯一匹配与拒绝路径；不声称取得真实呈现证据。"""
+    cases = []
+
+    def record_case(name, kind, function):
+        try:
+            function()
+        except Exception as error:  # 自测收集全部失败，不中断后续用例
+            cases.append({"name": name, "kind": kind, "passed": False,
+                          "error": type(error).__name__ + ": " + str(error)})
+        else:
+            cases.append({"name": name, "kind": kind, "passed": True})
+
+    def cell(value):
+        return {"raw": str(value), "fmt": str(value)}
+
+    def text(value):
+        return {"raw": "", "fmt": value}
+
+    def tables():
+        return {
+            "submissions": {"rows": [{
+                "start": cell(900_000), "duration": cell(50_000),
+                "process": text("aline (4242)"),
+                "event-label": text('Committed "aline-frame-7" with 1 encoders'),
+                "cmdbuffer-id": cell(9001),
+            }]},
+            "assignment": {"rows": [{
+                "cmdbuffer-id": cell(9001), "commit-time": cell(1_000_000),
+                "frame-number": cell(12), "present-surface-id": cell(33),
+                "pid": cell(4242), "has-present": cell(1),
+            }]},
+            "request": {"rows": [{
+                "cmdbuffer-id": cell(9001), "surface-id": cell(33),
+                "timestamp": cell(1_000_500), "process": text("aline (4242)"),
+                "thread": text("Main Thread"),
+            }]},
+            "display": {"rows": [{
+                "start": cell(1_100_000), "duration": cell(50_000),
+                "cpu-to-display-latency": cell(100_000),
+                "event-label": text(""), "display-name": cell("Built-in"),
+            }]},
+        }
+
+    def presentation_rows(mode="source", document_seq=1):
+        return [{
+            "frame_id": 7, "elapsed_ns": 120, "utc_ns": 1_700_000_000_000,
+            "document_seq": document_seq, "revision": 0, "mode": mode,
+            "viewport_width": 960.0, "viewport_height": 672.0, "window_id": 9,
+        }]
+
+    def selection_accept(operation, mode):
+        row, candidates = select_operation_frame(
+            presentation_rows(mode), tables(), 4242, "aline", (880_000, 1_200_000), operation)
+        assert row is not None and row["frame_id"] == 7 and len(candidates) == 1
+
+    def selection_rejects_mode(operation, mode):
+        try:
+            select_operation_frame(
+                presentation_rows(mode), tables(), 4242, "aline", (880_000, 1_200_000), operation)
+        except ValueError:
+            return
+        raise AssertionError("操作模式不匹配被接受")
+
+    def selection_rejects_outside_bracket():
+        row, candidates = select_operation_frame(
+            presentation_rows("source"), tables(), 4242, "aline", (1_200_001, 1_300_000), "switch-source")
+        assert row is None and candidates == []
+
+    def selection_rejects_missing_document():
+        try:
+            select_operation_frame(
+                presentation_rows("source", document_seq=0), tables(), 4242, "aline",
+                (880_000, 1_200_000), "switch-source")
+        except ValueError:
+            return
+        raise AssertionError("缺少文档身份的应用帧被接受")
+
+    def presentation_file(lines):
+        root = Path(tempfile.mkdtemp(prefix="aline-m6-presentation-test-"))
+        path = root / "presentation.tsv"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return path
+
+    def presentation_accept():
+        path = presentation_file([
+            "\t".join(PRESENTATION_FIELDS),
+            "7\t120\t1700000000000\t1\t5\tsource\t960\t672\t9",
+        ])
+        rows = load_presentation(path)
+        assert rows[0]["frame_id"] == 7 and rows[0]["mode"] == "source"
+
+    def presentation_reject_duplicate():
+        path = presentation_file([
+            "\t".join(PRESENTATION_FIELDS),
+            "7\t1\t2\t1\t5\tvisual\t960\t672\t9",
+            "7\t1\t2\t1\t5\tvisual\t960\t672\t9",
+        ])
+        try:
+            load_presentation(path)
+        except ValueError:
+            return
+        raise AssertionError("重复帧号被接受")
+
+    def presentation_reject_truncated():
+        path = presentation_file([
+            "\t".join(PRESENTATION_FIELDS),
+            "7\t1\t2\t1\t5\tvisual\t960\t672\t9",
+            "truncated=true",
+        ])
+        try:
+            load_presentation(path)
+        except ValueError:
+            return
+        raise AssertionError("截断记录被接受")
+
+    def link_accept():
+        links = frame_links(tables(), 4242, "aline", 7)
+        assert len(links) == 1
+        assert links[0]["command_buffer"] == "9001"
+        assert links[0]["frame_number"] == 12 and links[0]["surface_id"] == 33
+        assert links[0]["scan_trace_ns"] == 1_100_000
+
+    def link_missing_label_rejected():
+        data = tables()
+        data["submissions"]["rows"][0]["event-label"] = text('Committed "Command Buffer 0" with 1 encoders')
+        assert frame_links(data, 4242, "aline", 7) == []
+
+    def link_duplicate_label_rejected():
+        data = tables()
+        duplicate = dict(data["submissions"]["rows"][0])
+        duplicate["cmdbuffer-id"] = cell(9002)
+        data["submissions"]["rows"].append(duplicate)
+        try:
+            frame_links(data, 4242, "aline", 7)
+        except ValueError:
+            return
+        raise AssertionError("重复标签被接受")
+
+    def link_wrong_pid_rejected():
+        data = tables()
+        data["submissions"]["rows"][0]["process"] = text("other (9000)")
+        assert frame_links(data, 4242, "aline", 7) == []
+
+    def link_not_presented_rejected():
+        data = tables()
+        data["assignment"]["rows"][0]["has-present"] = cell(0)
+        assert frame_links(data, 4242, "aline", 7) == []
+
+    def link_duplicate_request_rejected():
+        data = tables()
+        duplicate = dict(data["request"]["rows"][0])
+        duplicate["timestamp"] = cell(1_000_600)
+        data["request"]["rows"].append(duplicate)
+        try:
+            frame_links(data, 4242, "aline", 7)
+        except ValueError:
+            return
+        raise AssertionError("重复 CA 请求被接受")
+
+    def link_conflicting_identity_label_rejected():
+        data = tables()
+        data["display"]["rows"][0]["event-label"] = text(
+            "Surface 97 (aline (4242):Frame 11:Surface 33)")
+        assert frame_links(data, 4242, "aline", 7) == []
+
+    def link_prefix_identity_rejected():
+        data = tables()
+        data["display"]["rows"] = [{
+            "start": cell(1_100_000), "duration": cell(50_000),
+            "cpu-to-display-latency": cell(99_999),
+            "event-label": text("aline (4242):Frame 12:Surface 330"),
+            "display-name": cell("Built-in"),
+        }]
+        assert frame_links(data, 4242, "aline", 7) == []
+
+    def selection_accepts_display_interval_overlap():
+        # 内容帧显示时刻可落在 displayed-surfaces-interval 的扫描起点之后，
+        # 只要时间落在 [start, start + duration] 内，就不该用点匹配拒绝。
+        row, candidates = select_operation_frame(
+            presentation_rows("source"), tables(), 4242, "aline",
+            (1_101_000, 1_102_000), "switch-source")
+        assert row is not None and len(candidates) == 1
+
+    record_case("presentation.tsv 正例可读取", "accept", presentation_accept)
+    record_case("重复帧号必须拒绝", "reject", presentation_reject_duplicate)
+    record_case("截断行必须拒绝", "reject", presentation_reject_truncated)
+    record_case("标签唯一帧闭合 assignment/request/display", "accept", link_accept)
+    record_case("缺标签帧不得归属", "reject", link_missing_label_rejected)
+    record_case("重复标签必须拒绝", "reject", link_duplicate_label_rejected)
+    record_case("错 PID 标签不得归属", "reject", link_wrong_pid_rejected)
+    record_case("未显示 assignment 不得归属", "reject", link_not_presented_rejected)
+    record_case("重复 CA 请求必须拒绝", "reject", link_duplicate_request_rejected)
+    record_case("冲突身份标签不得用 commit 回退", "reject",
+                link_conflicting_identity_label_rejected)
+    record_case("Surface 前缀不得误匹配", "reject", link_prefix_identity_rejected)
+    record_case("显示扫描区间内而非起点才能匹配", "accept",
+                selection_accepts_display_interval_overlap)
+    record_case("switch-source 应用帧唯一匹配", "accept",
+                lambda: selection_accept("switch-source", "source"))
+    record_case("scroll 应用帧唯一匹配", "accept",
+                lambda: selection_accept("scroll", "visual"))
+    record_case("switch-source 模式不符必须拒绝", "reject",
+                lambda: selection_rejects_mode("switch-source", "visual"))
+    record_case("scroll 模式不符必须拒绝", "reject",
+                lambda: selection_rejects_mode("scroll", "source"))
+    record_case("显示区间外应用帧不得归属", "reject", selection_rejects_outside_bracket)
+    record_case("无文档身份应用帧必须拒绝", "reject", selection_rejects_missing_document)
+
+    failed = [case for case in cases if not case["passed"]]
+    print("m6-mode-switch-trace self-test: %d/%d 通过" % (len(cases) - len(failed), len(cases)))
+    for case in failed:
+        print("  - " + case["name"] + ": " + case.get("error", ""))
+    return 0 if not failed else 1
 
 
 def main():
@@ -393,6 +781,7 @@ def main():
     align.add_argument("--before-content", required=True)
     align.add_argument("--after-content", required=True)
     align.add_argument("--operation", choices=("switch-source", "scroll"), default="switch-source")
+    subcommands.add_parser("self-test")
     args = parser.parse_args()
     try:
         if args.command == "capture":
@@ -403,6 +792,8 @@ def main():
             output = output_directory("m6-v05-native")
             print(output.relative_to(ROOT), flush=True)
             capture(args.build, args.fixture, *args.xy, output, args.via_cua, args.display_backed)
+        elif args.command == "self-test":
+            return self_test()
         else:
             match(require_validation_path(args.output), args.before_content, args.after_content, args.operation)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:

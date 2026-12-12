@@ -7,15 +7,17 @@
   "registry_checksum": "34f61c1cfd36fc9c436af09308c963822ae27a45a84feb21a77ba5c9e051f1c0",
   "vendor_path": "vendor/gpui-pre-0.3.9",
   "file_count": 161,
-  "tree_sha256": "cdea32f0e580ea26703485be574db7a7054c940966f23bab5e40b80929d3550c",
+  "tree_sha256": "6d5c69435aae731a4677c930a96df3843060c682f088b288eafe71c701ba9bcf",
   "tree_sha256_rule": "sha256( 按相对路径排序的 '相对路径\\0文件sha256' 以 \\n 连接并追加结尾 \\n )。包含目录下全部常规文件，无排除项；出现符号链接即失败关闭。",
   "modified_vs_published": [
     "src/elements/text.rs",
     "src/platform.rs",
+    "src/scene.rs",
     "src/text_system.rs",
     "src/text_system/line.rs",
     "src/text_system/line_layout.rs",
-    "src/text_system/line_wrapper.rs"
+    "src/text_system/line_wrapper.rs",
+    "src/window.rs"
   ],
   "added_vs_published": [
     "src/text_system/cjk_soft_break.rs"
@@ -29,13 +31,15 @@
     "LICENSE-APACHE": "752daf2fb234ca4a1fa372c073fe127f44b7b90fd2529ae44273a64f9d53da7a",
     "src/elements/text.rs": "0d694cc11c81c09adaefaf60333da74f086c108729dbd7e6fe414f36934e0a58",
     "src/platform.rs": "02ccb4bc4a31f964e8ca0972d7c11921ab1015162270a0ffe6fdb84620799cd1",
+    "src/scene.rs": "219105db942b07354a2fabba4e09299e944eec8904abe19133839d0d99dfae18",
     "src/text_system.rs": "c43598ea34af18dc6e9580099ca55773004826145d11a8dcc0ae1b5e0dfa2c5c",
     "src/text_system/cjk_soft_break.rs": "739526f83e2172f648eca12c5d45c7ce8ef98f3fe664e6c8915003bef7b15b10",
     "src/text_system/line.rs": "f2cb84c676508b5d4f9bbb09017690d924f37a5800f15812ec19055c6152e504",
     "src/text_system/line_layout.rs": "80d41a01bc480c0be647a5a0e587e4a5cf1fb8fe9fb38edf2086c2997ade11a1",
-    "src/text_system/line_wrapper.rs": "928a6897e447894629c1e0531e7a3bee0b81c0e2aa14b2a7f2d3909d150f6571"
+    "src/text_system/line_wrapper.rs": "928a6897e447894629c1e0531e7a3bee0b81c0e2aa14b2a7f2d3909d150f6571",
+    "src/window.rs": "0b9954d61731221b4ad07afda953d92d34034b3e999e0575d4efb032ab4227cc"
   },
-  "patched_files_note": "这 9 项是既有评审记录的逐文件身份锚点。crates.io 发布包本身已含 Cargo.toml 与 LICENSE-APACHE 的上述字节，因此补丁相对发布包实际改动 6 个文件、新增 1 个文件。",
+  "patched_files_note": "这 11 项是逐文件身份锚点。crates.io 发布包本身已含 Cargo.toml 与 LICENSE-APACHE 的上述字节，因此补丁相对发布包实际改动 8 个文件、新增 1 个文件。",
   "patch_evidence": [
     "openspec/changes/archive/2026-11-13-m1-cjk-linebreak-core-fix/tasks.md 3.2a–3.2d",
     "logs/validation/m1-single-window-readonly/2026-11-11-cjk-05/cjk-linebreak/3_2/",
@@ -49,16 +53,18 @@
       "vendor_path": "vendor/gpui-pre-apple-0.3.9",
       "registry_checksum": "b52f58893fe1a0836464428dfad2b5eaf42c9c303a9638f4c2aced5a69072a15",
       "file_count": 20,
-      "tree_sha256": "79d2da1c4d483a5e05119f461484706981f81528520156be25de41a632c93af3",
+      "tree_sha256": "38094742b8da8a17b60f9b68631c3e45f778d25a824b27a7010351c17d555891",
       "modified_vs_published": [
+        "src/metal_renderer.rs",
         "src/text_system.rs"
       ],
       "patched_files": {
         "Cargo.toml": "5aee222ccbf8ee64c9e36e55e5c1c9e487ec2806b0761ef4394a419340c148f0",
         "LICENSE-APACHE": "752daf2fb234ca4a1fa372c073fe127f44b7b90fd2529ae44273a64f9d53da7a",
-        "src/text_system.rs": "809fe5f7c1150735a7a5a96a19a6e36158d75a2ea0ef05eaa476ccea28e97f46"
+        "src/text_system.rs": "809fe5f7c1150735a7a5a96a19a6e36158d75a2ea0ef05eaa476ccea28e97f46",
+        "src/metal_renderer.rs": "a651f0c183572fae3ac3aaf96f1fecfd40b2655a8bb29cadf7d51565478d1c84"
       },
-      "note": "2026-12-03 用户批准登记：仅 src/text_system.rs 相对发布包改动（replace_memory_fonts）；其余文件与发布包逐字节一致（以 src/ 目录对比为据）。"
+      "note": "2026-12-12 登记：src/metal_renderer.rs 相对发布包增加诊断帧标签（仅显式取证时生效）；此前 2026-12-03 登记的 src/text_system.rs replace_memory_fonts 保持不变；其余文件与发布包逐字节一致（以 src/ 目录对比为据）。"
     }
   ]
 }
