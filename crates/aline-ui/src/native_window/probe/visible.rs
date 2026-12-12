@@ -63,8 +63,11 @@ impl ProbeState {
                     "none".into()
                 };
                 active.visible.push(format!(
-                    "{frame}/{}/{}/{hit}",
+                    "{frame}/{}:{}/{}/{hit}",
                     reader.probe_scroll_position(),
+                    reader
+                        .probe_visible_row()
+                        .unwrap_or_else(|| "missing".into()),
                     observed.borrow()
                 ));
             });

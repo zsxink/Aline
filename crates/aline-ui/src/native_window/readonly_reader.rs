@@ -634,6 +634,12 @@ fn default_metrics() -> ContentMetrics {
     content_metrics(1200.0, 1200.0)
 }
 
+/// 只在 M6 帧中记录实际完成预绘制的行，与列表的滚动条估算分离。
+#[derive(Default, Clone)]
+struct ProbeRows(Rc<RefCell<Vec<PaintedBounds>>>);
+
+type PaintedBounds = (usize, Bounds<Pixels>);
+
 struct MeasuredRow {
     row: usize,
     token: LayoutToken,
@@ -804,6 +810,7 @@ pub(super) struct ReaderSurface {
     rendered: Rc<Cell<usize>>,
     // 编辑行提前返回，不走只读 render_row。分开记录，保留原 M1 只读计数含义。
     rendered_input: Cell<usize>,
+    probe_rows: Option<ProbeRows>,
     layout_notice: Cell<Option<(&'static str, usize, usize)>>,
     rail_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     measured: Rc<RefCell<VecDeque<MeasuredRow>>>,
@@ -866,6 +873,7 @@ impl ReaderSurface {
             heights: Rc::new(RefCell::new(LayoutCache::new(HEIGHT_CACHE_CAPACITY))),
             rendered: Rc::new(Cell::new(0)),
             rendered_input: Cell::new(0),
+            probe_rows: None,
             layout_notice: Cell::new(None),
             rail_bounds: Rc::new(Cell::new(None)),
             measured: Rc::new(RefCell::new(VecDeque::new())),
@@ -2722,6 +2730,7 @@ impl ReaderSurface {
         let restore_cache = self.heights.clone();
         let restore_list_row = list_row(self.folded_rows.as_ref(), row);
         let viewport_bounds = self.rail_bounds.clone();
+        let probe_rows = self.probe_rows.clone();
         outer.on_children_prepainted(move |bounds, window, cx| {
             let Some(item_bounds) = bounds.first().copied() else {
                 return;
@@ -2729,6 +2738,12 @@ impl ReaderSurface {
             let Some(token) = token else {
                 return;
             };
+            if let Some(probe_rows)=&probe_rows {
+                let clipped=item_bounds.intersect(&window.content_mask().bounds);
+                if clipped.size.width>px(0.) && clipped.size.height>px(0.) {
+                    probe_rows.0.borrow_mut().push((row,clipped));
+                }
+            }
             cache
                 .borrow_mut()
                 .record(token, row, f32::from(item_bounds.size.height));
@@ -2945,6 +2960,25 @@ impl ReaderSurface {
         self.layout_notice.set(Some(notice));
     }
 
+    pub(super) fn begin_probe_rows(&mut self) {
+        self.probe_rows = Some(ProbeRows::default());
+    }
+
+    pub(super) fn probe_visible_row(&self) -> Option<String> {
+        let viewport = self.list.viewport_bounds();
+        self.probe_rows
+            .as_ref()?
+            .0
+            .borrow()
+            .iter()
+            .find_map(|(row, bounds)| {
+                let intersection = bounds.intersect(&viewport);
+                let w = f32::from(intersection.size.width);
+                let h = f32::from(intersection.size.height);
+                (w > 0. && h > 0.).then(|| format!("{row}:{w}:{h}"))
+            })
+    }
+
     /// 用预绘制后与活动版本匹配的正文/源码投影回读命中字形；不凭滚动指令猜测。
     pub(super) fn probe_find_glyphs(&self, document: &ReadonlyDocument) -> Option<String> {
         let selection = document.core().current_selection();
@@ -2954,8 +2988,10 @@ impl ReaderSurface {
         let right = snapshot.src_offset(end.checked_sub(1)?).ok()?;
         let token = self.layout_token()?;
         let viewport = self.list.viewport_bounds();
+        let painted = self.probe_rows.as_ref()?.0.borrow();
         self.measured.borrow().iter().rev().find_map(|row| {
-            if row.token != token
+            if !painted.iter().any(|(index, _)| *index == row.row)
+                || row.token != token
                 || !row.geometry.matches_viewport_anchor(document)
                 || !row.bounds.intersects(&viewport)
             {

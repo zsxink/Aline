@@ -220,7 +220,7 @@ class MatrixTests(unittest.TestCase):
 
     def test_visible_frame_cannot_borrow_label_or_search_hit(self):
         frame = {"frame_id": 8, "mode": "source", "viewport_width": 960, "viewport_height": 640}
-        pos = "0:127:0:777:4:2:18:content"
+        pos = "0:127:0:777:4:2:0:content:0:420:18"
         notice = MESSAGES["large-source"].encode().hex()
         label = f"{notice}:20:30:310:33"
         earlier = f"7/{pos}/{label}/none"
@@ -239,7 +239,7 @@ class MatrixTests(unittest.TestCase):
                     hit.replace("83:87", "83:640"), hit.replace("53", "54")):
             with self.assertRaises(ValueError):
                 validate_visible(dict(row, visible_frames=f"8/{pos}/none/{bad}"), frame, data)
-        for bad in (row["visible_frames"].replace("8/", "9/"), row["visible_frames"].replace(":18:", ":0:")):
+        for bad in (row["visible_frames"].replace("8/", "9/"), row["visible_frames"].replace(":18/", ":0/")):
             with self.assertRaises(ValueError):
                 validate_visible(dict(row, visible_frames=bad), frame, data)
 

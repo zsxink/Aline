@@ -21,13 +21,15 @@ def validate_visible(row, frame, data):
             and len(ids) == len(set(ids)) and frame["frame_id"] in ids, "候选帧可见性记录不唯一或乱序")
     _, position, label, glyphs = raw[ids.index(frame["frame_id"])]
     w, h = frame["viewport_width"], frame["viewport_height"]
-    top, count, y, limit, reading, inputs, visible, kind = position.split(":")
+    top, count, y, limit, reading, inputs, estimate, kind, row_index, width, visible = position.split(":")
     surface = data.get("scroll_surfaces", {}).get(frame["mode"], "content")
     require(kind == surface and 0 <= int(top) < int(count) and 0 <= float(y) <= float(limit) + 1
-            and math.isfinite(float(limit)) and 0 < float(visible) <= h
+            and math.isfinite(float(limit)) and 0 <= float(estimate) <= h
+            and 0 <= int(row_index) < int(count) and 0 < float(width) <= w and 0 < float(visible) <= h
             and min(int(reading), int(inputs)) >= 0 and int(reading) + int(inputs) > 0,
             "目标内容、实际可见行或视口交集不符")
-    result = {"frame_id": frame["frame_id"], "surface": surface, "visible_top_px": float(visible)}
+    result = {"frame_id": frame["frame_id"], "surface": surface, "visible_row": int(row_index),
+              "row_width_px": float(width), "row_height_px": float(visible), "estimated_top_px": float(estimate)}
     reason = next((key for key in MESSAGES if key in row["behavior"]), None)
     if reason:
         require(label not in ("none", "missing"), "缺少真实原因文案子项")

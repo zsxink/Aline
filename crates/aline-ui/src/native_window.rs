@@ -8387,6 +8387,9 @@ impl Render for NativeDocumentWindow {
             &mut self.reader,
             self.state.session().and_then(|session| session.document()),
         ) {
+            if self.probe.is_some() && presentation_frame.is_some() {
+                reader.begin_probe_rows();
+            }
             match reader.prepare(document, window, metrics, &self.appearance) {
                 Ok(reset) => reader_reset = reset,
                 Err(error) => self.state.feedback = Some(layout_error_key(error)),
