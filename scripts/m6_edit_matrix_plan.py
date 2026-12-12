@@ -5,7 +5,7 @@ import hashlib
 
 from check_m6_v05_records import checked_file, json_object, require
 from m1_trace_record import sha256
-from m6_async_seal import METHOD
+from m6_async_seal import METHOD, FIND_METHOD
 from m6_scroll_evidence import LIMITS
 from m6_daily_evidence import plan as daily_plan
 from validation_output import require_validation_path
@@ -83,7 +83,11 @@ def edit_plan(family, key, name, scenario, original, scope):
         step(f"{op}:{at}:{size}{insert}", "stale-result" if stale else op, "text_processing")
         # 两种模式的普通输入都只形成草稿，显式提交后版本才从 0 到 1。
         revision = 1
-        step("commit", "commit", "block_commit", False)
+        if family in ("daily32", "daily128"):
+            require(content[3:10] == b"Section" and at == 12, "跨块定位前置条件改变")
+            step("cross-block:3", "cross-block", "block_commit")
+        else:
+            step("commit", "commit", "block_commit", False)
         final = 2
 
     step("open", "open", "queue_wait")
@@ -136,7 +140,7 @@ def edit_plan(family, key, name, scenario, original, scope):
     settings = "[general]\nautosave = false\n"
     if family in {"equal1", "plus1"}:
         settings += f"[editor]\nlarge_document_source_threshold_bytes = {threshold}\n"
-    return {"sample": name, "scenario": scenario["id"], "condition": condition, "seal_method": METHOD,
+    return {"sample": name, "scenario": scenario["id"], "condition": condition, "seal_method": METHOD, "find_method": FIND_METHOD,
             "fixture_sha256": hashlib.sha256(original).hexdigest(),
             "expected_edit_sha256": hashlib.sha256(content).hexdigest(),
             "temperature_scope": scope, "cases": cases, "steps": steps, "hits": hits,
@@ -190,6 +194,6 @@ def matrix_plan(manifest):
             require(key not in profiles, "场景别名重复")
             profiles[key] = edit_plan(family, key, name, scenario, paths[name].read_bytes(),
                                       base["temperature_scope"])
-    return paths, {"schema": "aline-m6-edit-matrix/v5", "fixture_manifest_sha256": MANIFEST_SHA256,
+    return paths, {"schema": "aline-m6-edit-matrix/v6", "fixture_manifest_sha256": MANIFEST_SHA256,
                    "minimum_independent_trials": N, "profiles": profiles, "pending_native": [],
                    "release_matrix_complete": False, "diagnostic_only": True}

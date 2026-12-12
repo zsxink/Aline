@@ -7,6 +7,7 @@
 //! 输出是制表符分隔的 `key=value` 行，由 `scripts/collect_m1_readonly.py`
 //! 组装成 `run_m1_readonly.py` 需要的 JSONL/JSON；这里不做结果判定。
 
+mod async_find;
 mod async_seal;
 mod display_barrier;
 mod rejection;
@@ -30,8 +31,8 @@ use crate::EditorMode;
 use crate::document::{OpenTimings, StageTimer, StageTiming};
 
 use super::find_panel::{FindDirection, SearchState};
-use super::geometry::content_metrics;
 use super::{CloseDocument, NativeDocumentWindow, ReaderSurface};
+use async_find::PendingFind;
 
 /// 探针循环让出主线程的最小间隔；真实帧仍由 GPUI 事件循环驱动。
 pub(super) const PROBE_TICK: Duration = Duration::from_millis(2);
@@ -131,6 +132,7 @@ enum M6Op {
     Input { at: usize, text: String },
     Replace { at: usize, len: usize, text: String },
     Commit,
+    CrossBlock { at: usize },
     Find { query: String },
     Switch(EditorMode),
     Scroll(usize),
@@ -147,6 +149,7 @@ impl M6Op {
             Self::Input { .. } => "input",
             Self::Replace { .. } => "replace",
             Self::Commit => "commit",
+            Self::CrossBlock { .. } => "cross-block",
             Self::Find { .. } => "find",
             Self::Switch(EditorMode::Visual) => "switch-visual",
             Self::Switch(EditorMode::Source) => "switch-source",
@@ -177,6 +180,7 @@ enum M6Phase {
     Calibrating,
     WaitingOpen,
     WaitingCommit,
+    WaitingFind,
     Ready,
     WaitingFrame,
     WaitingParse,
@@ -205,6 +209,7 @@ struct M6Active {
 struct M6Run {
     phase: M6Phase,
     calibration: Option<EmptyCalibration>,
+    pending_find: Option<PendingFind>,
     index: usize,
     active: Option<M6Active>,
     opened: bool,
@@ -349,6 +354,9 @@ fn parse_ops(text: &str) -> Result<Vec<M6Op>, String> {
         let op = match kind {
             "open" if rest.is_empty() => M6Op::Open,
             "commit" if rest.is_empty() => M6Op::Commit,
+            "cross-block" => M6Op::CrossBlock {
+                at: parse_usize(Some(rest), "跨块目标")?,
+            },
             "scroll-start" if rest.is_empty() => M6Op::ScrollStart,
             "scroll-end" if rest.is_empty() => M6Op::ScrollEnd,
             "undo-all" if rest.is_empty() => M6Op::UndoAll,
@@ -658,6 +666,7 @@ impl ProbeState {
         self.m6 = Some(M6Run {
             phase: M6Phase::Start,
             calibration: None,
+            pending_find: None,
             index: 0,
             active: None,
             opened: false,
@@ -779,7 +788,7 @@ impl ProbeState {
                 "\tstage_{name}_started_epoch_ns={}\tstage_{name}_finished_epoch_ns={}\tstage_{name}_duration_ns={}",
                 timing.started_epoch_ns, timing.finished_epoch_ns, timing.duration_ns
             ));
-            if active.op == M6Op::Commit
+            if matches!(active.op, M6Op::Commit | M6Op::Find { .. })
                 && let Some((start, finish)) = timing.monotonic_bounds(self.clock_origin)
             {
                 stage_fields.push_str(&format!(
@@ -1130,6 +1139,10 @@ impl NativeDocumentWindow {
                 self.m6_execute_next(probe, &case, window, cx);
                 false
             }
+            M6Phase::WaitingFind => {
+                self.m6_poll_find(probe, &case, window, cx);
+                false
+            }
             M6Phase::WaitingCommit => {
                 self.m6_check_timeout(probe, &case, window, cx);
                 false
@@ -1348,7 +1361,18 @@ impl NativeDocumentWindow {
                 }
                 return;
             }
-            M6Op::Find { query } => self.m6_find(probe, window, cx, query),
+            M6Op::CrossBlock { at } => self.m6_cross_block(*at, window, cx),
+            M6Op::Find { query } => match self.m6_start_find(query, window, cx) {
+                Ok(find) => {
+                    if let Some(run) = probe.m6.as_mut() {
+                        run.pending_find = Some(find);
+                        run.phase = M6Phase::WaitingFind;
+                        run.active = Some(active);
+                    }
+                    return;
+                }
+                Err(reason) => Err(reason),
+            },
             M6Op::Switch(mode) => self.m6_switch(probe, cx, *mode),
             M6Op::Scroll(_) | M6Op::ScrollStart | M6Op::ScrollEnd => {
                 let timer = StageTimer::start();
@@ -1535,7 +1559,7 @@ impl NativeDocumentWindow {
         probe: &mut ProbeState,
         case: &ProbeCase,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
         status_override: Option<&'static str>,
     ) {
         let (status, behavior, revision, window_id) = {
@@ -1575,6 +1599,16 @@ impl NativeDocumentWindow {
                 window.window_handle().window_id().as_u64(),
             )
         };
+        // 保留面板至显示屏障结束，不能把打开面板的空帧或关闭后的帧归给导航。
+        if probe
+            .m6
+            .as_ref()
+            .and_then(|run| run.active.as_ref())
+            .is_some_and(|a| matches!(a.op, M6Op::Find { .. }))
+            && self.find_panel.is_some()
+        {
+            self.close_find(window, cx);
+        }
         probe.m6_emit_active(case, status, &behavior, revision, window_id);
         if let Some(run) = probe.m6.as_mut() {
             run.active = None;
@@ -1767,125 +1801,55 @@ impl NativeDocumentWindow {
         Ok((Some("text_processing"), timing, behavior))
     }
 
-    fn m6_find(
+    /// 与视觉编辑定位相同：切到另一个真实块，不能用显式封口代替。
+    fn m6_cross_block(
         &mut self,
-        probe: &mut ProbeState,
+        at: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
-        query: &str,
     ) -> Result<(Option<&'static str>, StageTiming, String), String> {
-        let detailed = probe
-            .cases
-            .get(probe.index)
-            .is_some_and(|case| case.condition.starts_with("m6-"));
-        let reader = self.reader.as_mut().ok_or_else(|| "no-reader".to_owned())?;
         let document = self
             .state
             .session_mut()
-            .and_then(|session| session.document_mut())
-            .ok_or_else(|| "no-document".to_owned())?;
-        if document.core().composition().is_some() {
-            return Err("composition-active".to_owned());
-        }
-        if !document.is_parse_current() {
-            return Err("parse-not-current".to_owned());
-        }
-        let current = document
-            .current_snapshot()
-            .map_err(|error| format!("{error:?}"))?;
-        let mut search = SearchState::default();
-        let query_shared: SharedString = query.to_owned().into();
-        let case = FindCase::Sensitive;
-        let timer = StageTimer::start();
-        let job = search
-            .submit(Some(current), query_shared.clone(), case)
-            .ok_or_else(|| "search-not-started".to_owned())?;
-        let (key, result) = job.run();
-        if !search.complete(&key, result) {
-            return Err("search-complete-rejected".to_owned());
-        }
-        let match_count = search.match_count();
-        if match_count == 0 {
-            return Err("find-no-match".to_owned());
-        }
-        let current = document
-            .current_snapshot()
-            .map_err(|error| format!("{error:?}"))?;
-        let target = search
-            .target(&current, query_shared, case, FindDirection::Next)
-            .map_err(|error| format!("{error:?}"))?;
-        let source_bytes = current
-            .text()
-            .validate_range(target.range())
-            .map_err(|error| format!("{error:?}"))?;
-        let selection = SrcSelection::new(
-            current
-                .text()
-                .src_offset(source_bytes.start)
-                .map_err(|error| format!("{error:?}"))?,
-            current
-                .text()
-                .src_offset(source_bytes.end)
-                .map_err(|error| format!("{error:?}"))?,
-        )
-        .map_err(|error| format!("{error:?}"))?;
-        let before = document.core().mode();
-        if before == EditorMode::Visual
-            && super::find_panel::reveal_in_source(document.parsed(), target.range())
+            .and_then(|s| s.document_mut())
+            .ok_or("no-document")?;
+        if !document.is_parse_current()
+            || document.core().mode() != EditorMode::Visual
+            || document.core().open_block_draft().is_none()
+            || document.core().composition().is_some()
         {
-            if document.core().open_block_draft().is_some() {
-                return Err("pending-input".to_owned());
-            }
-            match document.switch_mode(EditorMode::Source) {
-                Ok(crate::ModeSwitchOutcome::Ready) => {}
-                Ok(crate::ModeSwitchOutcome::Deferred) => {
-                    return Err("composition-pending".to_owned());
-                }
-                Err(error) => return Err(format!("{error:?}")),
-            }
+            return Err("cross-block-no-current-visual-draft".into());
         }
-        let identity = document
-            .input_identity()
-            .map_err(|error| format!("{error:?}"))?;
-        document
-            .navigate(&identity, &selection)
-            .map_err(|error| format!("{error:?}"))?;
-        let viewport_width = f32::from(window.viewport_size().width);
-        let metrics = content_metrics(viewport_width, viewport_width);
-        match reader.prepare(document, window, metrics, &self.appearance) {
-            Ok(true) => reader.schedule_height_hint(window, cx),
-            Ok(false) => {}
-            Err(error) => {
-                self.state.feedback = Some(super::layout_error_key(error));
-                return Err("reader-prepare-failed".to_owned());
-            }
-        }
-        reader
-            .scroll_to_source(document, selection.anchor().byte_offset())
-            .map_err(|error| format!("{error:?}"))?;
+        let identity = document.input_identity().map_err(|e| format!("{e:?}"))?;
+        let offset = document
+            .parsed()
+            .snapshot()
+            .src_offset(at)
+            .map_err(|e| format!("{e:?}"))?;
+        let selection = SrcSelection::new(offset.clone(), offset).map_err(|e| format!("{e:?}"))?;
+        let before = document.core().version().revision().value();
+        let timer = StageTimer::start();
+        let opened = document
+            .open_visual_at(&identity, &selection)
+            .map_err(|e| format!("{e:?}"))?;
         let timing = timer.finish();
-        let after = document.core().mode();
-        let mut behavior = format!(
-            "matches={match_count} mode={}",
-            if after == EditorMode::Source {
-                "source"
-            } else {
-                "visual"
-            }
-        );
-        if detailed {
-            // 同时导出搜索命中的原文范围和导航后的实际选区；不把计数一致当作定位成功。
-            let actual = document.core().current_selection();
-            behavior.push_str(&format!(
-                " hit={}:{} selection={}:{}",
-                source_bytes.start,
-                source_bytes.end,
-                actual.anchor(),
-                actual.head()
-            ));
+        let core = document.core();
+        let revision = core.version().revision().value();
+        if !opened
+            || !core.has_open_block()
+            || core.open_block_draft().is_some()
+            || before.checked_add(1) != Some(revision)
+            || core.current_selection().anchor() != at
+            || core.current_selection().head() != at
+        {
+            return Err("cross-block-retarget-not-committed".into());
         }
-        cx.notify();
-        Ok((Some("find_processing"), timing, behavior))
+        self.refresh_after_edit(window, cx);
+        Ok((
+            Some("block_commit"),
+            timing,
+            format!("visual-retarget target={at} revision={revision}"),
+        ))
     }
 
     fn m6_switch(

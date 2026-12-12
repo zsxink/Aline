@@ -13,7 +13,7 @@ from generate_m1_fixtures import generate
 from generate_m6_v05_fixtures import scenarios
 from m1_trace_metrics import parse_tsv
 from m6_daily_evidence import validate_probe
-from m6_async_seal import STAGES, validate_seal
+from m6_async_seal import STAGES, FIND_STAGES, FIND_METHOD, validate_seal, validate_segments
 import m6_daily_pair_self_test as daily
 from m6_edit_matrix import restore
 from m6_edit_matrix_plan import matrix_plan
@@ -123,7 +123,10 @@ class MatrixTests(unittest.TestCase):
         case = daily.DailyTests()
         case.setUp()
         self.addCleanup(case.doCleanups)
-        data = self.plan["profiles"]["daily32"]
+        # 既有同步查找夹具只用于历史命中和阈值反例，绝不进入新矩阵。
+        data = deepcopy(self.plan["profiles"]["daily32"])
+        data["steps"][2] = ["commit", None, 1, "block_commit"]
+        data.pop("find_method")
         rows = parse_tsv(case.directory / "raw.tsv")
         launch = json_object(case.directory / "launch.json")
         for r in rows:
@@ -174,7 +177,31 @@ class MatrixTests(unittest.TestCase):
         summary = summarize(data, [], "matrix")
         self.assertEqual([op["mode"] for op in summary["operations"] if op["operation"] == "find"],
                          ["visual", "source"])
-        self.assertNotIn("present_ns", summary["operations"][2])
+        self.assertIn("present_ns", summary["operations"][2])
+        for family in ("daily32", "daily128"):
+            profile=self.plan["profiles"][family]
+            self.assertEqual(profile["find_method"], FIND_METHOD)
+            self.assertEqual(profile["steps"][2], ["cross-block", "visual", 1, "block_commit"])
+            self.assertIn("input:12:X;cross-block:3;find:Section", profile["cases"]["hot"])
+
+    def test_panel_search_requires_ordered_worker_and_delivery(self):
+        row={}
+        for name,a,b in [("find_processing", 5, 130),("find_queue", 10,20),
+                         ("find_worker", 30,90), ("find_delivery", 100,110)]:
+            prefix=f"stage_{name}_"
+            row.update({prefix+"mono_start_ns": a, prefix+"mono_finish_ns": b,
+                        prefix+"started_epoch_ns": a+1000, prefix+"finished_epoch_ns": b+1000,
+                        prefix+"duration_ns": b-a})
+        def verify(record):
+            return validate_segments(record, FIND_METHOD, "find_processing", FIND_STAGES)
+        self.assertEqual(verify(row)["find_worker_ns"],60)
+        for stage in FIND_STAGES:
+            with self.assertRaises(KeyError):
+                verify({key:v for key,v in row.items() if not key.startswith(f"stage_{stage}_")})
+        for field, value in [("worker_mono_start_ns", 17), ("worker_duration_ns", 0),
+                             ("delivery_finished_epoch_ns", 1150), ("queue_mono_finish_ns", 38)]:
+            with self.assertRaises(ValueError):
+                verify({**row, "stage_find_"+field: value})
 
     def test_duplicate_runs_or_environment_mixing(self):
         def row(i):

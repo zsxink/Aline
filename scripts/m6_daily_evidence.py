@@ -15,7 +15,7 @@ from m1_trace_record import MARKER, TABLES, build_export_argv, build_record_argv
 from m6_mode_switch_trace import frame_links, load_presentation, raw, submission_for_frame
 from m6_daily_metrics import process_peak, stall
 from m6_scroll_evidence import geometry, scroll_displays
-from m6_async_seal import METHOD, validate_seal
+from m6_async_seal import METHOD, FIND_METHOD, FIND_STAGES, validate_seal, validate_segments
 from m6_daily_calibration import check_empty_control, startup_receipt, trace_control
 from sample_m1_performance import TRACE_TIME_LIMIT, _require_activation, _require_display_ready, fixed_utf8
 from validation_output import ROOT
@@ -144,6 +144,9 @@ def validate_probe(rows, launch, plan_data):
             require(row["behavior"] == f"stale-rejected old-search=1 revision={revision}", "旧查找结果未拒绝")
         elif name.startswith("scroll"):
             geometry(row, plan_data.get("scroll_surfaces", {}).get(mode))
+        elif name == "cross-block":
+            require(mode == "visual" and revision == 1 and row["behavior"] == "visual-retarget target=3 revision=1",
+                    "未证实切到段落外的标题并提交原草稿")
         elif name == "commit":
             if "seal_method" in plan_data or row["behavior"].startswith("native-seal"):
                 require(plan_data.get("seal_method", METHOD) == METHOD, "封口方法不匹配")
@@ -155,6 +158,9 @@ def validate_probe(rows, launch, plan_data):
         elif name.startswith("switch-"):
             require(row["behavior"] == f"mode={mode}", "切换模式不符")
         elif name == "find":
+            if "find_method" in plan_data:
+                require(plan_data["find_method"] == FIND_METHOD, "查找必须通过原生面板")
+                validate_segments(row, FIND_METHOD, "find_processing", FIND_STAGES)
             if "hits" in plan_data:
                 count, left, right = plan_data["hits"][str(index)]
                 expected = f"matches={count} mode={mode} hit={left}:{right} selection={left}:{right}"
@@ -323,6 +329,8 @@ def link_operations(toc, tables, frames, operations, control_buffer, steps=EXPEC
                 "stage": stage, "stage_duration_ns": int(row[f"stage_{stage}_duration_ns"])}
         if row["op"] == "commit" and row["behavior"].startswith("native-seal"):
             item["seal"] = validate_seal(row)
+        if row["op"] == "find" and "stage_find_worker_duration_ns" in row:
+            item["find"] = validate_segments(row, FIND_METHOD, "find_processing", FIND_STAGES)
         result.append(item)
         if mode is None:
             continue
