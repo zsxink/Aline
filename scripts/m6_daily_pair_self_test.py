@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from evidence_paths import write_json
 from m1_trace_record import MARKER, TABLES, build_export_argv, build_record_argv, sha256
 from m6_daily_evidence import finish, materialize, plan
+from m6_daily_pair import evaluate_pair
 from m6_mode_switch_trace import PRESENTATION_FIELDS
 from sample_m1_performance import ACTIVATION_SCHEMA, DISPLAY_STATE_SCHEMA, TRACE_TIME_LIMIT, fixed_utf8
 from validation_output import require_validation_path
@@ -58,7 +59,8 @@ def synthetic(directory, kind, data, build_path, build):
                "spec_sha256": spec_hash, "binary_sha256": binary, "smoke": False,
                "fixture_sha256": data["fixture_sha256"], "build_sha256": sha256(build_path)})
     write_json(directory / "exit.json", {"exit_code": 0, "pid": pid, "smoke": False,
-               "binary_sha256": binary})
+               "binary_sha256": binary, "app_rss": {"pid": pid, "method": "darwin-wait4-ru_maxrss",
+               "window": "process-including-warmup", "peak_rss_bytes": 4096}})
     write_json(directory / "window-activation.json", {"schema": ACTIVATION_SCHEMA, "pid": pid,
                "found": True, "frontmost": True, "layer0_windows": 1, "has_nonzero_bounds": True})
     for phase in ("before", "active", "after"):
@@ -83,7 +85,12 @@ def synthetic(directory, kind, data, build_path, build):
     identity = f"run_id={run}\tcase=measured\tcondition=32KiB\ttemperature={kind}\tsample_id=1"
     frames = ["\t".join(PRESENTATION_FIELDS)]
     tables = {key: [] for key in TABLES}
-    tables["runloop"].append({"identifier": "synthetic-only"})
+    for kind_name, identifier, begin, end in (("individual_iteration", "r1_i1", 60, 80),
+                                              ("waiting_for_events", "r1_i1_w1", 63, 78)):
+        for event, stamp in (("START", begin), ("END", end)):
+            tables["runloop"].append({"interval-type": kind_name, "interval-identifier": identifier,
+                                      "event-type": event, "timestamp": stamp * MS, "is-main": "Yes",
+                                      "thread": f"Main (aline, pid: {pid})", "timestamp-accuracy": "recorded"})
     for i, (name, revision, mode, stage, behavior) in enumerate(STEPS):
         t = 50 * (i + 1) * MS
         start = EPOCH + t
@@ -94,7 +101,9 @@ def synthetic(directory, kind, data, build_path, build):
                        f"\ttiming_clock=instant-monotonic\tstarted_monotonic_ns={t}\tfinished_monotonic_ns={t + MS}")
         raw.append(f"kind=op\t{identity}\top_index={i}\top={name}\tstatus=ok\tbehavior={behavior}"
                    f"\twindow_id=99\ttrigger_epoch_ns={start}\taction_end_epoch_ns={start + 30 * MS}"
-                   f"\trevision={revision}\tframes={frame}\tstage_{stage}_started_epoch_ns={start + MS}"
+                   f"\trevision={revision}\tframes={frame}\tcandidate_frames={frame}"
+                   f"\tdisplay_turns={6 if mode else 0}\tdisplay_cutoff_epoch_ns={start + (45 if mode else 30) * MS}"
+                   f"\tstage_{stage}_started_epoch_ns={start + MS}"
                    f"\tstage_{stage}_finished_epoch_ns={start + 2 * MS}\tstage_{stage}_duration_ns={MS}")
         if not mode:
             continue
@@ -159,11 +168,91 @@ class DailyTests(unittest.TestCase):
         synthetic(hot, "hot", self.data, self.path, self.build)
         for result in (self.replay(), finish(hot, self.data, "hot", self.path, self.build)):
             self.assertTrue(result["diagnostic_only"])
+            self.assertEqual(result["main_thread_stall"]["duration_ns"], 3 * MS)
+            self.assertEqual(result["app_rss"]["peak_rss_bytes"], 4096)
             self.assertFalse(result["release_matrix_complete"])
             self.assertEqual([r.get("present_ns") for r in result["operations"]],
                              [12 * MS, 12 * MS, None, 12 * MS, 12 * MS, 12 * MS, 12 * MS])
         with self.assertRaises(ValueError):
             finish(hot, self.data, "cold", self.path, self.build)
+
+    def write_table(self, key, rows):
+        path = self.directory / f"trace/{key}.xml"
+        path.write_bytes(table_xml(rows))
+        write_json(path.with_suffix(".command.json"), {
+            "argv": build_export_argv(self.directory / "record.trace", TABLES[key]),
+            "exit_code": 0, "stdout_sha256": sha256(path)})
+
+    def cold_redraw(self):
+        # 冷态首提交无 surface；第二个帧是同一操作所有的真实重绘，不篡改首提交号。
+        raw_path = self.directory / "raw.tsv"
+        raw_path.write_text(raw_path.read_text().replace(
+            "frames=10\tcandidate_frames=10", "frames=9\tcandidate_frames=9,10", 1))
+        path = self.directory / "presentation.tsv"
+        lines = path.read_text().splitlines()
+        lines.insert(1, f"9\t{53*MS}\t{EPOCH + 53*MS}\t5\t0\tvisual\t960\t672\t99")
+        path.write_text("\n".join(lines) + "\n")
+        self.tables["submissions"].insert(0, {"cmdbuffer-id": 100, "process": "aline (42)",
+            "start": 53 * MS, "duration": MS, "event-label": 'Committed "aline-frame-9" with 1 encoder'})
+        self.tables["assignment"].insert(0, {"cmdbuffer-id": 100, "pid": 42, "has-present": 0,
+            "commit-time": 54 * MS, "frame-number": 0, "present-surface-id": 0})
+        for key in ("submissions", "assignment"):
+            self.write_table(key, self.tables[key])
+
+    def test_cold_redraw_only_after_explicit_no_present(self):
+        self.cold_redraw()
+        op = self.replay()["operations"][0]
+        self.assertEqual((op["submitted_frame_id"], op["frame"]["frame_id"]), (9, 10))
+        self.assertEqual(op["not_presented"], [{"frame_id": 9, "command_buffer": "100", "has_present": False}])
+        self.assertEqual(op["present_ns"], 12 * MS)
+        rows = self.tables["assignment"]
+        for change in ({"pid": 421}, {"has-present": 1}, {"present-surface-id": 8}, None):
+            with self.subTest(change=change):
+                self.write_table("assignment", ([{**rows[0], **change}] if change else []) + rows[1:])
+                with self.assertRaises(ValueError):
+                    self.replay()
+
+    def test_reject_stale_or_borrowed_redraw(self):
+        self.cold_redraw()
+        for file, old, new in [
+            ("raw.tsv", "candidate_frames=9,10", "candidate_frames=9"),
+            ("raw.tsv", "candidate_frames=9,10", "candidate_frames=9,10,11"),
+            ("raw.tsv", "candidate_frames=9,10", "candidate_frames=9,10,10"),
+            ("raw.tsv", "display_turns=6", "display_turns=5"),
+            ("presentation.tsv", str(EPOCH + 53 * MS), str(EPOCH + 51 * MS)),
+            ("presentation.tsv", "10\t54000000\t" + str(EPOCH + 54 * MS) + "\t5",
+             "10\t54000000\t" + str(EPOCH + 54 * MS) + "\t7")]:
+            with self.subTest(old=old):
+                path = self.directory / file
+                original = path.read_text()
+                self.assertIn(old, original)
+                path.write_text(original.replace(old, new, 1))
+                with self.assertRaises(ValueError):
+                    self.replay()
+                path.write_text(original)
+
+    def test_late_scanout_before_barrier_is_not_stage_latency(self):
+        display = self.tables["display"]
+        # 动作在 80 ms 完成，首呈现 88 ms，真实屏障 95 ms，下一触发 100 ms。
+        self.write_table("display", [{**display[0], "start": 88 * MS}] + display[1:])
+        op = self.replay()["operations"][0]
+        self.assertEqual(op["present_ns"], 38 * MS)
+        self.assertEqual(op["stage_duration_ns"], MS)
+        for t in (94, 96, 103):
+            self.write_table("display", [{**display[0], "start": t * MS}] + display[1:])
+            with self.assertRaisesRegex(ValueError, "时钟误差"):
+                self.replay()
+
+    def test_replay_each_arm_but_never_accept_partial_pair(self):
+        synthetic(self.root / "hot", "hot", self.data, self.path, self.build)
+        raw = self.directory / "raw.tsv"
+        raw.write_text(raw.read_text().replace("display_turns=6", "display_turns=0", 1))
+        for replay in (False, True):
+            with self.assertRaisesRegex(ValueError, "cold.*帧屏障"):
+                evaluate_pair(self.root, self.data, self.path, self.build, replay=replay)
+        self.assertTrue((self.root / "hot/diagnostic.json").exists())
+        self.assertTrue((self.root / "cold/rejected.json").exists())
+        self.assertFalse((self.root / "cold/diagnostic.json").exists())
 
     def test_reject_bad_raw_and_identities(self):
         for file, old, new in [
@@ -177,6 +266,7 @@ class DailyTests(unittest.TestCase):
             ("presentation.tsv", "\t5\t1", "\t6\t1"), ("presentation.tsv", "\t960\t", "\t888\t"),
             ("display-active.json", '"frontmost_pid": 42', '"frontmost_pid": 0'),
             ("exit.json", '"smoke": false', '"smoke": true'),
+            ("exit.json", '"peak_rss_bytes": 4096', '"peak_rss_bytes": 0'),
             ("trace/toc.xml", "Metal", "Time"), ("trace.done.json", '"pid": 42', '"pid": 421'),
             ("launch.json", '"build_sha256": "', '"build_sha256": "ff'),
             ("memory/measured.final.bin", "Xalpha", "alpha"), ("done", "ok", "fail")]:
@@ -191,6 +281,7 @@ class DailyTests(unittest.TestCase):
 
     def test_reject_false_metal_even_with_fresh_hash(self):
         for key, field, value in [
+            ("runloop", "thread", "Main (aline, pid: 421)"),
             ("display", None, None), ("submissions", None, None), ("assignment", "pid", 421),
             ("request", "thread", "pid: 421"), ("request", "timestamp", 0),
             ("submissions", "process", "aline (421)"), ("display", "start", 101 * MS),

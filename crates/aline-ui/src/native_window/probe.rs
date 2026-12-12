@@ -7,6 +7,8 @@
 //! 输出是制表符分隔的 `key=value` 行，由 `scripts/collect_m1_readonly.py`
 //! 组装成 `run_m1_readonly.py` 需要的 JSONL/JSON；这里不做结果判定。
 
+mod display_barrier;
+
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -17,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use aline_app_core::LARGE_SOURCE_REASON_KEY;
 use aline_buffer::SrcSelection;
 use aline_edit::FindCase;
+use display_barrier::DisplayBarrier;
 use gpui::{Context, SharedString, Window};
 
 use crate::EditorMode;
@@ -170,6 +173,7 @@ enum M6Phase {
     Ready,
     WaitingFrame,
     WaitingParse,
+    WaitingDisplay,
 }
 
 /// 打开前已存在文档的只读身份，用于拒绝打开时证明旧文档未被替换。
@@ -189,7 +193,8 @@ struct M6Active {
     frames: Vec<u64>,
     frame_serial: u64,
     frame_done: bool,
-    frame_armed: bool,
+    candidates: Vec<u64>,
+    barrier: Option<DisplayBarrier>,
     pending_presentation_frame: Option<u64>,
     scroll_remaining: usize,
     awaiting_parse: bool,
@@ -516,6 +521,15 @@ impl ProbeState {
 
     /// 第一份待测元素树开始构造；后续重绘不覆盖同一动作的开始时间。
     pub(super) fn begin_render(&mut self, presentation_frame: Option<u64>) -> Option<u64> {
+        // 第一帧可能被合成器丢弃。只在已武装的同一操作内记录自然重绘，
+        // 不替换提交帧号，也不把重绘冒充新的样本或重新开始计时。
+        if let Some(active) = self.m6.as_mut().and_then(|run| run.active.as_mut())
+            && active.frame_serial != 0
+            && active.frame_serial == self.frame_serial
+            && let Some(frame) = presentation_frame
+        {
+            active.candidates.push(frame);
+        }
         if self.frame_started.is_none() || self.frame_done || self.frame_scheduled {
             return None;
         }
@@ -523,7 +537,6 @@ impl ProbeState {
         self.render_started = Some(StageTimer::start());
         if let Some(active) = self.m6.as_mut().and_then(|run| run.active.as_mut()) {
             active.pending_presentation_frame = presentation_frame;
-            active.frame_armed = true;
         }
         Some(self.frame_serial)
     }
@@ -721,7 +734,23 @@ impl ProbeState {
             .map(u64::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let mut stage_fields = String::new();
+        let action_end = active
+            .barrier
+            .as_ref()
+            .map_or(trigger.finished_epoch_ns, |barrier| {
+                barrier.action_end_epoch_ns
+            });
+        let turns = active.barrier.as_ref().map_or(0, DisplayBarrier::turns);
+        let candidates = active
+            .candidates
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut stage_fields = format!(
+            "\tcandidate_frames={candidates}\tdisplay_turns={turns}\tdisplay_cutoff_epoch_ns={}",
+            trigger.finished_epoch_ns,
+        );
         for (name, timing) in &active.stages {
             stage_fields.push_str(&format!(
                 "\tstage_{name}_started_epoch_ns={}\tstage_{name}_finished_epoch_ns={}\tstage_{name}_duration_ns={}",
@@ -743,7 +772,7 @@ impl ProbeState {
                 behavior,
                 window_id,
                 trigger.started_epoch_ns,
-                trigger.finished_epoch_ns,
+                action_end,
                 revision,
                 frames,
                 stage_fields,
@@ -1065,6 +1094,20 @@ impl NativeDocumentWindow {
                     false
                 }
             }
+            M6Phase::WaitingDisplay => {
+                let ready = probe
+                    .m6
+                    .as_ref()
+                    .and_then(|run| run.active.as_ref())
+                    .and_then(|active| active.barrier.as_ref())
+                    .is_some_and(DisplayBarrier::ready);
+                if ready {
+                    self.m6_finish_active(probe, &case, window, cx, None);
+                } else {
+                    self.m6_check_timeout(probe, &case, window, cx);
+                }
+                false
+            }
             M6Phase::WaitingParse => {
                 let parse_ready = self.parse_task.is_none()
                     && self
@@ -1144,7 +1187,8 @@ impl NativeDocumentWindow {
             frames: Vec::new(),
             frame_serial: 0,
             frame_done: false,
-            frame_armed: false,
+            candidates: Vec::new(),
+            barrier: None,
             pending_presentation_frame: None,
             scroll_remaining: 0,
             awaiting_parse: false,
@@ -1417,6 +1461,18 @@ impl NativeDocumentWindow {
             let Some(active) = run.active.as_mut() else {
                 return;
             };
+            // 保留原动作结束边界。在操作仍拥有文档的情况下等待独立显示机会；
+            // 未应用、超时、引擎提交及还原没有待验收的画面，不引入等待。
+            if status_override.is_none()
+                && !active.failure
+                && active.frame_done
+                && active.barrier.is_none()
+            {
+                let end = StageTimer::start().finish().started_epoch_ns;
+                active.barrier = Some(DisplayBarrier::start(window, end));
+                run.phase = M6Phase::WaitingDisplay;
+                return;
+            }
             let revision = self
                 .state
                 .session()
@@ -2028,11 +2084,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn m6_warmup_failure_invalidates_run_without_emitting_performance_sample() -> Result<(), String>
-    {
-        let mut probe = probe();
-        let cases = parse_spec("warm|32KiB|hot|0|sample.md|warmup|open|visual")?;
+    fn start_test_open(probe: &mut ProbeState, failure: bool) {
         probe.m6_begin();
         if let Some(run) = probe.m6.as_mut() {
             run.active = Some(M6Active {
@@ -2044,15 +2096,41 @@ mod tests {
                 frames: Vec::new(),
                 frame_serial: 0,
                 frame_done: false,
-                frame_armed: false,
+                candidates: Vec::new(),
+                barrier: None,
                 pending_presentation_frame: None,
                 scroll_remaining: 0,
                 awaiting_parse: false,
                 behavior: String::new(),
-                failure: true,
+                failure,
                 deadline: Instant::now(),
             });
         }
+    }
+
+    #[test]
+    fn m6_preserves_anchor_and_tags_only_the_active_operations_redraws() -> Result<(), String> {
+        let mut probe = probe();
+        let cases = parse_spec("measured|32KiB|cold|1|sample.md|perf|open|visual")?;
+        start_test_open(&mut probe, false);
+        assert!(probe.begin_render(Some(3)).is_none());
+        probe.m6_arm_frame();
+        let serial = probe.begin_render(Some(4)).ok_or("missing anchor")?;
+        probe.on_frame(serial, 1);
+        assert!(probe.begin_render(Some(5)).is_none());
+        probe.m6_emit_active(&cases[0], "ok", "open", 0, 1);
+        assert!(probe.begin_render(Some(6)).is_none());
+        let row = probe.lines.last().ok_or("missing op")?;
+        assert!(row.contains("\tframes=4\tcandidate_frames=4,5\t"));
+        Ok(())
+    }
+
+    #[test]
+    fn m6_warmup_failure_invalidates_run_without_emitting_performance_sample() -> Result<(), String>
+    {
+        let mut probe = probe();
+        let cases = parse_spec("warm|32KiB|hot|0|sample.md|warmup|open|visual")?;
+        start_test_open(&mut probe, true);
         probe.m6_emit_active(&cases[0], "timeout", "no-frame", 0, 1);
         assert!(probe.lines.iter().all(|line| !line.starts_with("kind=op")));
         assert_eq!(probe.errors.len(), 1);

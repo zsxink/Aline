@@ -23,6 +23,7 @@ from check_m6_v05_records import check_build, evidence_file, json_object, requir
 from evidence_paths import write_json, write_text
 from m1_trace_record import export_trace, sha256
 from m6_daily_evidence import SIZES, finish, materialize, plan
+from m6_daily_metrics import wait_native
 from sample_m1_performance import (
     TRACE_TIME_LIMIT, _display_check, _kill_process_group, _release_gate,
     _require_activation, _require_display_ready, _wait_text, _window_activation,
@@ -84,11 +85,15 @@ def launch_probe(app, env, directory, launch, tools, smoke):
                 write_text(directory / "gate", str(time.time_ns()))
             else:
                 trace = _release_gate(directory, pid, trace_command(directory, pid))
-            require(process.wait(timeout=max(0, deadline - time.monotonic()) if smoke else 20) == 0,
-                    "原生探针进程失败")
+            app_rss = None
+            if smoke:
+                process.wait(timeout=max(0, deadline - time.monotonic()))
+            else:
+                app_rss = wait_native(process, 20)
+            require(process.returncode == 0, "原生探针进程失败")
             write_json(directory / "display-after.json", check_display(tools))
             write_json(directory / "exit.json", {"pid": pid, "exit_code": process.returncode,
-                       "binary_sha256": sha256(app), "smoke": smoke})
+                       "binary_sha256": sha256(app), "smoke": smoke, "app_rss": app_rss})
             if trace is not None:
                 require(trace.wait(timeout=TRACE_TIME_LIMIT + 30) == 0, "录制进程失败")
         finally:
@@ -128,7 +133,31 @@ def collect(fixture, data, kind, directory, tools, build_path, build, smoke):
         launch_probe(app, env, directory, launch, tools, smoke)
     if not smoke:
         export_trace(directory / "record.trace", directory / "trace")
-    return finish(directory, data, kind, build_path, build, smoke=smoke)
+
+
+
+def evaluate_pair(output, data, build_path, build, *, replay, smoke=False):
+    """采集两个独立进程后分别判定；一臂证据无效不可掩盖另一臂，也不得冒充一对。"""
+    failures = []
+    receipts = []
+    for kind in (("hot",) if smoke else ("cold", "hot")):
+        directory = output / kind
+        require(not directory.is_symlink(), "禁止跨运行目录")
+        try:
+            result = finish(directory, data, kind, build_path, build, smoke=smoke)
+            if replay:
+                require(result == json_object(evidence_file(directory, "diagnostic.json")), "复算结果不一致")
+            else:
+                write_json(directory / "diagnostic.json", result)
+            receipts.append(result)
+        except (ValueError, KeyError, OSError, TypeError) as error:
+            failures.append(f"{kind}: {error}")
+            if not replay:
+                write_json(directory / "rejected.json", {"diagnostic_only": True, "release_matrix_complete": False,
+                           "temperature": kind, "error": str(error)})
+    require(not failures, "；".join(failures))
+    if not smoke:
+        require(receipts[0]["pid"] != receipts[1]["pid"], "冷热两次启动不能共用一个进程")
 
 
 def execute(args):
@@ -148,14 +177,7 @@ def execute(args):
         require(args.build is None, "默认只输出计划，不接受 --build")
     if args.replay:
         require(json_object(evidence_file(output, "plan.json")) == data, "计划与夹具不符")
-        receipts = []
-        for kind in ("cold", "hot"):
-            directory = output / kind
-            require(not directory.is_symlink(), "禁止跨运行目录")
-            result = finish(directory, data, kind, build_path, build)
-            require(result == json_object(evidence_file(directory, "diagnostic.json")), "复算结果不一致")
-            receipts.append(result)
-        require(receipts[0]["pid"] != receipts[1]["pid"], "冷热两次启动不能共用一个进程")
+        evaluate_pair(output, data, build_path, build, replay=True)
         return "冷/热 trace 复算一致，仅诊断，不是发布矩阵"
     output.mkdir(parents=True, exist_ok=False)
     write_json(output / "plan.json", data)
@@ -171,8 +193,8 @@ def execute(args):
             subprocess.run(["swiftc", "-O", str(ROOT / "scripts" / script), "-o", str(tools / target)],
                            check=True, timeout=45)
         for kind in (("hot",) if args.smoke_idle else ("cold", "hot")):
-            result = collect(fixture, data, kind, output / kind, tools, build_path, build, args.smoke_idle)
-            write_json(output / kind / "diagnostic.json", result)
+            collect(fixture, data, kind, output / kind, tools, build_path, build, args.smoke_idle)
+    evaluate_pair(output, data, build_path, build, replay=False, smoke=args.smoke_idle)
     return "仅热态冒烟，无 trace" if args.smoke_idle else "已采集一对冷热诊断，不是发布矩阵"
 
 

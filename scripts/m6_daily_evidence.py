@@ -12,11 +12,12 @@ from check_m6_v05_records import checked_file, evidence_file, json_object, requi
 from evidence_paths import normalize_record
 from m1_trace_metrics import TRACE_UNCERTAINTY_NS, load_tables, parse_toc, parse_tsv
 from m1_trace_record import MARKER, TABLES, build_export_argv, build_record_argv, sha256
-from m6_mode_switch_trace import frame_links, load_presentation
+from m6_mode_switch_trace import frame_links, load_presentation, raw, submission_for_frame
+from m6_daily_metrics import process_peak, stall
 from sample_m1_performance import TRACE_TIME_LIMIT, _require_activation, _require_display_ready, fixed_utf8
 from validation_output import ROOT
 
-SCHEMA = "aline-m6-daily-pair/v1"
+SCHEMA = "aline-m6-daily-pair/v2"
 SIZES = {"32KiB": 32768, "128KiB": 131072}
 DAILY_OPS = ("open", "input:12:X", "commit", "find:Section", "switch:source",
              "find:Section", "switch:visual", "undo-all")
@@ -105,7 +106,13 @@ def validate_probe(rows, launch, plan_data):
                 == (index, name, "ok", revision), "探针操作或版本不符")
         start, end = int(row["trigger_epoch_ns"]), int(row["action_end_epoch_ns"])
         require(previous_end < start < end and int(row["window_id"]) > 0, "探针时钟或窗口不符")
-        previous_end = end
+        cutoff = int(row["display_cutoff_epoch_ns"])
+        if mode is None:
+            require(cutoff == end and row["display_turns"] == "0" and not row["candidate_frames"],
+                    "非显示操作不能冒充显示屏障")
+        else:
+            require(end < cutoff and row["display_turns"] == "6", "提交不是呈现，缺少完整帧屏障")
+        previous_end = cutoff
         prefix = "stage_" + stage + "_"
         a, b, duration = (int(row[prefix + key]) for key in
                           ("started_epoch_ns", "finished_epoch_ns", "duration_ns"))
@@ -132,7 +139,10 @@ def validate_probe(rows, launch, plan_data):
                     and start <= int(layout["started_epoch_ns"]) <= int(layout["epoch_ns"]) <= end
                     and int(layout["finished_monotonic_ns"]) - int(layout["started_monotonic_ns"])
                     == int(layout["duration_ns"]) > 0, "布局分段未绑定到操作")
-            require(re.fullmatch(r"[1-9][0-9]*", row["frames"]), "每次操作须有一个正整数应用帧号")
+            require(re.fullmatch(r"[1-9][0-9]*", row["frames"])
+                    and re.fullmatch(r"[1-9][0-9]*(,[1-9][0-9]*)*", row["candidate_frames"])
+                    and row["candidate_frames"].split(",")[0] == row["frames"],
+                    "应用帧号无效或重绘替换了提交锚点")
     require(len({r["window_id"] for r in operations}) == 1, "操作跨越多个窗口")
     return int(gate["epoch_ns"]), operations
 
@@ -175,22 +185,85 @@ def application_frames(presentation, operations):
     frames = {row["frame_id"]: row for row in presentation}
     require(len(frames) == len(presentation), "帧重复")
     seen, identity = set(), None
-    for row, (_, mode, _, _) in zip(operations, EXPECTED):
+    for row, (_, mode, _, stage) in zip(operations, EXPECTED):
         if mode is None:
             continue
         start, end = int(row["trigger_epoch_ns"]), int(row["action_end_epoch_ns"])
-        frame_id = int(row["frames"])
-        require(frame_id not in seen and frame_id in frames, "帧身份重复或原始记录缺失")
-        seen.add(frame_id)
-        frame = frames[frame_id]
-        key = (frame["document_seq"], frame["viewport_width"], frame["viewport_height"])
-        if identity is None:
-            identity = key
-        require(frame["window_id"] == int(row["window_id"]) and key == identity
-                and frame["document_seq"] > 0 and frame["revision"] == int(row["revision"])
-                and frame["mode"] == mode and start <= frame["utc_ns"] <= end,
-                "应用帧不是对应窗口/文档/版本/模式/视口的操作后态")
+        cutoff = int(row["display_cutoff_epoch_ns"])
+        candidates = candidate_ids(row)
+        anchor = candidates[0]
+        ready = int(row[f"stage_{stage}_finished_epoch_ns"])
+        require(anchor in frames and start <= ready <= frames[anchor]["utc_ns"] <= end,
+                "提交锚点早于动作后态或晚于动作结束")
+        # 不凭版本或相邻时间猜帧。只接受应用为该操作明确标记的连续自然重绘，
+        # 不允许略过有歧义的中间帧、换文档、换窗口或借用下个操作的帧号。
+        expected = [r["frame_id"] for r in presentation
+                    if r["window_id"] == int(row["window_id"]) and r["frame_id"] >= anchor
+                    and frames[anchor]["utc_ns"] <= r["utc_ns"] < cutoff]
+        require(candidates == expected and candidates == sorted(set(candidates)), "操作候选帧有缺口、重复或乱序")
+        previous = start
+        for frame_id in candidates:
+            require(frame_id not in seen and frame_id in frames, "帧身份重复或原始记录缺失")
+            seen.add(frame_id)
+            frame = frames[frame_id]
+            key = (frame["document_seq"], frame["viewport_width"], frame["viewport_height"])
+            if identity is None:
+                identity = key
+            require(frame["window_id"] == int(row["window_id"]) and key == identity
+                    and frame["document_seq"] > 0 and frame["revision"] == int(row["revision"])
+                    and frame["mode"] == mode and previous <= frame["utc_ns"] < cutoff,
+                    "应用帧不是对应窗口/文档/版本/模式/视口的操作后态")
+            previous = frame["utc_ns"]
     return frames
+
+
+def candidate_ids(row):
+    return [int(value) for value in row["candidate_frames"].split(",")]
+
+
+def first_display(toc, tables, frames, row, buffers):
+    """只跳过与本 PID 一一绑定、原始 Metal 明示未呈现的候选，不跳过证据缺失。"""
+    pid = toc["pid"]
+    origin = toc["start_epoch_ns"]
+    cutoff = int(row["display_cutoff_epoch_ns"])
+    previous = 0
+    skipped = []
+    selected = None
+    previous_display = 0
+    for frame_id in candidate_ids(row):
+        frame = frames[frame_id]
+        submission = submission_for_frame(tables, pid, frame_id)
+        require(submission is not None, f"帧 {frame_id} 缺少同进程提交")
+        buffer = raw(submission, "cmdbuffer-id")
+        require(buffer.isdecimal() and buffer not in buffers, "缓冲身份无效或复用")
+        buffers.add(buffer)
+        assignments = [a for a in tables["assignment"]["rows"] if raw(a, "cmdbuffer-id") == buffer]
+        require(len(assignments) == 1 and raw(assignments[0], "pid") == str(pid),
+                f"帧 {frame_id} 缺少唯一同 PID assignment")
+        assignment = assignments[0]
+        commit = int(raw(assignment, "commit-time"))
+        require(previous < commit and frame["utc_ns"] - TRACE_UNCERTAINTY_NS <= origin + commit < cutoff,
+                "提交早于应用渲染、乱序或越过操作屏障")
+        previous = commit
+        if raw(assignment, "has-present") == "0":
+            require(raw(assignment, "present-surface-id") == "0"
+                    and not any(raw(r, "cmdbuffer-id") == buffer for r in tables["request"]["rows"]),
+                    "未呈现标志与 surface 或 CA 请求矛盾")
+            if selected is None:
+                skipped.append({"frame_id": frame_id, "command_buffer": buffer, "has_present": False})
+            continue
+        links = frame_links(tables, pid, toc["process_name"], frame_id)
+        require(len(links) == 1, f"帧 {frame_id} 没有唯一真实 Metal 显示区间")
+        link = links[0]
+        require(link["display_duration_trace_ns"] > 0 and link["display"], "显示器或显示时长无效")
+        display = link["display_start_trace_ns"]
+        require(display > previous_display and (selected is None or link["display"] == selected[1]["display"]),
+                "同一操作存在多义呈现、显示乱序或切换屏幕")
+        previous_display = display
+        if selected is None:
+            selected = frame, link, skipped
+    require(selected is not None, "已绑定的候选帧均未实际呈现")
+    return selected
 
 
 def link_operations(toc, tables, frames, operations):
@@ -204,25 +277,21 @@ def link_operations(toc, tables, frames, operations):
     previous_display = 0
     for index, (row, (_, mode, _, stage)) in enumerate(zip(operations, EXPECTED)):
         start, end = int(row["trigger_epoch_ns"]), int(row["action_end_epoch_ns"])
-        require(toc["start_epoch_ns"] <= start < end <= toc["end_epoch_ns"], "操作不在 trace 时间窗")
+        cutoff = int(row["display_cutoff_epoch_ns"])
+        require(toc["start_epoch_ns"] <= start < end <= cutoff <= toc["end_epoch_ns"],
+                "操作或显示屏障不在 trace 时间窗")
         item = {"op_index": index, "operation": row["op"], "trigger_epoch_ns": start,
                 "stage": stage, "stage_duration_ns": int(row[f"stage_{stage}_duration_ns"])}
         result.append(item)
         if mode is None:
             continue
-        frame_id = int(row["frames"])
-        frame = frames[frame_id]
-        links = frame_links(tables, toc["pid"], toc["process_name"], frame_id)
-        require(len(links) == 1, f"帧 {frame_id} 没有唯一真实 Metal 显示区间")
-        link = links[0]
+        frame, link, skipped = first_display(toc, tables, frames, row, buffers)
         display_ns = toc["start_epoch_ns"] + link["display_start_trace_ns"]
-        stop = int(operations[index + 1]["trigger_epoch_ns"]) if index + 1 < len(operations) else end
-        require(link["command_buffer"] not in buffers and link["display_duration_trace_ns"] > 0
-                and link["display"] and link["commit_trace_ns"] + toc["start_epoch_ns"]
-                >= frame["utc_ns"] - TRACE_UNCERTAINTY_NS, "重复命令缓冲、显示器缺失或提交早于渲染")
-        buffers.add(link["command_buffer"])
         require(max(previous_display, start + TRACE_UNCERTAINTY_NS) < display_ns
-                < stop - TRACE_UNCERTAINTY_NS, "显示帧经过时钟误差后不能唯一归属到操作")
+                < cutoff - TRACE_UNCERTAINTY_NS, "显示帧经过时钟误差后不能唯一归属到操作")
+        item.update({"submitted_frame_id": int(row["frames"]), "candidate_frames": candidate_ids(row),
+                     "not_presented": skipped, "action_end_epoch_ns": end,
+                     "display_cutoff_epoch_ns": cutoff, "display_turns": int(row["display_turns"])})
         previous_display = display_ns
         item.update({"frame": frame, "display_epoch_ns": display_ns,
                      "present_ns": display_ns - start, "uncertainty_ns": TRACE_UNCERTAINTY_NS,
@@ -279,4 +348,7 @@ def finish(directory, plan_data, kind, build_path, build, *, smoke=False):
             "raw_sha256": sha256(directory / "raw.tsv"),
             "presentation_sha256": sha256(directory / "presentation.tsv"),
             "operations": link_operations(toc, tables, frames, operations),
+            "app_rss": process_peak(receipt, pid),
+            "main_thread_stall": stall(toc, tables, int(operations[0]["trigger_epoch_ns"]),
+                                       int(operations[-1]["display_cutoff_epoch_ns"])),
             "release_matrix_complete": False, "diagnostic_only": True}
