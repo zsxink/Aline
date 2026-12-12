@@ -1322,6 +1322,12 @@ impl NativeDocumentWindow {
                     self.m6_abort_case(probe, window, cx);
                     return;
                 }
+                // 关闭末个标签会移除会话。走生产“打开”入口的建标签步骤，不能复用已关闭的会话。
+                if !self.can_change_tab() || !self.state.prepare_open_target() {
+                    probe.error("threshold-new-target-unavailable".into());
+                    self.m6_abort_case(probe, window, cx);
+                    return;
+                }
             }
             let prior = self
                 .state
