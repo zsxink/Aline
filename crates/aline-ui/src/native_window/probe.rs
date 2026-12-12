@@ -1180,7 +1180,7 @@ impl NativeDocumentWindow {
                         if let Some(run) = probe.m6.as_mut() {
                             run.open_done = true;
                             run.open_applied = false;
-                            run.open_feedback = self.state.feedback.clone();
+                            run.open_feedback = self.state.feedback;
                         }
                     }
                 },
@@ -1189,7 +1189,7 @@ impl NativeDocumentWindow {
                     if let Some(run) = probe.m6.as_mut() {
                         run.open_done = true;
                         run.open_applied = false;
-                        run.open_feedback = self.state.feedback.clone();
+                        run.open_feedback = self.state.feedback;
                         run.open_behavior = format!("request-error={error:?}");
                     }
                 }
@@ -1206,12 +1206,12 @@ impl NativeDocumentWindow {
             return;
         }
         let result = match &op {
-            M6Op::Open => unreachable!(),
-            M6Op::Input { at, text } => self.m6_edit(probe, window, cx, *at, None, text, false),
+            M6Op::Open => Err("unexpected-open-operation".to_owned()),
+            M6Op::Input { at, text } => self.m6_edit(window, cx, *at, None, text, false),
             M6Op::Replace { at, len, text } => {
-                self.m6_edit(probe, window, cx, *at, Some(*len), text, false)
+                self.m6_edit(window, cx, *at, Some(*len), text, false)
             }
-            M6Op::Stale { at, text } => self.m6_edit(probe, window, cx, *at, None, text, true),
+            M6Op::Stale { at, text } => self.m6_edit(window, cx, *at, None, text, true),
             M6Op::Commit => self.m6_commit(probe, window, cx),
             M6Op::Find { query } => self.m6_find(probe, window, cx, query),
             M6Op::Switch(mode) => self.m6_switch(probe, cx, *mode),
@@ -1309,7 +1309,7 @@ impl NativeDocumentWindow {
             return;
         };
         let applied = run.open_applied;
-        let feedback = run.open_feedback.clone();
+        let feedback = run.open_feedback;
         let prior = run.prior.clone();
         let mode = self
             .state
@@ -1318,7 +1318,7 @@ impl NativeDocumentWindow {
             .map_or(EditorMode::Visual, |document| document.core().mode());
         let mut failure = false;
         let mut behavior = if applied {
-            let feedback_name = match feedback.as_deref() {
+            let feedback_name = match feedback {
                 Some(LARGE_SOURCE_REASON_KEY) => "large-source".to_owned(),
                 Some(value) => format!("feedback={value}"),
                 None => "feedback=none".to_owned(),
@@ -1345,7 +1345,7 @@ impl NativeDocumentWindow {
                     failure = true;
                 }
                 if case.expect == M6Expect::SourceReason
-                    && feedback.as_deref() != Some(LARGE_SOURCE_REASON_KEY)
+                    && feedback != Some(LARGE_SOURCE_REASON_KEY)
                 {
                     failure = true;
                 }
@@ -1391,12 +1391,10 @@ impl NativeDocumentWindow {
         if failure {
             behavior.push_str(" behavior-mismatch");
         }
-        if applied {
-            if let Some(run) = probe.m6.as_mut() {
-                run.opened = true;
-                run.open_mode = mode;
-                run.open_behavior = behavior.clone();
-            }
+        if applied && let Some(run) = probe.m6.as_mut() {
+            run.opened = true;
+            run.open_mode = mode;
+            run.open_behavior = behavior.clone();
         }
         if let Some(active) = probe.m6.as_mut().and_then(|run| run.active.as_mut()) {
             active.behavior = behavior;
@@ -1492,7 +1490,6 @@ impl NativeDocumentWindow {
 
     fn m6_edit(
         &mut self,
-        probe: &mut ProbeState,
         window: &Window,
         cx: &mut Context<Self>,
         at: usize,
@@ -1500,7 +1497,6 @@ impl NativeDocumentWindow {
         text: &str,
         stale: bool,
     ) -> Result<(Option<&'static str>, StageTiming, String), String> {
-        let _ = probe;
         let now = self.now_millis();
         let document = self
             .state
@@ -1833,7 +1829,7 @@ impl NativeDocumentWindow {
                 .map(|document| document.core().version().revision().value())
                 .unwrap_or(0);
             if probe.m6.is_some() {
-                let feedback = self.state.feedback.clone();
+                let feedback = self.state.feedback;
                 probe.m6_on_read_finished(applied, mode, feedback);
                 cx.notify();
                 return;

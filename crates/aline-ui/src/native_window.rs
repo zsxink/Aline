@@ -5359,9 +5359,7 @@ impl NativeDocumentWindow {
 
     /// 在渲染边界记录当帧身份；未启用时不分配记录，也不修改 Metal 标签。
     fn record_presentation_frame(&mut self, window: &mut Window) -> Option<u64> {
-        let Some(evidence) = self.presentation_evidence.as_mut() else {
-            return None;
-        };
+        let evidence = self.presentation_evidence.as_mut()?;
         let document = self.state.session().and_then(ReadonlySession::document);
         let document_id = document.map(|document| document.core().document_id());
         let revision = document.map_or(0, |document| document.core().version().revision().value());
