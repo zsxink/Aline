@@ -465,6 +465,8 @@ Mermaid 护眼模式使用亮色映射；固定主题不跟随应用，主题是
 
 输入呈现另需当前输入行的文档身份、工作版本、请求和预绘制几何。回读光标之前的固定补丁，双向核对源码字节端点及输入区起止坐标。1 MiB 场景从末尾命中后先真实返回顶部，再执行首段输入，避免以屏外内存变化代替屏内反馈。
 
+**2026-12-12 源码输入对照。** `6c94b06feb8c62fe9ad58c38c98751f648279384`（Release `a08fabc79059ea0837ebedf4e1e0db15ceca3c54ce7a801a585b8f1a296acb02`）在 32 KiB 正文输入回读了预期补丁，但 `native-smoke-v18` 4 MiB 源码第 9 帧虽为正确版本和模式，却没有输入行，只有后面的第 10 帧才显示补丁。原结果拒绝，不用后帧顶替。新版把源码输入前的定位独立计时并要求输入行真实可用；对输入走原生草稿结算和行重绑，封口后的全文解析仍须完成。首个实际显示帧缺少补丁仍拒绝。
+
 **任务 3.1 离线与分批复算入口（未完成）**：`python3 scripts/m6_edit_matrix_self_test.py` 只检查合成反例和固定计划，另跑 `python3 scripts/m6_daily_pair_self_test.py` 回归单对采集。夹具根按 M1/M6 生成器命令创建，`$fixtures` 指向其中的 `m6-fixtures/scenarios.json`，`$build` 为同一干净源码经 `scripts/build_m6_release.py` 登记的锁定构建身份。以下输出均须在 `logs/validation` 下用独立目录。
 
 - `python3 scripts/m6_edit_matrix_engine.py --fixtures "$fixtures" --build "$build" --output-dir "$p/engine"`：使用本机同一 Release 目录的唯一 Rust 库做无窗口行为对照，不把它当应用二进制或原生样本。可复查 17 种输入、源码补丁/撤销与拒绝时原文档保持；无窗口不能确认实际提示、可见内容和显示时刻。

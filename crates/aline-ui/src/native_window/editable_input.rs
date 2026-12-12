@@ -2132,6 +2132,25 @@ impl NativeDocumentWindow {
         }));
     }
 
+    /// 只接受当前可见且仍能处理输入的源码行，不能用窗口之外创建的绑定代替。
+    pub(super) fn probe_source_ready(&mut self) -> bool {
+        self.input_frame
+            .clone()
+            .is_some_and(|frame| frame.source_site().is_some() && self.frame_accepts(&frame))
+    }
+
+    pub(super) fn settle_probe_source_draft(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(frame) = self.input_frame.clone() else {
+            return false;
+        };
+        self.settle_after_input(Some(&frame), true, None, window, cx);
+        self.frame_accepts(&frame) && self.source_input_site.is_some()
+    }
+
     /// 已观测到准备和采纳边界后，执行与普通输入相同的刷新、重绑和通知。
     pub(super) fn settle_probe_seal(&mut self, window: &Window, cx: &mut Context<Self>) {
         let frame = self.active_input_frame();

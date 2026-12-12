@@ -79,6 +79,8 @@ def edit_plan(family, key, name, scenario, original, scope):
         before = old.encode()
         require(content[at:at + len(before)] == before, "补丁目标不一致")
         content = content[:at] + insert.encode() * (2 if stale else 1) + content[at + len(before):]
+        if mode == "source":
+            step(f"position-source:{at}", "position-source", "source_position")
         edits[str(len(steps))] = [at, insert * (2 if stale else 1)]
         op = "replace" if old else "stale" if stale else "input"
         size = f"{len(before)}:" if old else ""
@@ -203,6 +205,6 @@ def matrix_plan(manifest):
             require(key not in profiles, "场景别名重复")
             profiles[key] = edit_plan(family, key, name, scenario, paths[name].read_bytes(),
                                       base["temperature_scope"])
-    return paths, {"schema": "aline-m6-edit-matrix/v9", "fixture_manifest_sha256": MANIFEST_SHA256,
+    return paths, {"schema": "aline-m6-edit-matrix/v10", "fixture_manifest_sha256": MANIFEST_SHA256,
                    "minimum_independent_trials": N, "profiles": profiles, "pending_native": [],
                    "release_matrix_complete": False, "diagnostic_only": True}

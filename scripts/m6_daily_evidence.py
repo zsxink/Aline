@@ -147,6 +147,9 @@ def validate_probe(rows, launch, plan_data):
         elif name == "reopen":
             require(plan_data["change_threshold"] and index == 2 and row["behavior"] == case["open_behavior"],
                     "设置更改后重开模式或提示不匹配")
+        elif name == "position-source":
+            at, _ = plan_data["edits"][str(index + 1)]
+            require(mode == "source" and row["behavior"] == f"source-position at={at}", "源码输入前定位不符")
         elif name in ("input", "replace"):
             require(row["behavior"] == f"mode={mode} revision={revision}", "输入模式不符")
         elif name == "stale-result":
@@ -449,7 +452,7 @@ def finish(directory, plan_data, kind, build_path, build, *, smoke=False):
     if "steps" in plan_data:
         for row, item in zip(operations, linked):
             if item["operation"] in ("open", "reopen", "set-threshold", "find", "input", "replace",
-                                     "stale-result", "switch-source", "switch-visual", "cross-block"):
+                                     "stale-result", "switch-source", "switch-visual", "cross-block", "position-source"):
                 item["visible"] = validate_visible(row, item["frame"], plan_data)
     return {"startup": startup, "empty_control": calibration, "temperature_scope": plan_data["temperature_scope"],
             "temperature": kind, "pid": pid, "run_id": launch["run_id"],

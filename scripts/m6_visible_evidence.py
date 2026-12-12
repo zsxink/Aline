@@ -32,7 +32,9 @@ def validate_visible(row, frame, data):
               "row_width_px": float(width), "row_height_px": float(visible), "estimated_top_px": float(estimate)}
     reason = next((key for key in MESSAGES if key in row["behavior"]), None)
     editing = row["op"] in ("input", "replace", "stale-result")
-    if editing and label != "none" and data["open_behavior"] == "applied mode=source large-source":
+    if row["op"] == "position-source":
+        require(int(inputs) == 1, "未出现唯一可编辑的源码输入行")
+    if (editing or row["op"] == "position-source") and label != "none" and data["open_behavior"] == "applied mode=source large-source":
         reason = "large-source"
     if reason:
         require(label not in ("none", "missing"), "缺少真实原因文案子项")

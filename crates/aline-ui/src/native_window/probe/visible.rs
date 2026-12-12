@@ -25,6 +25,7 @@ impl ProbeState {
                     | M6Op::Reopen
                     | M6Op::SetThreshold
                     | M6Op::Find { .. }
+                    | M6Op::PositionSource { .. }
                     | M6Op::Input { .. }
                     | M6Op::Replace { .. }
                     | M6Op::Stale { .. }

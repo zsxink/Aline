@@ -66,7 +66,9 @@ class MatrixTests(unittest.TestCase):
                 self.assertEqual(sum(j[:2] == (key, temp) for j in jobs), 20 if profile["performance"] else 1)
         self.assertIn("replace:124:6:新文", profiles["unicode"]["cases"]["cold"])
         self.assertIn("stale:20:X", profiles["long-visual"]["cases"]["hot"])
-        self.assertEqual(profiles["equal4"]["steps"][2:4], [
+        self.assertIn("position-source:12;input:12:X;commit", profiles["equal4"]["cases"]["cold"])
+        self.assertEqual(profiles["equal4"]["steps"][2:5], [
+            ["position-source", "source", 0, "source_position"],
             ["input", "source", 0, "text_processing"], ["commit", None, 1, "block_commit"]])
         for size in (1, 4):
             eq, above = (profiles[f"{suffix}{size}"] for suffix in ("equal", "plus"))

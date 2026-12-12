@@ -133,6 +133,7 @@ enum M6Op {
     Open,
     SetThreshold,
     Reopen,
+    PositionSource { at: usize },
     Input { at: usize, text: String },
     Replace { at: usize, len: usize, text: String },
     Commit,
@@ -152,6 +153,7 @@ impl M6Op {
             Self::Open => "open",
             Self::SetThreshold => "set-threshold",
             Self::Reopen => "reopen",
+            Self::PositionSource { .. } => "position-source",
             Self::Input { .. } => "input",
             Self::Replace { .. } => "replace",
             Self::Commit => "commit",
@@ -373,6 +375,9 @@ fn parse_ops(text: &str) -> Result<Vec<M6Op>, String> {
             "open" if rest.is_empty() => M6Op::Open,
             "set-threshold" if rest.is_empty() => M6Op::SetThreshold,
             "reopen" if rest.is_empty() => M6Op::Reopen,
+            "position-source" => M6Op::PositionSource {
+                at: parse_usize(Some(rest), "源码定位")?,
+            },
             "commit" if rest.is_empty() => M6Op::Commit,
             "cross-block" => M6Op::CrossBlock {
                 at: parse_usize(Some(rest), "跨块目标")?,
@@ -1396,6 +1401,7 @@ impl NativeDocumentWindow {
                 }
                 Err(reason) => Err(reason),
             },
+            M6Op::PositionSource { at } => self.m6_position_source(*at),
             M6Op::Input { at, text } => self.m6_edit(window, cx, *at, None, text, false),
             M6Op::Replace { at, len, text } => {
                 self.m6_edit(window, cx, *at, Some(*len), text, false)
@@ -1470,7 +1476,16 @@ impl NativeDocumentWindow {
                     .is_some_and(|active| active.op == M6Op::UndoAll);
                 if let Some(active) = probe.m6.as_mut().and_then(|run| run.active.as_mut()) {
                     active.behavior = behavior;
-                    active.awaiting_parse = true;
+                    // 原生源码输入保留局部草稿，后台全文解析归下一个显式封口，不属于输入。
+                    active.awaiting_parse = !(matches!(active.op, M6Op::Input { .. })
+                        && self
+                            .state
+                            .session()
+                            .and_then(|s| s.document())
+                            .is_some_and(|d| {
+                                d.core().mode() == EditorMode::Source
+                                    && d.core().open_block_draft().is_some()
+                            }));
                 }
                 if no_frame {
                     if let Some(run) = probe.m6.as_mut() {
@@ -1738,6 +1753,44 @@ impl NativeDocumentWindow {
         probe.next_case();
     }
 
+    /// 独立定位实际的源码输入行。等该行呈现后才触发输入，保留两步各自的时钟。
+    fn m6_position_source(
+        &mut self,
+        at: usize,
+    ) -> Result<(Option<&'static str>, StageTiming, String), String> {
+        let timer = StageTimer::start();
+        let doc = self
+            .state
+            .session_mut()
+            .and_then(|s| s.document_mut())
+            .ok_or("source-no-document")?;
+        if !doc.is_parse_current()
+            || doc.core().mode() != EditorMode::Source
+            || doc.core().open_block_draft().is_some()
+        {
+            return Err("source-position-not-ready".into());
+        }
+        let id = doc.input_identity().map_err(|e| format!("{e:?}"))?;
+        let offset = doc
+            .parsed()
+            .snapshot()
+            .src_offset(at)
+            .map_err(|e| format!("{e:?}"))?;
+        let selection = SrcSelection::new(offset.clone(), offset).map_err(|e| format!("{e:?}"))?;
+        doc.navigate(&id, &selection)
+            .map_err(|e| format!("{e:?}"))?;
+        self.reader
+            .as_ref()
+            .ok_or("source-no-reader")?
+            .scroll_to_source(doc, at)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok((
+            Some("source_position"),
+            timer.finish(),
+            format!("source-position at={at}"),
+        ))
+    }
+
     fn m6_edit(
         &mut self,
         window: &Window,
@@ -1748,6 +1801,14 @@ impl NativeDocumentWindow {
         stale: bool,
     ) -> Result<(Option<&'static str>, StageTiming, String), String> {
         let now = self.now_millis();
+        let source = self
+            .state
+            .session()
+            .and_then(|s| s.document())
+            .is_some_and(|d| d.core().mode() == EditorMode::Source);
+        if source && (replace_len.is_some() || stale || !self.probe_source_ready()) {
+            return Err("source-no-active-input-frame".into());
+        }
         let document = self
             .state
             .session_mut()
@@ -1777,10 +1838,10 @@ impl NativeDocumentWindow {
             document
                 .open_visual_at(&identity, &selection)
                 .map_err(|error| format!("{error:?}"))?;
-        } else {
-            document
-                .navigate(&identity, &selection)
-                .map_err(|error| format!("{error:?}"))?;
+        } else if document.core().current_selection().anchor() != at
+            || document.core().current_selection().head() != at
+        {
+            return Err("source-active-selection-not-at-trigger".into());
         }
         let identity = document
             .input_identity()
@@ -1856,7 +1917,15 @@ impl NativeDocumentWindow {
                 revision
             )
         };
-        self.refresh_after_edit(window, cx);
+        if source {
+            if document.core().open_block_draft().is_none()
+                || !self.settle_probe_source_draft(window, cx)
+            {
+                return Err("source-draft-rebind-failed".into());
+            }
+        } else {
+            self.refresh_after_edit(window, cx);
+        }
         Ok((Some("text_processing"), timing, behavior))
     }
 
