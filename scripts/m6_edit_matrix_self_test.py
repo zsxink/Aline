@@ -12,7 +12,7 @@ from evidence_paths import write_json
 from generate_m1_fixtures import generate
 from generate_m6_v05_fixtures import scenarios
 from m1_trace_metrics import parse_tsv
-from m6_daily_evidence import validate_probe
+from m6_daily_evidence import validate_probe, verify_published_settings
 from m6_async_seal import STAGES, FIND_STAGES, FIND_METHOD, validate_seal, validate_segments
 import m6_daily_pair_self_test as daily
 from m6_edit_matrix import restore
@@ -54,6 +54,7 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual((len(self.paths), len(profiles), len(set(jobs))), (17, 19, 366))
         self.assertEqual(self.plan["pending_native"], [])
         self.assertEqual(len(schedule(self.plan, "smoke")), 7)
+        self.assertEqual(schedule(self.plan, "threshold"), schedule(self.plan, "boundary")[2:4])
         scouts = [job for scope in ("smoke", "boundary", "structure", "temperatures")
                   for job in schedule(self.plan, scope)]
         self.assertEqual(len(scouts), len(set(scouts)))
@@ -72,7 +73,20 @@ class MatrixTests(unittest.TestCase):
             self.assertEqual(above["expect"], "SourceReason")
             for offset, data in enumerate((eq, above)):
                 self.assertEqual(self.paths[data["sample"]].stat().st_size, data["threshold_bytes"] + offset)
-                self.assertEqual("large_document_source_threshold_bytes" in data["settings"], size == 1)
+                self.assertNotIn("large_document_source_threshold_bytes", data["settings"])
+                self.assertEqual(data["change_threshold"], size == 1)
+                if size == 1:
+                    self.assertIn("open;set-threshold;reopen;undo-all", data["cases"]["cold"])
+                    self.assertEqual([s[1] for s in data["steps"]], ["visual", "visual", "source" if offset else "visual"])
+
+    def test_threshold_persistence_is_not_the_seed_or_an_unrelated_key(self):
+        seed = "[general]\nautosave = false\n"
+        published = seed + "[editor]\nlarge_document_source_threshold_bytes = 1048576\n"
+        verify_published_settings(published)
+        for invalid in (seed, published.replace("1048576", "4194304"), published + "[editor]\n",
+                        published.replace("[editor]", "[other]"), published + "other = true\n"):
+            with self.assertRaises(ValueError):
+                verify_published_settings(invalid)
 
     def test_rejection_uses_new_process_and_different_known_document(self):
         from m6_daily_evidence import materialize

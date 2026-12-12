@@ -17,6 +17,8 @@ def schedule(plan, scope):
     profiles = plan["profiles"]
     if scope == "smoke":
         return [(key, kind, 1) for key, kind in SMOKE]
+    if scope == "threshold":
+        return [(key, "cold", 1) for key in ("equal1", "plus1")]
     if scope == "boundary":
         return [(key, "cold", 1) for key in ("invalid", "budget", "equal1", "plus1", "chinese5")]
     if scope == "structure":

@@ -11,6 +11,7 @@ mod async_find;
 mod async_seal;
 mod display_barrier;
 mod rejection;
+mod threshold;
 
 use rejection::{CandidateFailure, PriorDocument};
 
@@ -129,6 +130,8 @@ enum Suite {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum M6Op {
     Open,
+    SetThreshold,
+    Reopen,
     Input { at: usize, text: String },
     Replace { at: usize, len: usize, text: String },
     Commit,
@@ -146,6 +149,8 @@ impl M6Op {
     fn name(&self) -> &'static str {
         match self {
             Self::Open => "open",
+            Self::SetThreshold => "set-threshold",
+            Self::Reopen => "reopen",
             Self::Input { .. } => "input",
             Self::Replace { .. } => "replace",
             Self::Commit => "commit",
@@ -181,6 +186,7 @@ enum M6Phase {
     WaitingOpen,
     WaitingCommit,
     WaitingFind,
+    WaitingSettings,
     Ready,
     WaitingFrame,
     WaitingParse,
@@ -210,6 +216,7 @@ struct M6Run {
     phase: M6Phase,
     calibration: Option<EmptyCalibration>,
     pending_find: Option<PendingFind>,
+    pending_settings: Option<threshold::PendingSettings>,
     index: usize,
     active: Option<M6Active>,
     opened: bool,
@@ -319,6 +326,15 @@ fn parse_spec(text: &str) -> Result<Vec<ProbeCase>, String> {
             if ops.iter().skip(1).any(|op| *op == M6Op::Open) {
                 return Err(format!("spec 第 {} 行 M6 操作只能打开一次", number + 1));
             }
+            if ops
+                .iter()
+                .any(|op| matches!(op, M6Op::Reopen | M6Op::SetThreshold))
+                && !(matches!(fields[1], "m6-equal1" | "m6-plus1")
+                    && fields[2] == "cold"
+                    && ops == [M6Op::Open, M6Op::SetThreshold, M6Op::Reopen, M6Op::UndoAll])
+            {
+                return Err("更改阈值只允许固定的独立重开对照".to_owned());
+            }
             (ops, expect)
         } else {
             (Vec::new(), M6Expect::Any)
@@ -353,6 +369,8 @@ fn parse_ops(text: &str) -> Result<Vec<M6Op>, String> {
             .map_or((token, ""), |(kind, rest)| (kind, rest));
         let op = match kind {
             "open" if rest.is_empty() => M6Op::Open,
+            "set-threshold" if rest.is_empty() => M6Op::SetThreshold,
+            "reopen" if rest.is_empty() => M6Op::Reopen,
             "commit" if rest.is_empty() => M6Op::Commit,
             "cross-block" => M6Op::CrossBlock {
                 at: parse_usize(Some(rest), "跨块目标")?,
@@ -667,6 +685,7 @@ impl ProbeState {
             phase: M6Phase::Start,
             calibration: None,
             pending_find: None,
+            pending_settings: None,
             index: 0,
             active: None,
             opened: false,
@@ -1139,6 +1158,10 @@ impl NativeDocumentWindow {
                 self.m6_execute_next(probe, &case, window, cx);
                 false
             }
+            M6Phase::WaitingSettings => {
+                self.m6_poll_settings(probe, &case, window, cx);
+                false
+            }
             M6Phase::WaitingFind => {
                 self.m6_poll_find(probe, &case, window, cx);
                 false
@@ -1291,7 +1314,15 @@ impl NativeDocumentWindow {
             failure: false,
             deadline: Instant::now() + Duration::from_secs(if op == M6Op::Open { 90 } else { 20 }),
         };
-        if op == M6Op::Open {
+        if matches!(op, M6Op::Open | M6Op::Reopen) {
+            if op == M6Op::Reopen {
+                self.close_document(&CloseDocument, window, cx);
+                if self.state.has_active_document() || self.state.active_tab().is_some() {
+                    probe.error("threshold-close-not-applied".into());
+                    self.m6_abort_case(probe, window, cx);
+                    return;
+                }
+            }
             let prior = self
                 .state
                 .session()
@@ -1341,7 +1372,18 @@ impl NativeDocumentWindow {
             return;
         }
         let result = match &op {
-            M6Op::Open => Err("unexpected-open-operation".to_owned()),
+            M6Op::Open | M6Op::Reopen => Err("unexpected-open-operation".to_owned()),
+            M6Op::SetThreshold => match self.m6_start_settings(window, cx) {
+                Ok(settings) => {
+                    if let Some(run) = probe.m6.as_mut() {
+                        run.pending_settings = Some(settings);
+                        run.active = Some(active);
+                        run.phase = M6Phase::WaitingSettings;
+                    }
+                    return;
+                }
+                Err(reason) => Err(reason),
+            },
             M6Op::Input { at, text } => self.m6_edit(window, cx, *at, None, text, false),
             M6Op::Replace { at, len, text } => {
                 self.m6_edit(window, cx, *at, Some(*len), text, false)
@@ -1481,7 +1523,12 @@ impl NativeDocumentWindow {
         } else {
             "rejected".to_owned()
         };
-        match case.expected_outcome {
+        let expected = if run.index == 0 && case.ops.contains(&M6Op::Reopen) {
+            M6Expect::Visual
+        } else {
+            case.expected_outcome
+        };
+        match expected {
             M6Expect::Visual => {
                 if !applied || mode != EditorMode::Visual {
                     failure = true;

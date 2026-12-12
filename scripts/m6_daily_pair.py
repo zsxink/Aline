@@ -144,7 +144,13 @@ def collect(fixture, data, kind, directory, tools, build_path, build, smoke, *, 
         env.update({f"ALINE_M1_PROBE_{key}": str(value) for key, value in values.items()})
         env["ALINE_M6_PRESENTATION_EVIDENCE_DIR"] = str(directory)
         env["ALINE_M6_PROBE_CALIBRATE"] = "empty-window"
+        if data.get("change_threshold"):
+            env["ALINE_M6_ISOLATED_SETTINGS"] = str(settings)
         launch_probe(app, env, directory, launch, tools, smoke, until=until)
+        if data.get("change_threshold"):
+            require(not settings.is_symlink() and settings.is_file() and settings.stat().st_size < 65536,
+                    "独立设置文件缺失或不安全")
+            (directory / "published-settings.toml").write_bytes(settings.read_bytes())
     if not smoke:
         export_trace(directory / "record.trace", directory / "trace")
 

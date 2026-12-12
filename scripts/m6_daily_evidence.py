@@ -137,7 +137,15 @@ def validate_probe(rows, launch, plan_data):
         require(start <= a <= b <= end and duration > 0
                 and abs(b - a - duration) <= TRACE_UNCERTAINTY_NS, "原始计时分段越界或时长不符")
         if name == "open":
-            require(row["behavior"] == case["open_behavior"], "打开模式不符")
+            expected_open = "applied mode=visual feedback=none" if plan_data.get("change_threshold") else case["open_behavior"]
+            require(row["behavior"] == expected_open, "打开模式不符")
+        elif name == "set-threshold":
+            require(plan_data["change_threshold"] and not plan_data["performance"] and index == 1
+                    and row["behavior"] == "settings-published old=4194304 new=1048576 current=visual unchanged",
+                    "设置更改未通过发布或错误改变了当前文档")
+        elif name == "reopen":
+            require(plan_data["change_threshold"] and index == 2 and row["behavior"] == case["open_behavior"],
+                    "设置更改后重开模式或提示不匹配")
         elif name in ("input", "replace"):
             require(row["behavior"] == f"mode={mode} revision={revision}", "输入模式不符")
         elif name == "stale-result":
@@ -251,7 +259,11 @@ def application_frames(presentation, operations, steps=EXPECTED):
             seen.add(frame_id)
             frame = frames[frame_id]
             key = (frame["document_seq"], frame["viewport_width"], frame["viewport_height"])
-            if identity is None:
+            if row["op"] == "reopen" and frame_id == anchor:
+                require(identity is not None and key == (identity[0] + 1, *identity[1:]),
+                        "重开没有产生同窗同视口的新文档")
+                identity = key
+            elif identity is None:
                 identity = key
             require(frame["window_id"] == int(row["window_id"]) and key == identity
                     and frame["document_seq"] > 0 and frame["revision"] == int(row["revision"])
@@ -354,6 +366,25 @@ def link_operations(toc, tables, frames, operations, control_buffer, steps=EXPEC
     return result
 
 
+def verify_published_settings(text):
+    # 不依赖 tomllib；只允许隔离启动值及唯一的编辑器阈值，拒绝重复或额外项。
+    fields, section = {}, None
+    for line in map(str.strip, text.splitlines()):
+        if not line:
+            continue
+        if line in ("[general]", "[editor]"):
+            require(line not in fields, "设置表重复")
+            section = line
+            fields[section] = {}
+        else:
+            key, eq, value = map(str.strip, line.partition("="))
+            require(section and eq and key not in fields[section], "设置记录无所属表或键重复")
+            fields[section][key] = value
+    require(fields == {"[general]": {"autosave": "false"},
+                       "[editor]": {"large_document_source_threshold_bytes": "1048576"}},
+            "磁盘设置与提交值不符")
+
+
 def finish(directory, plan_data, kind, build_path, build, *, smoke=False):
     """只接受启动器已写出的独立运行身份；重算规格、内存补丁、操作、显示帧。"""
     launch = json_object(evidence_file(directory, "launch.json"))
@@ -365,6 +396,8 @@ def finish(directory, plan_data, kind, build_path, build, *, smoke=False):
     if "settings" in plan_data:
         require(launch["settings_sha256"] == hashlib.sha256(plan_data["settings"].encode()).hexdigest(),
                 "独立配置与阈值不符")
+    if plan_data.get("change_threshold"):
+        verify_published_settings(evidence_file(directory, "published-settings.toml").read_text())
     specification = evidence_file(directory, "spec.txt")
     require(specification.read_bytes() == materialize(plan_data, kind, directory).encode()
             and sha256(specification) == launch["spec_sha256"], "规格或预热序列不符")

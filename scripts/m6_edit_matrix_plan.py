@@ -90,7 +90,15 @@ def edit_plan(family, key, name, scenario, original, scope):
             step("commit", "commit", "block_commit", False)
         final = 2
 
-    step("open", "open", "queue_wait")
+    change_threshold = family in {"equal1", "plus1"}
+    if change_threshold:
+        mode = "visual"
+        step("open", "open", "queue_wait")
+        step("set-threshold", "set-threshold", "settings_apply")
+        mode = initial
+        step("reopen", "reopen", "queue_wait")
+    else:
+        step("open", "open", "queue_wait")
     if family in ("daily32", "daily128", "unicode"):
         if family == "unicode":
             anchor = "ALINE_EDIT_TARGET：".encode()
@@ -138,14 +146,12 @@ def edit_plan(family, key, name, scenario, original, scope):
              + f"measured|{condition}|{t}|1|fixture.md|perf|{ops}|{expected}\n"
              for t in scenario["temperature"]}
     settings = "[general]\nautosave = false\n"
-    if family in {"equal1", "plus1"}:
-        settings += f"[editor]\nlarge_document_source_threshold_bytes = {threshold}\n"
     return {"sample": name, "scenario": scenario["id"], "condition": condition, "seal_method": METHOD, "find_method": FIND_METHOD,
             "fixture_sha256": hashlib.sha256(original).hexdigest(),
             "expected_edit_sha256": hashlib.sha256(content).hexdigest(),
             "temperature_scope": scope, "cases": cases, "steps": steps, "hits": hits,
             "scroll_surfaces": {"visual": LIMITS.get(name, "content"), "source": "content"},
-            "threshold_bytes": threshold, "settings": settings, "final_revision": final,
+            "threshold_bytes": threshold, "settings": settings, "change_threshold": change_threshold, "final_revision": final,
             "open_mode": initial.title(), "final_mode": mode.title(),
             "expect": "SourceReason" if source else "Visual",
             "open_behavior": "applied mode=source large-source" if source
@@ -194,6 +200,6 @@ def matrix_plan(manifest):
             require(key not in profiles, "场景别名重复")
             profiles[key] = edit_plan(family, key, name, scenario, paths[name].read_bytes(),
                                       base["temperature_scope"])
-    return paths, {"schema": "aline-m6-edit-matrix/v6", "fixture_manifest_sha256": MANIFEST_SHA256,
+    return paths, {"schema": "aline-m6-edit-matrix/v7", "fixture_manifest_sha256": MANIFEST_SHA256,
                    "minimum_independent_trials": N, "profiles": profiles, "pending_native": [],
                    "release_matrix_complete": False, "diagnostic_only": True}
