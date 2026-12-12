@@ -16,21 +16,44 @@ const FRAME_TURNS: u8 = 6;
 /// 每个操作各自持有回调计数；操作退出即使上轮有未消费回调也无法推进下一轮。
 pub(super) struct DisplayBarrier {
     pub(super) action_end_epoch_ns: u128,
-    turns: Rc<Cell<u8>>,
+    turns: Option<Rc<Cell<u8>>>,
 }
 
 impl DisplayBarrier {
     pub(super) fn start(window: &Window, action_end_epoch_ns: u128) -> Self {
-        let turns = Rc::new(Cell::new(0));
-        request_turn(window, Rc::downgrade(&turns));
-        Self {
+        let mut barrier = Self {
             action_end_epoch_ns,
-            turns,
+            turns: None,
+        };
+        barrier.poll(window);
+        barrier
+    }
+
+    /// 旧回调只持有弱引用；新候选出现时立即作废上一代计数，不移动动作结束点。
+    pub(super) fn on_redraw(&mut self) {
+        self.turns = None;
+    }
+
+    /// 在重绘返回事件循环后，再为同一个操作申请完整一轮独立的刷新机会。
+    pub(super) fn poll(&mut self, window: &Window) -> bool {
+        if let Some(token) = self.arm() {
+            request_turn(window, token);
         }
+        self.ready()
+    }
+
+    fn arm(&mut self) -> Option<Weak<Cell<u8>>> {
+        if self.turns.is_some() {
+            return None;
+        }
+        let turns = Rc::new(Cell::new(0));
+        let token = Rc::downgrade(&turns);
+        self.turns = Some(turns);
+        Some(token)
     }
 
     pub(super) fn turns(&self) -> u8 {
-        self.turns.get()
+        self.turns.as_ref().map_or(0, |turns| turns.get())
     }
 
     pub(super) fn ready(&self) -> bool {
@@ -119,12 +142,13 @@ mod tests {
     }
 
     #[test]
-    fn display_barrier_requires_distinct_turns_and_isolates_expired_callbacks() {
-        let barrier = DisplayBarrier {
+    fn display_barrier_requires_distinct_turns_and_isolates_expired_callbacks() -> Result<(), String>
+    {
+        let mut barrier = DisplayBarrier {
             action_end_epoch_ns: 42,
-            turns: Rc::new(Cell::new(0)),
+            turns: None,
         };
-        let token = Rc::downgrade(&barrier.turns);
+        let token = barrier.arm().ok_or("first generation")?;
         for _ in 1..FRAME_TURNS {
             assert!(!barrier.ready());
             assert!(advance(&token));
@@ -135,9 +159,40 @@ mod tests {
         drop(barrier);
         let next = DisplayBarrier {
             action_end_epoch_ns: 43,
-            turns: Rc::new(Cell::new(0)),
+            turns: None,
         };
         assert!(!advance(&token));
         assert_eq!(next.turns(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn redraw_discards_pending_or_finished_turns_without_moving_action_end() -> Result<(), String> {
+        let mut barrier = DisplayBarrier {
+            action_end_epoch_ns: 92_249_000,
+            turns: None,
+        };
+        for completed in [FRAME_TURNS - 1, FRAME_TURNS] {
+            let prior = barrier.arm().ok_or("original fence")?;
+            for _ in 0..completed {
+                advance(&prior);
+            }
+            assert_eq!(barrier.ready(), completed == FRAME_TURNS);
+            barrier.on_redraw();
+            assert!(!barrier.ready());
+            let current = barrier.arm().ok_or("redraw fence")?;
+            assert!(barrier.arm().is_none());
+            assert!(!advance(&prior));
+            assert_eq!(barrier.turns(), 0);
+            for _ in 1..FRAME_TURNS {
+                assert!(advance(&current));
+                assert!(!barrier.ready());
+            }
+            assert!(!advance(&current));
+            assert!(barrier.ready());
+            assert_eq!(barrier.action_end_epoch_ns, 92_249_000);
+            barrier.on_redraw();
+        }
+        Ok(())
     }
 }

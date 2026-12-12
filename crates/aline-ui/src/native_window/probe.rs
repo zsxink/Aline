@@ -537,6 +537,9 @@ impl ProbeState {
             && let Some(frame) = presentation_frame
         {
             active.candidates.push(frame);
+            if let Some(barrier) = active.barrier.as_mut() {
+                barrier.on_redraw();
+            }
         }
         if self.frame_started.is_none() || self.frame_done || self.frame_scheduled {
             return None;
@@ -1162,10 +1165,10 @@ impl NativeDocumentWindow {
             M6Phase::WaitingDisplay => {
                 let ready = probe
                     .m6
-                    .as_ref()
-                    .and_then(|run| run.active.as_ref())
-                    .and_then(|active| active.barrier.as_ref())
-                    .is_some_and(DisplayBarrier::ready);
+                    .as_mut()
+                    .and_then(|run| run.active.as_mut())
+                    .and_then(|active| active.barrier.as_mut())
+                    .is_some_and(|barrier| barrier.poll(window));
                 if ready {
                     self.m6_finish_active(probe, &case, window, cx, None);
                 } else {
