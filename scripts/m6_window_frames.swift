@@ -18,7 +18,7 @@ import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 private let frameInterval: Int32 = 8
-private let maxSavedFrames = 16
+private let maxSavedFrames = 64
 private let minImageIntervalNs: UInt64 = 400_000_000
 
 private struct ProbeError: Error, CustomStringConvertible {
@@ -335,6 +335,7 @@ private final class ProcessEventTap: @unchecked Sendable {
         defer { ended.signal() }
         let mask: CGEventMask = (1 << CGEventType.leftMouseDown.rawValue)
             | (1 << CGEventType.leftMouseUp.rawValue) | (1 << CGEventType.scrollWheel.rawValue)
+            | (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
         let callback: CGEventTapCallBack = { _, type, event, context in
             if let context {
                 let tap = Unmanaged<ProcessEventTap>.fromOpaque(context).takeUnretainedValue()
@@ -363,7 +364,7 @@ private final class ProcessEventTap: @unchecked Sendable {
         let observed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         lock.withLock {
             switch type {
-            case .leftMouseDown, .leftMouseUp, .scrollWheel:
+            case .leftMouseDown, .leftMouseUp, .scrollWheel, .keyDown, .keyUp:
                 guard events.count < 512 else { failed = true; return }
                 events.append(["event_type": UInt64(type.rawValue), "timestamp_ns": event.timestamp,
                                "observed_uptime_ns": observed])

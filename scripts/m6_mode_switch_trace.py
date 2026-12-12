@@ -31,6 +31,8 @@ PRESENTATION_FIELDS = (
     "frame_id", "elapsed_ns", "utc_ns", "document_seq", "revision", "mode",
     "viewport_width", "viewport_height", "window_id",
 )
+CAPTURE_SECONDS = 12
+TRACE_SECONDS = 12
 
 
 def uptime():
@@ -60,7 +62,7 @@ def wait_for_activation(tool, process, output):
         time.sleep(0.15)
 
 
-def capture(build_receipt, fixture, x, y, output, via_cua, display_backed):
+def capture(build_receipt, fixture, x, y, output, via_cua, display_backed, operation="switch-scroll"):
     build_receipt = require_validation_path(build_receipt)
     fixture = require_validation_path(fixture)
     build = json.loads(build_receipt.read_text())
@@ -100,7 +102,7 @@ def capture(build_receipt, fixture, x, y, output, via_cua, display_backed):
                     "fixture_sha256": sha256(document), "fixture_file": document.name,
                 })
                 wait_for_activation(display, process, output)
-                run_capture(process.pid, driver, title, x, y, output, via_cua, display_backed)
+                run_capture(process.pid, driver, title, x, y, output, via_cua, display_backed, operation)
             finally:
                 if process.poll() is None:
                     process.terminate()
@@ -141,7 +143,7 @@ def cua_target(pid, title, session, output):
     return target
 
 
-def observed_capture(command, target, x, y, output):
+def observed_capture(command, target, x, y, output, operation):
     with (output / "capture.stdout").open("wb") as stdout, (output / "capture.stderr").open("wb") as stderr:
         probe = subprocess.Popen(command, stdout=stdout, stderr=stderr)
         try:
@@ -154,28 +156,49 @@ def observed_capture(command, target, x, y, output):
                 raise ValueError("SCK 未开始采集已声明 CUA 窗口")
             time.sleep(float(os.environ.get("ALINE_M6_CUA_PRE_DELAY_MS", "250")) / 1000)
             sx, sy = round(x * 1366 / 960), round(y * 956 / 672)
-            operation = {**target, "steps": [
-                {"click": {"x": sx, "y": sy}},
-                {"scroll": {"x": 840, "y": 550, "direction": "down", "amount": 2}},
-            ], "delay_ms": int(os.environ.get("ALINE_M6_CUA_STEP_DELAY_MS", "450")),
+            if operation == "input":
+                # 已知可复现的输入序列：点击首段落打开块，前台键入大写 X 形成
+                # 组合草稿，点击源码让窗口提交草稿并切到源码，再切回可视化；
+                # --xy 为首段落点击点，模式按钮沿用已标定的 960×672 坐标。
+                source_x, source_y = round(224 * 1366 / 960), round(53 * 956 / 672)
+                visual_x, visual_y = round(162 * 1366 / 960), round(53 * 956 / 672)
+                steps = [
+                    {"click": {"x": sx, "y": sy}},
+                    {"type_text": {"text": "X", "delivery_mode": "foreground"}},
+                    {"click": {"x": source_x, "y": source_y}},
+                    {"click": {"x": visual_x, "y": visual_y}},
+                ]
+            elif operation == "switch-source":
+                steps = [{"click": {"x": sx, "y": sy}}]
+            elif operation == "scroll":
+                steps = [{"scroll": {"x": 840, "y": 550, "direction": "down", "amount": 2}}]
+            else:
+                steps = [
+                    {"click": {"x": sx, "y": sy}},
+                    {"scroll": {"x": 840, "y": 550, "direction": "down", "amount": 2}},
+                ]
+            operation_payload = {**target, "steps": steps,
+                "delay_ms": int(os.environ.get("ALINE_M6_CUA_STEP_DELAY_MS", "450")),
                 "observe": {"query": "源码|可视化", "max_elements": 10}}
-            write_json(output / "cua-actions.command.json", operation)
+            write_json(output / "cua-actions.command.json", operation_payload)
             start = uptime()
-            cua_call("run_steps", operation, output, "cua-actions")
+            cua_call("run_steps", operation_payload, output, "cua-actions")
             write_json(output / "cua-client-window.json", {"begin_ns": start, "end_ns": uptime()})
-            return probe.wait(8)
+            return probe.wait(CAPTURE_SECONDS + 8)
         finally:
             if probe.poll() is None:
                 probe.terminate()
                 probe.wait(3)
 
 
-def run_capture(pid, driver, title, x, y, output, via_cua, display_backed):
+def run_capture(pid, driver, title, x, y, output, via_cua, display_backed, operation):
     session = f"aline-m6-{output.name}"
     target = cua_target(pid, title, session, output) if via_cua else None
+    if operation == "input" and target is None:
+        raise ValueError("输入重放只支持已登记的 CUA 目标窗口")
     trace = output / "trace.trace"
     recording = output / "trace.recording.json"
-    args = (pid, trace, 12, recording, output / "trace.done.json",
+    args = (pid, trace, TRACE_SECONDS, recording, output / "trace.done.json",
             output / "trace.stdout", output / "trace.stderr")
     before = calibrate()
     trace_thread = threading.Thread(target=record, args=args)
@@ -191,10 +214,13 @@ def run_capture(pid, driver, title, x, y, output, via_cua, display_backed):
             command = [*base, "0", title, "2", str(output / "frames"), "--switch-source", str(x), str(y)]
         else:
             scope = "--observe-display" if display_backed else "--observe-pid"
-            command = [*base, str(target["window_id"]), title, "6", str(output / "frames"), scope]
+            command = [*base, str(target["window_id"]), title, str(CAPTURE_SECONDS),
+                       str(output / "frames"), scope]
         write_json(output / "capture.command.json", {
             "argv": command, "tool_sha256": sha256(driver),
             "source_sha256": sha256(ROOT / "scripts/m6_window_frames.swift"),
+            "cua_pre_delay_ms": int(os.environ.get("ALINE_M6_CUA_PRE_DELAY_MS", "250")),
+            "cua_step_delay_ms": int(os.environ.get("ALINE_M6_CUA_STEP_DELAY_MS", "450")),
         })
         if target is None:
             capture_result = subprocess.run(command, capture_output=True, timeout=7, check=False)
@@ -202,7 +228,7 @@ def run_capture(pid, driver, title, x, y, output, via_cua, display_backed):
             write_text(output / "capture.stderr", capture_result.stderr.decode(errors="replace"))
             result_code = capture_result.returncode
         else:
-            result_code = observed_capture(command, target, x, y, output)
+            result_code = observed_capture(command, target, x, y, output, operation)
         write_json(output / "capture.exit.json", {"exit_code": result_code})
     finally:
         trace_thread.join(22)
@@ -387,6 +413,53 @@ def event_window(output, read, frames, name):
         command = read("cua-actions.command.json")
         events = observation["events"]
         kinds = [event["event_type"] for event in events]
+        if name == "input":
+            steps = command["steps"]
+            expected_tools = [["click"], ["type_text"], ["click"], ["click"]]
+            if (len(steps) != len(expected_tools)
+                    or [list(step) for step in steps] != expected_tools
+                    or steps[1]["type_text"].get("text") != "X"
+                    or steps[1]["type_text"].get("delivery_mode") != "foreground"
+                    or command["pid"] != frames["pid"]
+                    or command["window_id"] != frames["window_id"]):
+                raise ValueError("输入操作步骤不是已登记的首段输入与模式切换序列")
+            key_positions = [index for index, kind in enumerate(kinds) if kind in (10, 11)]
+            if (len(key_positions) != 2 or key_positions[1] != key_positions[0] + 1
+                    or kinds[key_positions[0]] != 10 or kinds[key_positions[1]] != 11):
+                raise ValueError(f"目标进程未收到预期文本按键事件序列：{kinds}")
+            click_kinds = kinds[:key_positions[0]] + kinds[key_positions[1] + 1:]
+            if (len(click_kinds) != 14
+                    or any(click_kinds[index:index + 2] != [1, 2]
+                           for index in range(0, len(click_kinds), 2))):
+                raise ValueError(f"目标进程的输入序列含非预期事件：{kinds}")
+            times = [event["observed_uptime_ns"] for event in events]
+            if (any(not frames["capture_ready_ns"] <= when <= frames["capture_stopped_ns"]
+                    or not client["begin_ns"] <= when <= client["end_ns"] for when in times)
+                    or any(a >= b for a, b in zip(times, times[1:]))):
+                raise ValueError("目标事件时钟乱序或落在已登记驱动区间外")
+            return times[key_positions[0]], frames["capture_stopped_ns"], events, "cua-pid-event-tap"
+        if name == "scroll" and len(command["steps"]) == 1:
+            if (list(command["steps"][0]) != ["scroll"] or command["pid"] != frames["pid"]
+                    or command["window_id"] != frames["window_id"]
+                    or not kinds or any(kind != 22 for kind in kinds)):
+                raise ValueError(f"目标进程未收到预期滚轮事件序列：{kinds}")
+            times = [event["observed_uptime_ns"] for event in events]
+            if (any(not frames["capture_ready_ns"] <= when <= frames["capture_stopped_ns"]
+                    or not client["begin_ns"] <= when <= client["end_ns"] for when in times)
+                    or any(a >= b for a, b in zip(times, times[1:]))):
+                raise ValueError("目标事件时钟乱序或落在已登记驱动区间外")
+            return times[0], frames["capture_stopped_ns"], events, "cua-pid-event-tap"
+        if name == "switch-source" and len(command["steps"]) == 1:
+            if (list(command["steps"][0]) != ["click"] or command["pid"] != frames["pid"]
+                    or command["window_id"] != frames["window_id"]
+                    or kinds not in ([1, 2], [1, 2, 1, 2])):
+                raise ValueError(f"目标进程未收到预期点击事件序列：{kinds}")
+            times = [event["observed_uptime_ns"] for event in events]
+            if (any(not frames["capture_ready_ns"] <= when <= frames["capture_stopped_ns"]
+                    or not client["begin_ns"] <= when <= client["end_ns"] for when in times)
+                    or any(a >= b for a, b in zip(times, times[1:]))):
+                raise ValueError("目标事件时钟乱序或落在已登记驱动区间外")
+            return times[0], frames["capture_stopped_ns"], events, "cua-pid-event-tap"
         wheel = kinds.index(22) if 22 in kinds else len(kinds)
         pairs = kinds[:wheel]
         if ([list(step) for step in command["steps"]] != [["click"], ["scroll"]]
@@ -448,6 +521,8 @@ def select_operation_frame(presentation, tables, pid, process_name, bracket, ope
         raise ValueError("应用帧记录的模式与已登记操作不一致")
     if app_frame["document_seq"] < 1:
         raise ValueError("应用帧记录缺少文档身份")
+    if operation == "input" and app_frame["revision"] < 1:
+        raise ValueError("输入操作的应用帧未记录文档修订变化")
     return app_frame, candidates
 
 
@@ -465,10 +540,10 @@ def match(output, baseline, result, name):
     pid = launch["pid"]
     if any(item["pid"] != pid for item in (finish, frames, clocks, trace_done, toc)):
         raise ValueError("原始记录 PID 不一致")
-    if launch["fixture_sha256"] != finish["fixture_sha256_after"] or sha256(
-        evidence_file(output, launch["fixture_file"])
-    ) != launch["fixture_sha256"]:
-        raise ValueError("模式切换前后夹具字节不一致")
+    fixture_changed = launch["fixture_sha256"] != finish["fixture_sha256_after"]
+    if (fixture_changed != (name == "input")
+            or sha256(evidence_file(output, launch["fixture_file"])) != finish["fixture_sha256_after"]):
+        raise ValueError("夹具字节变化与已登记操作不一致")
     if launch["build"]["binary"]["sha256"] != finish["build_sha256_after"]:
         raise ValueError("候选构建指纹改变")
     if (frames["failures"] or frames["clock"] != "CLOCK_UPTIME_RAW" or read("capture.exit.json")["exit_code"]
@@ -629,6 +704,121 @@ def self_test():
             return
         raise AssertionError("缺少文档身份的应用帧被接受")
 
+    def selection_requires_input_revision():
+        try:
+            select_operation_frame(
+                presentation_rows("visual", document_seq=1), tables(), 4242, "aline",
+                (880_000, 1_200_000), "input")
+        except ValueError:
+            return
+        raise AssertionError("输入操作未校验文档版本")
+
+    def event_window_input_accept():
+        root = Path(tempfile.mkdtemp(prefix="aline-m6-input-event-test-"))
+        (root / "frames").mkdir()
+        steps = [
+            {"click": {"x": 600, "y": 346}},
+            {"type_text": {"text": "X", "delivery_mode": "foreground"}},
+            {"click": {"x": 319, "y": 75}},
+            {"click": {"x": 230, "y": 75}},
+        ]
+        kinds = [1, 2, 1, 2, 1, 2, 10, 11] + [1, 2] * 4
+        times = [1_000_000 + index * 1_000 for index in range(len(kinds))]
+        write_json(root / "frames/events.json", {
+            "schema": "aline-m6-pid-event-observation/v1", "failed": False,
+            "pid": 4242, "window_id": 9, "clock": "CLOCK_UPTIME_RAW",
+            "events": [{"event_type": kind, "observed_uptime_ns": when}
+                       for kind, when in zip(kinds, times)],
+        })
+        write_json(root / "cua-client-window.json", {"begin_ns": 900_000, "end_ns": 1_100_000})
+        write_json(root / "cua-actions.command.json",
+                   {"pid": 4242, "window_id": 9, "steps": steps})
+        frames = {"pid": 4242, "window_id": 9, "capture_ready_ns": 800_000,
+                  "capture_stopped_ns": 1_200_000}
+        trigger, end, events, delivery = event_window(
+            root, lambda path: json.loads((root / path).read_text()), frames, "input")
+        assert trigger == times[6] and end == 1_200_000 and len(events) == len(kinds)
+        assert delivery == "cua-pid-event-tap"
+
+    def event_window_input_rejects_wrong_steps():
+        root = Path(tempfile.mkdtemp(prefix="aline-m6-input-event-test-"))
+        (root / "frames").mkdir()
+        kinds = [1, 2, 1, 2, 1, 2, 10, 11] + [1, 2] * 4
+        times = [1_000_000 + index * 1_000 for index in range(len(kinds))]
+        write_json(root / "frames/events.json", {
+            "schema": "aline-m6-pid-event-observation/v1", "failed": False,
+            "pid": 4242, "window_id": 9, "clock": "CLOCK_UPTIME_RAW",
+            "events": [{"event_type": kind, "observed_uptime_ns": when}
+                       for kind, when in zip(kinds, times)],
+        })
+        write_json(root / "cua-client-window.json", {"begin_ns": 900_000, "end_ns": 1_100_000})
+        write_json(root / "cua-actions.command.json",
+                   {"pid": 4242, "window_id": 9, "steps": [{"click": {"x": 1, "y": 2}}]})
+        frames = {"pid": 4242, "window_id": 9, "capture_ready_ns": 800_000,
+                  "capture_stopped_ns": 1_200_000}
+        try:
+            event_window(root, lambda path: json.loads((root / path).read_text()), frames, "input")
+        except ValueError:
+            return
+        raise AssertionError("输入操作混入非按键步骤被接受")
+
+    def event_window_input_rejects_extra_click():
+        root = Path(tempfile.mkdtemp(prefix="aline-m6-input-event-test-"))
+        (root / "frames").mkdir()
+        steps = [
+            {"click": {"x": 600, "y": 346}},
+            {"type_text": {"text": "X", "delivery_mode": "foreground"}},
+            {"click": {"x": 319, "y": 75}},
+            {"click": {"x": 230, "y": 75}},
+        ]
+        kinds = [1, 2, 1, 2, 1, 2, 10, 11] + [1, 2] * 5
+        times = [1_000_000 + index * 1_000 for index in range(len(kinds))]
+        write_json(root / "frames/events.json", {
+            "schema": "aline-m6-pid-event-observation/v1", "failed": False,
+            "pid": 4242, "window_id": 9, "clock": "CLOCK_UPTIME_RAW",
+            "events": [{"event_type": kind, "observed_uptime_ns": when}
+                       for kind, when in zip(kinds, times)],
+        })
+        write_json(root / "cua-client-window.json", {"begin_ns": 900_000, "end_ns": 1_100_000})
+        write_json(root / "cua-actions.command.json",
+                   {"pid": 4242, "window_id": 9, "steps": steps})
+        frames = {"pid": 4242, "window_id": 9, "capture_ready_ns": 800_000,
+                  "capture_stopped_ns": 1_200_000}
+        try:
+            event_window(root, lambda path: json.loads((root / path).read_text()), frames, "input")
+        except ValueError:
+            return
+        raise AssertionError("输入操作多出未登记点击被接受")
+
+    def event_window_single_operation(operation, steps, kinds):
+        root = Path(tempfile.mkdtemp(prefix="aline-m6-single-event-test-"))
+        (root / "frames").mkdir()
+        times = [1_000_000 + index * 1_000 for index in range(len(kinds))]
+        write_json(root / "frames/events.json", {
+            "schema": "aline-m6-pid-event-observation/v1", "failed": False,
+            "pid": 4242, "window_id": 9, "clock": "CLOCK_UPTIME_RAW",
+            "events": [{"event_type": kind, "observed_uptime_ns": when}
+                       for kind, when in zip(kinds, times)],
+        })
+        write_json(root / "cua-client-window.json", {"begin_ns": 900_000, "end_ns": 1_100_000})
+        write_json(root / "cua-actions.command.json",
+                   {"pid": 4242, "window_id": 9, "steps": steps})
+        frames = {"pid": 4242, "window_id": 9, "capture_ready_ns": 800_000,
+                  "capture_stopped_ns": 1_200_000}
+        trigger, end, events, delivery = event_window(
+            root, lambda path: json.loads((root / path).read_text()), frames, operation)
+        assert trigger == times[0] and end == 1_200_000 and len(events) == len(kinds)
+        assert delivery == "cua-pid-event-tap"
+
+    def event_window_scroll_only_accept():
+        event_window_single_operation(
+            "scroll", [{"scroll": {"x": 840, "y": 550, "direction": "down", "amount": 2}}],
+            [22, 22, 22])
+
+    def event_window_switch_only_accept():
+        event_window_single_operation(
+            "switch-source", [{"click": {"x": 319, "y": 75}}], [1, 2])
+
     def presentation_file(lines):
         root = Path(tempfile.mkdtemp(prefix="aline-m6-presentation-test-"))
         path = root / "presentation.tsv"
@@ -759,6 +949,12 @@ def self_test():
                 lambda: selection_rejects_mode("scroll", "source"))
     record_case("显示区间外应用帧不得归属", "reject", selection_rejects_outside_bracket)
     record_case("无文档身份应用帧必须拒绝", "reject", selection_rejects_missing_document)
+    record_case("输入操作必须校验文档版本", "reject", selection_requires_input_revision)
+    record_case("输入按键序列可建立触发区间", "accept", event_window_input_accept)
+    record_case("输入操作混入非按键步骤必须拒绝", "reject", event_window_input_rejects_wrong_steps)
+    record_case("输入操作多出未登记点击必须拒绝", "reject", event_window_input_rejects_extra_click)
+    record_case("纯滚轮操作可建立触发区间", "accept", event_window_scroll_only_accept)
+    record_case("纯切换点击可建立触发区间", "accept", event_window_switch_only_accept)
 
     failed = [case for case in cases if not case["passed"]]
     print("m6-mode-switch-trace self-test: %d/%d 通过" % (len(cases) - len(failed), len(cases)))
@@ -776,11 +972,13 @@ def main():
     collect.add_argument("--xy", type=float, nargs=2, required=True)
     collect.add_argument("--via-cua", action="store_true")
     collect.add_argument("--display-backed", action="store_true")
+    collect.add_argument("--operation", choices=("switch-source", "scroll", "input", "switch-scroll"), default="switch-source")
+    collect.add_argument("--output-dir", type=Path)
     align = subcommands.add_parser("match")
     align.add_argument("output", type=Path)
     align.add_argument("--before-content", required=True)
     align.add_argument("--after-content", required=True)
-    align.add_argument("--operation", choices=("switch-source", "scroll"), default="switch-source")
+    align.add_argument("--operation", choices=("switch-source", "scroll", "input"), default="switch-source")
     subcommands.add_parser("self-test")
     args = parser.parse_args()
     try:
@@ -789,9 +987,10 @@ def main():
                 raise ValueError("窗口帧采集仅支持 macOS")
             if args.display_backed and not args.via_cua:
                 raise ValueError("显示器流只支持 --via-cua 的指定窗口操作")
-            output = output_directory("m6-v05-native")
+            output = output_directory("m6-v05-native", args.output_dir)
             print(output.relative_to(ROOT), flush=True)
-            capture(args.build, args.fixture, *args.xy, output, args.via_cua, args.display_backed)
+            capture(args.build, args.fixture, *args.xy, output, args.via_cua, args.display_backed,
+                    args.operation)
         elif args.command == "self-test":
             return self_test()
         else:
