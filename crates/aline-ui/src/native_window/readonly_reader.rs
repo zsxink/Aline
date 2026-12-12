@@ -826,6 +826,10 @@ pub(super) struct ReaderSurface {
     hint_width: Rc<Cell<Option<f32>>>,
 }
 impl ReaderSurface {
+    pub(super) fn resource_frame(&self, frame: super::resource_evidence::Frame) {
+        self.images.borrow_mut().trace = Some(frame);
+    }
+
     pub(super) fn new(
         document: &ReadonlyDocument,
         generation: u64,

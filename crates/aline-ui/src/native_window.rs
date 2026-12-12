@@ -35,6 +35,7 @@ mod readonly_reader;
 mod recovery_panel;
 mod recovery_runtime;
 mod recovery_slot;
+mod resource_evidence;
 pub(super) mod settings_store;
 mod shell;
 mod tab_bar;
@@ -5380,6 +5381,12 @@ impl NativeDocumentWindow {
             f32::from(viewport.width),
             f32::from(viewport.height),
         );
+        if let Some(trace) = evidence.resource_frame(frame_id) {
+            self.asset_preview.trace = Some(trace.clone());
+            if let Some(reader) = &self.reader {
+                reader.resource_frame(trace);
+            }
+        }
         window.set_diagnostic_frame_id(frame_id);
         Some(frame_id)
     }
@@ -5390,6 +5397,9 @@ impl NativeDocumentWindow {
         let Some(evidence) = self.presentation_evidence.as_mut() else {
             return;
         };
+        if let Err(error) = evidence.finish_resources() {
+            eprintln!("m6-resource-evidence: {error}");
+        }
         while let Some(batch) = evidence.take_pending() {
             if batch.write().is_err() {
                 eprintln!("m6-presentation-evidence final write failed");
@@ -5822,7 +5832,9 @@ impl NativeDocumentWindow {
                     let format = image.format();
                     let animated = image.frames() > 1;
                     let task = cx
-                        .update(|_, app| spawn_decode(image.into_bytes(), format, animated, app))
+                        .update(|_, app| {
+                            spawn_decode(image.into_bytes(), format, animated, None, app)
+                        })
                         .ok()
                         .flatten();
                     match (task, size) {

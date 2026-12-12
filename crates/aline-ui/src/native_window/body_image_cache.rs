@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use gpui::{App, Image, ImageCacheError, ImageFormat, RenderImage, Task, Window};
 
+use super::resource_evidence::{Adoption, Frame, Ticket};
 use crate::body_image::{BodyImage, resolve_body_image, resolve_local_image};
 use crate::media::{ImageDimensions, MediaBudget, MediaFormat};
 
@@ -39,6 +40,7 @@ pub(super) fn spawn_decode(
     bytes: Vec<u8>,
     format: MediaFormat,
     animated: bool,
+    trace: Option<Ticket>,
     cx: &mut App,
 ) -> Option<Task<Result<Arc<RenderImage>, ImageCacheError>>> {
     if format == MediaFormat::Webp && animated {
@@ -47,14 +49,26 @@ pub(super) fn spawn_decode(
     }
     let renderer = cx.svg_renderer();
     let image = Image::from_bytes(image_format(format), bytes);
-    Some(
-        cx.background_executor()
-            .spawn(async move { image.to_image_data(renderer).map_err(Into::into) }),
-    )
+    Some(cx.background_executor().spawn(async move {
+        if let Some(t) = &trace {
+            t.mark("decode-start");
+        }
+        let result = image.to_image_data(renderer).map_err(Into::into);
+        if let Some(t) = &trace {
+            t.mark(if result.is_ok() {
+                "decode-ok"
+            } else {
+                "decode-failed"
+            });
+        }
+        result
+    }))
 }
 
 /// 按目标字符串缓存入口结果；`None` 表示该目标不可渲染。
 pub(super) struct BodyImageCache {
+    pub(super) trace: Option<Frame>,
+    traces: HashMap<String, Ticket>,
     budget: Option<MediaBudget>,
     directory: PathBuf,
     pending: HashMap<String, Task<()>>,
@@ -66,6 +80,8 @@ pub(super) struct BodyImageCache {
 impl BodyImageCache {
     pub(super) fn new(budget: Option<MediaBudget>) -> Self {
         Self {
+            trace: None,
+            traces: HashMap::new(),
             budget,
             directory: PathBuf::new(),
             pending: HashMap::new(),
@@ -87,6 +103,16 @@ impl BodyImageCache {
         let mut state = cache.borrow_mut();
         let budget = state.budget?;
         state.set_directory(document_dir);
+        if let Some(frame) = &state.trace
+            && let Some(ticket) = state.traces.get(destination)
+        {
+            let stage = match state.entries.get(destination) {
+                Some(Some(_)) => "ready",
+                Some(None) => "fallback",
+                None => "pending",
+            };
+            frame.show(ticket, stage);
+        }
         if let Some(entry) = state.entries.get(destination) {
             return entry.clone();
         }
@@ -96,15 +122,31 @@ impl BodyImageCache {
         let directory = document_dir.to_owned();
         let destination = destination.to_owned();
         let target = destination.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { read_target(&target, &directory, temporary.as_deref(), budget) });
+        let ticket = state.trace.as_ref().map(|frame| frame.request("image"));
+        if let Some(t) = &ticket {
+            state.traces.insert(destination.clone(), t.clone());
+        }
+        let mut adoption = Adoption(ticket.clone());
+        let work = cx.background_executor().spawn(async move {
+            if let Some(t) = &ticket {
+                t.mark("read-start");
+            }
+            let result = read_target(&target, &directory, temporary.as_deref(), budget);
+            if let Some(t) = &ticket {
+                t.mark(if result.is_some() {
+                    "read-ok"
+                } else {
+                    "read-failed"
+                });
+            }
+            result
+        });
         let weak = Rc::downgrade(cache);
         let task = window.spawn(cx, {
             let destination = destination.clone();
             async move |cx| {
                 let image = match work.await {
-                    Some(image) => decode_target(image, cx).await,
+                    Some(image) => decode_target(image, adoption.0.clone(), cx).await,
                     None => None,
                 };
                 let Some(cache) = weak.upgrade() else {
@@ -115,7 +157,9 @@ impl BodyImageCache {
                     let Some(_settled) = state.pending.remove(&destination) else {
                         return;
                     };
+                    let stage = if image.is_some() { "adopt" } else { "diagnose" };
                     state.insert(destination, image.map(Rc::new));
+                    adoption.finish(stage);
                     window.refresh();
                 });
             }
@@ -126,6 +170,7 @@ impl BodyImageCache {
 
     fn set_directory(&mut self, directory: &Path) {
         if self.directory != directory {
+            self.traces.clear();
             self.pending.clear();
             self.entries.clear();
             self.order.clear();
@@ -148,6 +193,7 @@ impl BodyImageCache {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
+            self.traces.remove(&oldest);
             if let Some(Some(image)) = self.entries.remove(&oldest) {
                 self.resident_bytes -= image.cost;
             }
@@ -160,13 +206,17 @@ impl BodyImageCache {
 
 async fn decode_target(
     image: BodyImage,
+    trace: Option<Ticket>,
     cx: &mut gpui::AsyncWindowContext,
 ) -> Option<RenderableImage> {
     let dimensions = image.dimensions();
     let format = image.format();
     let animated = image.frames() > 1;
+    if let Some(t) = &trace {
+        t.mark("decode-queue");
+    }
     let work = cx
-        .update(|_, app| spawn_decode(image.into_bytes(), format, animated, app))
+        .update(|_, app| spawn_decode(image.into_bytes(), format, animated, trace, app))
         .ok()
         .flatten()?;
     let image = work.await.ok()?;

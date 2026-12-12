@@ -110,7 +110,7 @@ def launch_probe(app, env, directory, launch, tools, smoke, *, until=None):
             _kill_process_group(trace)
 
 
-def collect(fixture, data, kind, directory, tools, build_path, build, smoke, *, until=None, resources=None):
+def collect(fixture, data, kind, directory, tools, build_path, build, smoke, *, until=None, resources=None, resource_events=False):
     directory.mkdir()
     (directory / "memory").mkdir()
     (directory / "fixture.md").write_bytes(fixture)
@@ -150,6 +150,9 @@ def collect(fixture, data, kind, directory, tools, build_path, build, smoke, *, 
         env.update({f"ALINE_M1_PROBE_{key}": str(value) for key, value in values.items()})
         env["ALINE_M6_PRESENTATION_EVIDENCE_DIR"] = str(directory)
         env["ALINE_M6_PROBE_CALIBRATE"] = "empty-window"
+        if resource_events:
+            env["ALINE_M6_RESOURCE_EVENTS"] = "1"
+            launch["resource_events"] = True
         if data.get("change_threshold"):
             env["ALINE_M6_ISOLATED_SETTINGS"] = str(settings)
         launch_probe(app, env, directory, launch, tools, smoke, until=until)
