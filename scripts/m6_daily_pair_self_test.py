@@ -212,6 +212,15 @@ class DailyTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.replay()
 
+    def test_cold_no_present_contradicted_by_ca_must_not_skip_to_redraw(self):
+        # 旧实测有 has-present=0 / surface=0，但同一命令缓冲仍有 CA 请求。
+        # 即使后续重绘自身完全可验证，也不能跳过证据矛盾取更好看的结果。
+        self.cold_redraw()
+        self.write_table("request", [{"cmdbuffer-id": 100, "surface-id": 113, "process": "aline (42)",
+                                     "thread": "pid: 42", "timestamp": 55 * MS}] + self.tables["request"])
+        with self.assertRaisesRegex(ValueError, "CA 请求矛盾"):
+            self.replay()
+
     def test_reject_stale_or_borrowed_redraw(self):
         self.cold_redraw()
         for file, old, new in [
