@@ -12,8 +12,9 @@
 对应「发布测量」两个场景，关联 R-11-01、K-07、S-14-03/C-07、执行规范 §2～6。
 
 - [x] 2.1 复用既有采集与汇总边界，接通锁定 Release 的构建、样本、运行及操作身份，完成纯记录/汇总检查后再接实窗采集。为实际新增或修改的检查提供可重算正例及最小反例，覆盖错误构建或样本指纹、时钟逆序、缺采样/指标、重复操作、替代值充数和路径逃逸。逐条验证诊断与退出码，记录自动检查盲区和复现命令。
-- [ ] 2.2 在原生 macOS 窗口验证采集链，先跑 `cargo build -p aline --release --locked` 并登记二进制身份，再按 design §2 重放已知首屏、输入、切换及滚动。逐样本匹配版本、操作和真实帧，核对最长主线程忙碌、应用/worker 峰值及应计入的队列。按 V-01 顺序在各发布平台探测等价取证能力，缺少可用的原生边界时登记阻塞和替代观测的实际边界。
-  - 2026-12-12 采集链分项进展：`m6-macos-drawable-presentation` 已用同一 Release 完成首屏基线、可视化→源码切换及滚动的内容帧/Metal 提交/CA 请求/显示区间唯一归属（frame 6/8，`evidence_linked=true`，证据根 `logs/validation/m6-macos-drawable-presentation/task-4.3/`）；输入重放、首屏时延、最长主线程忙碌、应用/worker 峰值与队列归属仍未采集，Windows/Linux/Intel 未探测，2.2 保持未完成。
+- [x] 2.2 在原生 macOS 窗口验证采集链，先跑 `cargo build -p aline --release --locked` 并登记二进制身份，再按 design §2 重放已知首屏、输入、切换及滚动。逐样本匹配版本、操作和真实帧，核对最长主线程忙碌、应用/worker 峰值及应计入的队列。按 V-01 顺序在各发布平台探测等价取证能力，缺少可用的原生边界时登记阻塞和替代观测的实际边界。
+  - 2026-12-12 完成（仅 macOS arm64 范围）：锁定 Release `724d54c480778ccfc489aa1b4174e8a06699f96d53aebbcc2cacb16d419e32eb`（commit `7d952ef5`，lockfile `83d3579f`，登记 manifest `ba6955`，rustc 1.98.1）已重放首屏冷样本、可视化→源码切换、滚动和输入提交；三项操作均完成版本/操作/真实帧唯一归属，`evidence_linked=true`（应用帧 8/44/15，revision 0/0/1），首屏队列、最长主线程忙碌及应用/worker 峰值均已核对，明细见证据根 `logs/validation/m6-v05-performance-release-gate/task-2.2/run-20261212-154052/task-2.2-summary.md`（单样本诊断，不作 V-05 预算或发布结论）。
+  - `c0-hot-00` 因 M1 探针 warmup 关闭唯一窗口后 `request_open()` 返回 `ClosedWindow` 而无效；`first-screen/matrix-summary.json` 的 `passed=false` 即来自该失败 hot 尝试，冷样本本身有效。hot 路径修复及冷/热矩阵留 Task 3.1。Intel Mac、Windows 10、Linux 按用户限定未探测，已在 `platform-capability.json` 登记 `not-probed`、原因及缺失的等价边界；2.2 仅在 macOS 范围完成，V-05 整项仍未通过。
 - [ ] 2.3 对照同构建的常规入口和采集运行，核对采集开销、测量不确定度与文档行为。用 M1 现有只读采集器及 `python3 scripts/run_m1_readonly.py --suite performance --output-dir <evidence>/m1-readonly --require-matrix` 验证适用对照，记录它能采到的阶段与 M6 必需指标差距。若修改 Rust 或现有自动守卫，按开发流程用 `python3 scripts/check_workspace.py --output-dir <evidence>/workspace` 复验适用守卫、八成员实际 lint 继承和 Cargo fmt/clippy/test，记录结果及未覆盖平台。
 
 ## 3. 采集当前 Aline 基线及资源回归
