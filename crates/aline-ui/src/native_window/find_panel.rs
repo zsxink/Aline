@@ -13,7 +13,8 @@ use std::{rc::Rc, sync::Arc};
 mod host;
 use super::text_field::{ChromeColors, TextField, TextFieldEvent};
 #[cfg(test)]
-pub(super) use host::{replace_all_for_test, reveal_in_source};
+pub(super) use host::replace_all_for_test;
+pub(super) use host::reveal_in_source;
 
 use crate::{CurrentSnapshot, DocumentId, WorkingVersion};
 
@@ -230,6 +231,12 @@ impl SearchState {
             ordinal,
             range: hit.range().clone(),
         })
+    }
+
+    pub(super) fn match_count(&self) -> usize {
+        self.results
+            .as_ref()
+            .map_or(0, |results| results.matches().len())
     }
 
     pub(super) fn accept_target(&mut self, target: &FindTarget) -> bool {
