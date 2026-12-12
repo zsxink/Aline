@@ -47,7 +47,11 @@ def spec(kind, condition):
 def materialize(plan_data, kind, directory):
     path = (directory / "fixture.md").relative_to(ROOT).as_posix()
     require(not any(c in path for c in "|\n\r\t"), "规格路径含分隔符")
-    return plan_data["cases"][kind].replace("|fixture.md|", f"|{path}|")
+    spec = plan_data["cases"][kind].replace("|fixture.md|", f"|{path}|")
+    if "prior_sha256" in plan_data:
+        prior = (directory / "prior.md").relative_to(ROOT).as_posix()
+        spec = spec.replace("|prior.md|", f"|{prior}|")
+    return spec
 
 
 def plan(manifest_path, condition):
@@ -359,6 +363,12 @@ def finish(directory, plan_data, kind, build_path, build, *, smoke=False):
     require(sha256(evidence_file(directory, "fixture.md")) == plan_data["fixture_sha256"]
             and sha256(evidence_file(directory, "memory/measured.final.bin"))
             == plan_data["expected_edit_sha256"], "盘上夹具或提交后的内存补丁不符")
+    reject_keep = plan_data.get("expect") == "RejectKeep"
+    require(reject_keep == ("prior_sha256" in plan_data) == ("prior_sha256" in launch), "拒绝对照身份不符")
+    if reject_keep:
+        require(not plan_data["performance"] and launch["fixture_sha256"] != plan_data["prior_sha256"]
+                and sha256(evidence_file(directory, "prior.md")) == plan_data["prior_sha256"]
+                == launch["prior_sha256"] == plan_data["expected_edit_sha256"], "拒绝前后基准文档不符")
     activation = json_object(evidence_file(directory, "window-activation.json"))
     _require_activation(activation)
     require(activation["pid"] == pid and activation["layer0_windows"] == 1, "非目标 PID 单窗口")
@@ -382,7 +392,7 @@ def finish(directory, plan_data, kind, build_path, build, *, smoke=False):
     presentation = load_presentation(evidence_file(directory, "presentation.tsv"))
     steps = plan_data.get("steps", EXPECTED)
     frames = application_frames(presentation, operations, steps)
-    empty = check_empty_control(control, launch, gate, operations, presentation)
+    empty = check_empty_control(control, launch, gate, operations, presentation, reject_keep=reject_keep)
     startup = startup_receipt(launch, gate)
     if smoke:
         return {"diagnostic_only": True, "release_matrix_complete": False, "trace_collected": False,

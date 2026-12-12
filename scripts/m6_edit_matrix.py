@@ -149,7 +149,7 @@ def main():
     for flag in ("--fixtures", "--output-dir"):
         parser.add_argument(flag, type=Path, required=True)
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--scope", choices=("smoke", "matrix"), default="smoke")
+    parser.add_argument("--scope", choices=("smoke", "boundary", "structure", "temperatures", "matrix"), default="smoke")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--max-launches", type=int)
     parser.add_argument("--seconds", type=int)

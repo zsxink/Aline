@@ -147,14 +147,35 @@ def edit_plan(family, key, name, scenario, original, scope):
             "performance": family not in BEHAVIOR}
 
 
+def rejection_plan(family, name, scenario, prior, original, scope):
+    # 先显示另一个已知文档，再用正常打开链请求错误输入；第一步不进入性能统计。
+    reason = {"budget": "mapping-budget feedback=open_error.internal",
+              "invalid": "invalid-utf8 feedback=open_error.decode"}[family]
+    require(scenario["temperature"] == ["cold"], "拒绝对照必须是新进程、未打开过目标文档")
+    condition = "m6-" + family
+    case = (f"prior|{condition}|cold|0|prior.md|warmup|open|visual\n"
+            f"measured|{condition}|cold|1|fixture.md|perf|open|reject-keep\n")
+    return {"sample": name, "scenario": scenario["id"], "condition": condition,
+            "fixture_sha256": hashlib.sha256(original).hexdigest(),
+            "prior_sha256": hashlib.sha256(prior).hexdigest(),
+            "expected_edit_sha256": hashlib.sha256(prior).hexdigest(),
+            "temperature_scope": {**scope, "setup": "known-32KiB-prior-visual-document"},
+            "cases": {"cold": case}, "steps": [["open", "visual", 0, "queue_wait"]],
+            "hits": {}, "threshold_bytes": 4 * 1024 * 1024,
+            "settings": "[general]\nautosave = false\n",
+            "final_revision": 0, "open_mode": "Visual", "final_mode": "Visual",
+            "expect": "RejectKeep", "open_behavior": f"rejected {reason} prior-intact",
+            "performance": False}
+
+
 def matrix_plan(manifest):
     paths, cases = fixtures(manifest)
-    _, base = daily_plan(manifest, "32KiB")
-    profiles, missing = {}, []
+    prior, base = daily_plan(manifest, "32KiB")
+    profiles = {}
     for family, name, scenario in cases:
         if family in {"invalid", "budget"}:
-            missing.append({"sample": name, "scenario": scenario["id"],
-                            "reason": "engine-only; native prior-document rejection verification pending"})
+            profiles[family] = rejection_plan(family, name, scenario, prior, paths[name].read_bytes(),
+                                               base["temperature_scope"])
             continue
         keys = [family]
         if family == "signature":
@@ -167,6 +188,6 @@ def matrix_plan(manifest):
             require(key not in profiles, "场景别名重复")
             profiles[key] = edit_plan(family, key, name, scenario, paths[name].read_bytes(),
                                       base["temperature_scope"])
-    return paths, {"schema": "aline-m6-edit-matrix/v2", "fixture_manifest_sha256": MANIFEST_SHA256,
-                   "minimum_independent_trials": N, "profiles": profiles, "pending_native": missing,
+    return paths, {"schema": "aline-m6-edit-matrix/v3", "fixture_manifest_sha256": MANIFEST_SHA256,
+                   "minimum_independent_trials": N, "profiles": profiles, "pending_native": [],
                    "release_matrix_complete": False, "diagnostic_only": True}

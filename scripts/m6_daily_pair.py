@@ -123,6 +123,12 @@ def collect(fixture, data, kind, directory, tools, build_path, build, smoke, *, 
     launch = {"temperature": kind, "run_id": run_id, "binary_sha256": digest,
               "spec_sha256": sha256(spec_path), "fixture_sha256": data["fixture_sha256"],
               "build_sha256": sha256(build_path)}
+    if "prior_sha256" in data:
+        from sample_m1_performance import fixed_utf8
+        prior = directory / "prior.md"
+        prior.write_bytes(fixed_utf8(b"## Section\n\nalpha beta gamma delta epsilon.\n\n", 32 * 1024))
+        launch["prior_sha256"] = sha256(prior)
+        require(launch["prior_sha256"] == data["prior_sha256"], "拒绝用例基准文档与清单不符")
     env = {key: value for key, value in os.environ.items() if not key.startswith("ALINE_")}
     # macOS 默认 TMPDIR 很长，可能超过 InstancePaths 的 100 字节套接字上限。
     with tempfile.TemporaryDirectory(prefix="aline-v05-", dir="/tmp") as home:

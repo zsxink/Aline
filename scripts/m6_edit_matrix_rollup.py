@@ -16,6 +16,14 @@ def schedule(plan, scope):
     profiles = plan["profiles"]
     if scope == "smoke":
         return [(key, kind, 1) for key, kind in SMOKE]
+    if scope == "boundary":
+        return [(key, "cold", 1) for key in ("invalid", "budget", "equal1", "plus1", "chinese5")]
+    if scope == "structure":
+        return [(key, "cold", 1) for key in profiles
+                if key.startswith(("structure-", "valid-magic-")) and (key, "cold") not in SMOKE]
+    if scope == "temperatures":
+        return [(key, temp, 1) for key, profile in profiles.items() if "hot" in profile["cases"]
+                for temp in profile["cases"] if (key, temp) not in SMOKE]
     require(scope == "matrix", "未知采集范围")
     return [(key, kind, trial) for trial in range(1, N + 1)
             for key, profile in profiles.items() if trial == 1 or profile["performance"]

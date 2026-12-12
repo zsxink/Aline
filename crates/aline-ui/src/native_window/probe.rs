@@ -9,6 +9,9 @@
 
 mod async_seal;
 mod display_barrier;
+mod rejection;
+
+use rejection::{CandidateFailure, PriorDocument};
 
 use std::fs;
 use std::io::{self, Write};
@@ -164,6 +167,7 @@ enum M6Expect {
     SourceReason,
     OpenOrReject,
     RejectOpen,
+    RejectKeep,
     Any,
 }
 
@@ -177,14 +181,6 @@ enum M6Phase {
     WaitingFrame,
     WaitingParse,
     WaitingDisplay,
-}
-
-/// 打开前已存在文档的只读身份，用于拒绝打开时证明旧文档未被替换。
-#[derive(Clone)]
-struct PriorDocument {
-    revision: u64,
-    bytes: usize,
-    path: PathBuf,
 }
 
 struct M6Active {
@@ -215,6 +211,7 @@ struct M6Run {
     open_done: bool,
     open_applied: bool,
     open_feedback: Option<&'static str>,
+    candidate_failure: Option<CandidateFailure>,
     open_behavior: String,
     open_mode: EditorMode,
     prior: Option<PriorDocument>,
@@ -412,6 +409,7 @@ fn parse_expect(text: &str) -> Result<M6Expect, String> {
         "source-reason" => Ok(M6Expect::SourceReason),
         "open-or-reject" => Ok(M6Expect::OpenOrReject),
         "reject-open" => Ok(M6Expect::RejectOpen),
+        "reject-keep" => Ok(M6Expect::RejectKeep),
         other => Err(format!("期望未知: {other}")),
     }
 }
@@ -666,6 +664,7 @@ impl ProbeState {
             open_done: false,
             open_applied: false,
             open_feedback: None,
+            candidate_failure: None,
             open_behavior: String::new(),
             open_mode: EditorMode::Visual,
             prior: None,
@@ -700,6 +699,13 @@ impl ProbeState {
         }
     }
 
+    /// 限定到当前请求的候选错误；不能由本地化提示倒推具体的解析失败。
+    pub(super) fn observe_candidate_error(&mut self, error: Option<&crate::OpenError>) {
+        if let Some(run) = self.m6.as_mut() {
+            run.candidate_failure = CandidateFailure::from_error(error);
+        }
+    }
+
     fn m6_on_read_finished(
         &mut self,
         applied: bool,
@@ -713,7 +719,12 @@ impl ProbeState {
             run.open_mode = mode;
             run.open_feedback = feedback;
         }
-        if applied {
+        if applied
+            || self
+                .cases
+                .get(self.index)
+                .is_some_and(|case| case.expected_outcome == M6Expect::RejectKeep)
+        {
             self.m6_arm_frame();
         }
     }
@@ -1098,8 +1109,11 @@ impl NativeDocumentWindow {
                     return false;
                 }
                 self.m6_settle_open(probe, &case);
-                let applied = probe.m6.as_ref().is_some_and(|run| run.open_applied);
-                if applied {
+                if probe.m6.as_ref().is_some_and(|run| {
+                    run.open_applied
+                        || (case.expected_outcome == M6Expect::RejectKeep
+                            && run.active.as_ref().is_some_and(|active| !active.failure))
+                }) {
                     if let Some(run) = probe.m6.as_mut() {
                         run.phase = M6Phase::WaitingFrame;
                     }
@@ -1269,11 +1283,7 @@ impl NativeDocumentWindow {
                 .state
                 .session()
                 .and_then(|session| session.document())
-                .map(|document| PriorDocument {
-                    revision: document.core().version().revision().value(),
-                    bytes: document.baseline().storage().bytes().len(),
-                    path: document.path().to_path_buf(),
-                });
+                .map(PriorDocument::capture);
             if let Some(run) = probe.m6.as_mut() {
                 run.prior = prior;
                 active.queue_wait = Some(StageTimer::start());
@@ -1423,7 +1433,7 @@ impl NativeDocumentWindow {
         };
         let applied = run.open_applied;
         let feedback = run.open_feedback;
-        let prior = run.prior.clone();
+        let prior = run.prior.as_ref();
         let mode = self
             .state
             .session()
@@ -1463,23 +1473,26 @@ impl NativeDocumentWindow {
                     failure = true;
                 }
             }
-            M6Expect::RejectOpen => {
+            M6Expect::RejectOpen | M6Expect::RejectKeep => {
                 if applied {
                     failure = true;
                 } else {
-                    let unchanged = prior.as_ref().is_none_or(|prior| {
-                        self.state
-                            .session()
-                            .and_then(|session| session.document())
-                            .is_some_and(|document| {
-                                document.core().version().revision().value() == prior.revision
-                                    && document.baseline().storage().bytes().len() == prior.bytes
-                                    && document.path() == prior.path
-                            })
-                    });
-                    if !unchanged {
+                    let current = self.state.session().and_then(|session| session.document());
+                    if prior.is_some_and(|before| !before.matches(current)) {
                         failure = true;
                         behavior.push_str(" prior-document-changed");
+                    } else if case.expected_outcome == M6Expect::RejectKeep {
+                        if let (Some(_), Some(reason), EditorMode::Visual) = (
+                            prior,
+                            run.candidate_failure
+                                .and_then(|cause| cause.confirm(feedback)),
+                            mode,
+                        ) {
+                            behavior = format!("rejected {reason} prior-intact");
+                        } else {
+                            failure = true;
+                            behavior.push_str(" missing-prior-or-wrong-rejection");
+                        }
                     }
                 }
             }
@@ -1504,8 +1517,10 @@ impl NativeDocumentWindow {
         if failure {
             behavior.push_str(" behavior-mismatch");
         }
-        if applied && let Some(run) = probe.m6.as_mut() {
-            run.opened = true;
+        if (applied || (case.expected_outcome == M6Expect::RejectKeep && !failure))
+            && let Some(run) = probe.m6.as_mut()
+        {
+            run.opened = applied;
             run.open_mode = mode;
             run.open_behavior = behavior.clone();
         }
@@ -1575,6 +1590,22 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if case.expected_outcome == M6Expect::RejectKeep
+            && case.suite != Suite::Warmup
+            && let Some(run) = probe.m6.as_mut()
+        {
+            // 在计时窗外从活动文档回读实际字节，不能直接复制磁盘基准充当结果。
+            let current = self.state.session().and_then(|session| session.document());
+            run.final_captured = run.prior.as_ref().is_some_and(|before| {
+                before.capture_unchanged(
+                    current,
+                    &probe.memory_dir.join(format!("{}.final.bin", case.name)),
+                )
+            });
+            if !run.final_captured {
+                probe.error("reject-prior-not-captured".to_owned());
+            }
+        }
         if let Some(run) = probe.m6.as_ref()
             && case.suite != Suite::Warmup
         {
@@ -2213,6 +2244,44 @@ mod tests {
                 deadline: Instant::now(),
             });
         }
+    }
+
+    #[test]
+    fn reject_keep_is_armed_only_by_the_read_completion_and_keeps_the_exact_cause()
+    -> Result<(), String> {
+        let mut state = probe();
+        state.cases = parse_spec("measured|m6-invalid|cold|1|fixture.md|perf|open|reject-keep")?;
+        start_test_open(&mut state, false);
+        let cause = crate::OpenError::Decode(aline_source::DecodeError::InvalidUtf8 {
+            valid_up_to: 16,
+            error_len: Some(1),
+        });
+        state.observe_candidate_error(Some(&cause));
+        assert_eq!(
+            state.m6.as_ref().and_then(|run| run.candidate_failure),
+            Some(CandidateFailure::InvalidUtf8)
+        );
+        assert!(state.begin_render(Some(4)).is_none());
+        state.m6_on_read_finished(false, EditorMode::Visual, Some("open_error.decode"));
+        assert!(state.begin_render(Some(5)).is_some());
+        state.observe_candidate_error(Some(&crate::OpenError::UnsupportedExtension));
+        assert_eq!(
+            state.m6.as_ref().and_then(|run| run.candidate_failure),
+            None
+        );
+        state.observe_candidate_error(Some(&crate::OpenError::Parse(
+            aline_markdown::ParseError::Mapping(aline_markdown::MappingError::BudgetExceeded),
+        )));
+        assert_eq!(
+            state.m6.as_ref().and_then(|run| run.candidate_failure),
+            Some(CandidateFailure::MappingBudget)
+        );
+        state.observe_candidate_error(None);
+        assert_eq!(
+            state.m6.as_ref().and_then(|run| run.candidate_failure),
+            None
+        );
+        Ok(())
     }
 
     #[test]

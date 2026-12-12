@@ -51,12 +51,16 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(matrix_plan(self.manifest)[1], self.plan)
         profiles = self.plan["profiles"]
         jobs = schedule(self.plan, "matrix")
-        self.assertEqual((len(self.paths), len(profiles), len(set(jobs))), (17, 17, 364))
-        self.assertEqual(len(self.plan["pending_native"]), 2)
+        self.assertEqual((len(self.paths), len(profiles), len(set(jobs))), (17, 19, 366))
+        self.assertEqual(self.plan["pending_native"], [])
         self.assertEqual(len(schedule(self.plan, "smoke")), 7)
+        scouts = [job for scope in ("smoke", "boundary", "structure", "temperatures")
+                  for job in schedule(self.plan, scope)]
+        self.assertEqual(len(scouts), len(set(scouts)))
+        self.assertEqual(set(scouts), {j for j in jobs if j[2] == 1})
         for key, profile in profiles.items():
             for temp, spec in profile["cases"].items():
-                self.assertEqual(spec.count("warmup"), int(temp == "hot"))
+                self.assertEqual(spec.count("warmup"), int(temp == "hot" or "prior_sha256" in profile))
                 self.assertEqual(sum(j[:2] == (key, temp) for j in jobs), 20 if profile["performance"] else 1)
         self.assertIn("replace:124:6:新文", profiles["unicode"]["cases"]["cold"])
         self.assertIn("stale:20:X", profiles["long-visual"]["cases"]["hot"])
@@ -69,6 +73,41 @@ class MatrixTests(unittest.TestCase):
             for offset, data in enumerate((eq, above)):
                 self.assertEqual(self.paths[data["sample"]].stat().st_size, data["threshold_bytes"] + offset)
                 self.assertEqual("large_document_source_threshold_bytes" in data["settings"], size == 1)
+
+    def test_rejection_uses_new_process_and_different_known_document(self):
+        from m6_daily_evidence import materialize
+        from m1_trace_record import sha256
+        self.assertEqual(schedule(self.plan, "boundary")[:2], [("invalid", "cold", 1), ("budget", "cold", 1)])
+        for key, reason in [("invalid", "invalid-utf8"), ("budget", "mapping-budget")]:
+            case = self.plan["profiles"][key]
+            self.assertFalse(case["performance"])
+            self.assertIn(reason, case["open_behavior"])
+            self.assertEqual(case["prior_sha256"], sha256(self.paths["m1-performance-32KiB"]))
+            self.assertNotEqual(case["prior_sha256"], case["fixture_sha256"])
+            self.assertEqual(case["prior_sha256"], case["expected_edit_sha256"])
+            spec = materialize(case, "cold", self.manifest.parent)
+            setup, measured = spec.splitlines()
+            self.assertIn("/prior.md|warmup|open|visual", setup)
+            self.assertIn("/fixture.md|perf|open|reject-keep", measured)
+
+    def test_only_rejection_control_accepts_same_preexisting_document(self):
+        from m6_daily_calibration import check_empty_control
+        control = {"started_epoch_ns": 2, "cutoff_epoch_ns": 4, "frame_id": 1,
+                   "window_id": "9", "run_id": "x", "pid": "42", "display_turns": "6"}
+        launch = {"pid": 42, "run_id": "x", "temperature": "cold"}
+        ops = [{"trigger_epoch_ns": 6, "window_id": "9", "frames": "3", "candidate_frames": "3"}]
+        blank = {"window_id": 9, "frame_id": 1, "utc_ns": 3, "document_seq": 0, "revision": 0,
+                 "viewport_width": 960, "viewport_height": 640, "mode": "none"}
+        before = dict(blank, frame_id=2, utc_ns=5, document_seq=1, mode="visual")
+        after = dict(before, frame_id=3, utc_ns=7)
+        args = (control, launch, 1, ops)
+        check_empty_control(*args, [blank, before, after], reject_keep=True)
+        with self.assertRaises(ValueError):
+            check_empty_control(*args, [blank, before, after])
+        for mismatch in ([], [dict(before, revision=1)], [dict(before, document_seq=2)],
+                         [dict(before, mode="source")], [dict(before, window_id=8)]):
+            with self.assertRaises(ValueError):
+                check_empty_control(*args, [blank, *mismatch, after], reject_keep=True)
 
     def test_reject_changed_fixture(self):
         path = self.paths["unicode-edit"]

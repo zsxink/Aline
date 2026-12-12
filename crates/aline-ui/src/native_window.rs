@@ -5043,6 +5043,9 @@ impl NativeDocumentWindow {
             let _ = weak.update_in(cx, |this, window, cx| {
                 completion.timings.result_wait = result_wait.finish();
                 let background = completion.timings;
+                if let Some(probe) = this.probe.as_mut() {
+                    probe.observe_candidate_error(completion.failure());
+                }
                 let generation = this.next_reader_generation.checked_add(1);
                 let mut layout_timing = StageTiming::default();
                 let mut adopt_started = None;

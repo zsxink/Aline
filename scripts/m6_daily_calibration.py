@@ -8,7 +8,7 @@ from m1_trace_metrics import TRACE_UNCERTAINTY_NS
 from m6_mode_switch_trace import raw, submission_for_frame
 
 
-def check_empty_control(control, launch, gate, operations, presentation):
+def check_empty_control(control, launch, gate, operations, presentation, *, reject_keep=False):
     opening = operations[0]
     begin, cutoff = int(control["started_epoch_ns"]), int(control["cutoff_epoch_ns"])
     first = int(opening["trigger_epoch_ns"])
@@ -27,7 +27,16 @@ def check_empty_control(control, launch, gate, operations, presentation):
                 == (measured["viewport_width"], measured["viewport_height"]) for row in control_frames),
             "空窗口校准与测量窗口尺寸不符")
     prior = [row for row in presentation if row["utc_ns"] < first and row["document_seq"] > 0]
-    require(bool(prior) == (launch["temperature"] == "hot"), "冷热预热身份与真实文档帧不符")
+    if reject_keep:
+        # 只有拒绝对照允许先显示不同的基准文档；它不构成性能格或热态预热。
+        require(launch["temperature"] == "cold" and prior and len(operations) == 1
+                and measured["mode"] == "visual" and measured["revision"] == 0, "拒绝对照缺少原文档")
+        keys = ("window_id", "document_seq", "mode", "revision", "viewport_width", "viewport_height")
+        require(all(frame["frame_id"] < measured["frame_id"] and
+                    all(frame[k] == measured[k] for k in keys) for frame in prior),
+                "前置文档与拒绝后文档、模式或版本不同")
+    else:
+        require(bool(prior) == (launch["temperature"] == "hot"), "冷热预热身份与真实文档帧不符")
     require(all(int(n) > empty[-1]["frame_id"] for row in operations
                 for n in row["candidate_frames"].split(",") if n), "校准帧不能参与测量")
     return control_frames[0]

@@ -2750,6 +2750,13 @@ pub struct ReadonlyOpenCompletion {
     pub(crate) timings: OpenTimings,
 }
 
+impl ReadonlyOpenCompletion {
+    /// 仅供受控取证在消费前读取原始失败类别；不改变会话的采纳和反馈判定。
+    pub(crate) fn failure(&self) -> Option<&OpenError> {
+        self.result.as_ref().err()
+    }
+}
+
 /// 候选的最终结算；只有 Applied 表示替换成功。
 pub enum OpenDisposition {
     /// 当前有效候选已原子替换 Ready 文档。
