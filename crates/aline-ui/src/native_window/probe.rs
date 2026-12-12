@@ -1311,35 +1311,23 @@ impl NativeDocumentWindow {
             M6Op::Commit => self.m6_commit(probe, window, cx),
             M6Op::Find { query } => self.m6_find(probe, window, cx, query),
             M6Op::Switch(mode) => self.m6_switch(probe, cx, *mode),
-            M6Op::Scroll(pages) => {
-                active.scroll_remaining = pages.saturating_sub(1);
-                if let Some(run) = probe.m6.as_mut() {
-                    run.active = Some(active);
-                    run.phase = M6Phase::WaitingFrame;
-                }
+            M6Op::Scroll(_) | M6Op::ScrollStart | M6Op::ScrollEnd => {
+                let timer = StageTimer::start();
                 if let Some(reader) = &self.reader {
-                    reader.page(1.0, window.viewport_size().height);
+                    match &op {
+                        M6Op::Scroll(pages) => {
+                            active.scroll_remaining = pages.saturating_sub(1);
+                            reader.page(1.0, window.viewport_size().height);
+                        }
+                        M6Op::ScrollStart => reader.start(),
+                        M6Op::ScrollEnd => reader.end(),
+                        _ => active.failure = true,
+                    }
+                } else {
+                    active.failure = true;
+                    active.behavior = "no-reader".to_owned();
                 }
-                probe.m6_arm_frame();
-                cx.notify();
-                return;
-            }
-            M6Op::ScrollStart => {
-                if let Some(reader) = &self.reader {
-                    reader.start();
-                }
-                if let Some(run) = probe.m6.as_mut() {
-                    run.active = Some(active);
-                    run.phase = M6Phase::WaitingFrame;
-                }
-                probe.m6_arm_frame();
-                cx.notify();
-                return;
-            }
-            M6Op::ScrollEnd => {
-                if let Some(reader) = &self.reader {
-                    reader.end();
-                }
+                active.stages.push(("scroll_dispatch", timer.finish()));
                 if let Some(run) = probe.m6.as_mut() {
                     run.active = Some(active);
                     run.phase = M6Phase::WaitingFrame;
@@ -1573,7 +1561,7 @@ impl NativeDocumentWindow {
                 .and_then(|session| session.document())
                 .map_or(0, |document| document.core().version().revision().value());
             probe.lines.push(format!(
-                "kind=case\trun_id={}\tcase={}\tcondition={}\ttemperature={}\tsample_id={}\texpect={:?}\topen_mode={:?}\topen_behavior={}\tfinal_file={}\tfinal_revision={}\tfinal_mode={:?}\tfinal_captured={}",
+                "kind=case\trun_id={}\tcase={}\tcondition={}\ttemperature={}\tsample_id={}\texpect={:?}\topen_mode={:?}\topen_behavior={}\tfinal_file={}\tfinal_revision={}\tfinal_mode={:?}\tfinal_captured={}\tthreshold_bytes={}",
                 probe.run_id,
                 case.name,
                 case.condition,
@@ -1586,6 +1574,7 @@ impl NativeDocumentWindow {
                 revision,
                 mode,
                 run.final_captured,
+                self.state.large_document_source_threshold,
             ));
         }
         let last = probe.index + 1 >= probe.cases.len();
@@ -1643,13 +1632,42 @@ impl NativeDocumentWindow {
         let identity = document
             .input_identity()
             .map_err(|error| format!("{error:?}"))?;
+        // 制造可复现的迟到结果：提交真正的旧快照查找，先输入，再运行旧任务。
+        // 不依赖线程调度碰巧发生竞争，也不把它计为单次普通输入耗时。
+        let mut search = SearchState::default();
+        let marker = SharedString::from("ALINE_V05_END");
+        let pending = if stale {
+            let old = document
+                .current_snapshot()
+                .map_err(|error| format!("{error:?}"))?;
+            Some(
+                search
+                    .submit(Some(old), marker.clone(), FindCase::Sensitive)
+                    .ok_or("stale-search-not-started")?,
+            )
+        } else {
+            None
+        };
         let timer = StageTimer::start();
         document
             .edit_core()
             .map_err(|error| format!("{error:?}"))?
             .type_selection(&identity, text, now)
             .map_err(|error| format!("{error:?}"))?;
-        if stale {
+        if let Some(job) = pending {
+            let (key, results) = job.run();
+            let current = document
+                .current_snapshot()
+                .map_err(|error| format!("{error:?}"))?;
+            if !search.complete(&key, results)
+                || search.match_count() != 1
+                || !matches!(
+                    search.target(&current, marker, FindCase::Sensitive, FindDirection::Next),
+                    Err(aline_edit::EditRefusal::StaleFindResults)
+                )
+            {
+                return Err("stale-search-not-rejected".to_owned());
+            }
             let old_identity = identity.clone();
             let stale_rejected = matches!(
                 document
@@ -1673,7 +1691,7 @@ impl NativeDocumentWindow {
         let timing = timer.finish();
         let revision = document.core().version().revision().value();
         let behavior = if stale {
-            format!("stale-rejected revision={revision}")
+            format!("stale-rejected old-search=1 revision={revision}")
         } else {
             format!(
                 "mode={} revision={}",
@@ -1722,7 +1740,10 @@ impl NativeDocumentWindow {
         cx: &mut Context<Self>,
         query: &str,
     ) -> Result<(Option<&'static str>, StageTiming, String), String> {
-        let _ = probe;
+        let detailed = probe
+            .cases
+            .get(probe.index)
+            .is_some_and(|case| case.condition.starts_with("m6-"));
         let reader = self.reader.as_mut().ok_or_else(|| "no-reader".to_owned())?;
         let document = self
             .state
@@ -1810,7 +1831,7 @@ impl NativeDocumentWindow {
             .map_err(|error| format!("{error:?}"))?;
         let timing = timer.finish();
         let after = document.core().mode();
-        let behavior = format!(
+        let mut behavior = format!(
             "matches={match_count} mode={}",
             if after == EditorMode::Source {
                 "source"
@@ -1818,6 +1839,17 @@ impl NativeDocumentWindow {
                 "visual"
             }
         );
+        if detailed {
+            // 同时导出搜索命中的原文范围和导航后的实际选区；不把计数一致当作定位成功。
+            let actual = document.core().current_selection();
+            behavior.push_str(&format!(
+                " hit={}:{} selection={}:{}",
+                source_bytes.start,
+                source_bytes.end,
+                actual.anchor(),
+                actual.head()
+            ));
+        }
         cx.notify();
         Ok((Some("find_processing"), timing, behavior))
     }
@@ -1966,7 +1998,27 @@ impl NativeDocumentWindow {
             .as_ref()
             .map_or(0, ReaderSurface::rendered_item_count);
         if let Some(probe) = &mut self.probe {
+            let pending =
+                serial == probe.frame_serial && !probe.frame_done && probe.frame_started.is_some();
             probe.on_frame(serial, rendered);
+            if pending
+                && let Some(active) = probe.m6.as_mut().and_then(|run| run.active.as_mut())
+                && active.frame_serial == serial
+                && active.frame_done
+                && matches!(
+                    active.op,
+                    M6Op::Scroll(_) | M6Op::ScrollStart | M6Op::ScrollEnd
+                )
+                && let Some(frame) = active.frames.last()
+                && let Some(reader) = &self.reader
+            {
+                if !active.behavior.is_empty() {
+                    active.behavior.push(',');
+                }
+                active
+                    .behavior
+                    .push_str(&format!("{frame}:{}", reader.probe_scroll_position()));
+            }
         }
     }
 

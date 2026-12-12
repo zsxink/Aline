@@ -2903,6 +2903,17 @@ impl ReaderSurface {
     pub(super) fn rendered_item_count(&self) -> usize {
         self.rendered.get()
     }
+    /// 仅操作探针在真实滚动提交回调取样；估算的滚动条长度不代表源码偏移。
+    pub(super) fn probe_scroll_position(&self) -> String {
+        format!(
+            "{}:{}:{}:{}:{}",
+            self.list.logical_scroll_top().item_ix,
+            self.list.item_count(),
+            -f32::from(self.list.scroll_px_offset_for_scrollbar().y),
+            f32::from(self.list.max_offset_for_scrollbar().y),
+            self.rendered_item_count()
+        )
+    }
     pub(super) fn page(&self, direction: f32, viewport_height: Pixels) {
         self.cancel_restore();
         self.list.scroll_by(viewport_height * (direction * 0.8));

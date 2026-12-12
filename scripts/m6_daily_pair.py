@@ -53,7 +53,7 @@ def trace_command(directory, pid):
             "--stderr", str(directory / "trace.stderr")]
 
 
-def launch_probe(app, env, directory, launch, tools, smoke):
+def launch_probe(app, env, directory, launch, tools, smoke, *, until=None):
     """gate 就绪后只激活本次新进程；失败时仅清理自建进程，不注入键鼠。"""
     trace = None
     before = check_display(tools)
@@ -62,12 +62,14 @@ def launch_probe(app, env, directory, launch, tools, smoke):
             "启动前显示模式不稳定")
     write_json(directory / "display-before.json", before)
     with (directory / "native.stdout").open("xb") as stdout, (directory / "native.stderr").open("xb") as stderr:
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + 8 if until is None else until
+        if until is not None:
+            require(time.monotonic() + 20 < until, "剩余窗口不足，不启动应用")
         spawn_epoch = time.time_ns()
         spawn_clock = time.monotonic_ns()
         process = subprocess.Popen([str(app)], env=env, cwd=ROOT, stdout=stdout, stderr=stderr)
         watchdog = threading.Timer(max(0, deadline - time.monotonic()), process.kill)
-        if smoke:
+        if smoke or until is not None:
             watchdog.start()
         try:
             pid = process.pid
@@ -108,7 +110,7 @@ def launch_probe(app, env, directory, launch, tools, smoke):
             _kill_process_group(trace)
 
 
-def collect(fixture, data, kind, directory, tools, build_path, build, smoke):
+def collect(fixture, data, kind, directory, tools, build_path, build, smoke, *, until=None):
     directory.mkdir()
     (directory / "memory").mkdir()
     (directory / "fixture.md").write_bytes(fixture)
@@ -126,7 +128,8 @@ def collect(fixture, data, kind, directory, tools, build_path, build, smoke):
     with tempfile.TemporaryDirectory(prefix="aline-v05-", dir="/tmp") as home:
         settings = Path(home) / "Library/Application Support/Aline/settings.toml"
         settings.parent.mkdir(parents=True)
-        settings.write_text("[general]\nautosave = false\n", encoding="utf-8")
+        settings.write_text(data.get("settings", "[general]\nautosave = false\n"), encoding="utf-8")
+        launch["settings_sha256"] = sha256(settings)
         env.update({key: home for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME")})
         values = {"SPEC": spec_path, "OUT": directory / "raw.tsv", "DONE": directory / "done",
                   "MEMORY_DIR": directory / "memory", "GATE": directory / "gate",
@@ -135,7 +138,7 @@ def collect(fixture, data, kind, directory, tools, build_path, build, smoke):
         env.update({f"ALINE_M1_PROBE_{key}": str(value) for key, value in values.items()})
         env["ALINE_M6_PRESENTATION_EVIDENCE_DIR"] = str(directory)
         env["ALINE_M6_PROBE_CALIBRATE"] = "empty-window"
-        launch_probe(app, env, directory, launch, tools, smoke)
+        launch_probe(app, env, directory, launch, tools, smoke, until=until)
     if not smoke:
         export_trace(directory / "record.trace", directory / "trace")
 

@@ -396,6 +396,22 @@ Mermaid 护眼模式使用亮色映射；固定主题不跟随应用，主题是
 
 按 V-01 顺序选择各发布平台代表设备，使用 Release 构建。准备 32/128 KiB、1/4 MiB 及巨型段落/表格、资源密集和错误输入夹具，分别记录冷/热缓存情况。
 
+**2026-12-12 任务 3.1 诊断切片，非整项通过。** 32 KiB 日常编辑，Apple M5 / 32 GiB / macOS arm64 / 内建 2× 120 Hz，锁定 Release 提交 `7aa45dbb9206c2ea4ce212201f8802269beb6c4d`，二进制 SHA-256 `355adc905fd12b694925fd80ef14900693d9f98fd8b9e8f3b29373f24b3c2273`。两臂各一个独立进程。附加 Metal System Trace 后先记录无文档空窗对照；两次对照的 assignment 均称未呈现而 CA 有 surface，保留矛盾且不计入测量。冷指新进程首次开文档，不是冷启动或冷磁盘；热为同一进程完整预热并撤销后重开。宿主读写过夹具，OS 缓存不受控。进程创建至探针就绪另记为冷 783.348 / 热 317.560 ms，不是首屏。
+
+| 温度 / PID | 打开 | 输入 | 块提交（引擎） | 正文查找 | 切源码 | 源码查找 | 切正文 | 最长主线程忙段 | 进程峰值 RSS（字节） |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 冷 / 80701 | 66.070 | 31.263 | 2.667 | 24.337 | 41.136 | 21.889 | 32.784 | 18.439 | 156516352 |
+| 热 / 80848 | 40.497 | 33.181 | 1.592 | 29.680 | 31.835 | 24.857 | 24.860 | 5.057 | 155582464 |
+
+计时单位 ms。除引擎提交外，操作从触发至本进程、窗口、文档、版本、模式、帧号对应的首个真实显示区间；不把自然重绘另计样本。忙段仅取操作窗内完整主线程循环扣除事件等待；Darwin wait4 峰值含预热。已核对字节补丁和命中数，尚非两视图定位证明。每格 n=1，不报 P50/P95。早期重叠或 assignment 矛盾的尝试全部保留，不跨构建合并。原始证据位于 `logs/validation/m6-v05-performance-release-gate/task-3.1`（以下记为 `$p`）。用对应版本执行 `python3 scripts/m6_daily_pair.py --fixtures "$p/fresh-fixtures/m6-fixtures/scenarios.json" --build "$p/isolated-release-v8/build-identity.json" --output-dir "$p/calibration-32-20261212-214229" --replay`。另有 `engine-v8/summary.json` 中 17 个无窗口行为对照，非法 UTF-8 保持原字节换用 .md 扩展名以实际进入解码，5 MiB 密集实体命中映射预算，两者均未改变活动文档身份、版本与源码；这不是原生显示样本。
+
+**任务 3.1 离线与分批复算入口（未完成）**：`python3 scripts/m6_edit_matrix_self_test.py` 只检查合成反例和固定计划，另跑 `python3 scripts/m6_daily_pair_self_test.py` 回归单对采集。夹具根按 M1/M6 生成器命令创建，`$fixtures` 指向其中的 `m6-fixtures/scenarios.json`，`$build` 为同一干净源码经 `scripts/build_m6_release.py` 登记的锁定构建身份。以下输出均须在 `logs/validation` 下用独立目录。
+
+- `python3 scripts/m6_edit_matrix_engine.py --fixtures "$fixtures" --build "$build" --output-dir "$p/engine"`：使用本机同一 Release 目录的唯一 Rust 库做无窗口行为对照，不把它当应用二进制或原生样本。可复查 17 种输入、源码补丁/撤销与拒绝时原文档保持；无窗口不能确认实际提示、可见内容和显示时刻。
+- `python3 scripts/m6_edit_matrix.py --fixtures "$fixtures" --scope matrix --output-dir "$p/plan"`：只列计划，分 17 个实际流程、22 个温度组合。18 个性能组合各 20 次独立新进程，另有 4 个配置/前缀行为对照各一次，计划共 364 次。未纳入性能分母的探针内预热与撤销必须成功。两个拒绝输入的原生活动文档保全、设置更改后关闭再开的操作链、视口可见内容及提示的独立核对仍待补；无效样本不计入分母，不能自动通过。
+- 仅在获准的空闲 macOS 桌面，`python3 scripts/m6_edit_matrix.py --fixtures "$fixtures" --build "$build" --scope smoke --native-idle --max-launches 7 --seconds 240 --output-dir "$p/smoke"` 串行试跑 128 KiB、Unicode、1 MiB 两模式、默认阈值相等/加一、结构短块；与完整 `--scope matrix` 使用独立目录和授权。两模式输入都先产生草稿再提交，旧任务为持有旧快照的真实查找在首次输入后执行并拒绝；滚动为连续三次 0.8 视口翻页，逐个锚点记录回调位置及属于该锚点区间的首个 Metal 呈现，不使用绘制回调计算帧率。最长主线程忙段与 RSS 是每次进程/工作负载的窗口指标，不伪称逐帧独立样本。
+- 每一进程留存原始记录、运行身份及检查点；`--replay` 代替 `--native-idle --max-launches 7 --seconds 240` 离线从原始记录复算，`--resume` 仅附加到新获批准的原生分批命令。拒绝、中断、环境改变或身份不一致会阻止续采，须保留原目录并先复核。按操作序号、温度、模式、样本和同一构建/屏幕分格，nearest-rank 满 20 次才报 P50/P95；不跨构建/试跑累积。
+
 **2026-12-10 设备与取证范围登记（本轮基线尚未采集）：** 按 V-01 先 macOS、后 Windows/Linux 的顺序登记。当前开发取证沿用决定 §24 的中文人工验证口径和决定 §45 的 macOS arm64、简体中文、已测 backing scale 2 范围；这项范围决定不改变 PRD §9 的正式 V1 三平台同发要求，也不使任何平台性能格自动通过。
 
 | 发布平台 | 代表设备与本轮实际观察 | 系统/显示候选及缺口 |

@@ -14,6 +14,7 @@ from m1_trace_metrics import TRACE_UNCERTAINTY_NS, load_tables, parse_toc, parse
 from m1_trace_record import MARKER, TABLES, build_export_argv, build_record_argv, sha256
 from m6_mode_switch_trace import frame_links, load_presentation, raw, submission_for_frame
 from m6_daily_metrics import process_peak, stall
+from m6_scroll_evidence import geometry, scroll_displays
 from m6_daily_calibration import check_empty_control, startup_receipt, trace_control
 from sample_m1_performance import TRACE_TIME_LIMIT, _require_activation, _require_display_ready, fixed_utf8
 from validation_output import ROOT
@@ -84,30 +85,36 @@ def validate_probe(rows, launch, plan_data):
     require(type(pid) is int and pid > 0 and run_id and rows and rows[0] == {
         "kind": "run", "run_id": run_id, "app_sha256": launch["binary_sha256"],
         "spec_sha256": launch["spec_sha256"], "pid": str(pid)}, "探针运行/进程/构建/规格身份不符")
+    steps = plan_data.get("steps", EXPECTED)
     layouts = [row for row in rows if row["kind"] == "stage"]
     rows = [row for row in rows if row["kind"] != "stage"]
     kinds = [row["kind"] for row in rows]
-    require(kinds == ["run", "gate", "empty-calibration"] + ["op"] * len(EXPECTED) + ["case", "method", "done"],
+    require(kinds == ["run", "gate", "empty-calibration"] + ["op"] * len(steps) + ["case", "method", "done"],
             "探针记录缺失、重复、乱序或存在预热/操作错误")
     gate = rows[1]
     require(gate["kind"] == "gate" and gate["pid"] == str(pid) and gate["run_id"] == run_id,
             "gate 未绑定目标运行与 PID")
     case = rows[-3]
-    require(case["final_captured"] == "true" and case["final_revision"] == "2"
-            and case["expect"] == case["open_mode"] == case["final_mode"] == "Visual"
+    require(case["final_captured"] == "true" and case["final_revision"] == str(plan_data.get("final_revision", 2))
+            and case["expect"] == plan_data.get("expect", "Visual")
+            and case["open_mode"] == plan_data.get("open_mode", "Visual")
+            and case["final_mode"] == plan_data.get("final_mode", "Visual")
             and case["final_file"] == "measured.final.bin", "预期版本、模式或内存文件不符")
     operations = [r for r in rows if r["kind"] == "op"]
     require(all((r["run_id"], r["case"], r["condition"], r["temperature"], r["sample_id"])
                 == (run_id, "measured", plan_data["condition"], kind, "1")
                 for r in [case] + operations + layouts), "探针用例身份不符（禁止纳入预热）")
-    require(case["open_behavior"] == "applied mode=visual feedback=none", "打开结果不符")
+    require(case["open_behavior"] == plan_data.get("open_behavior", "applied mode=visual feedback=none"),
+            "打开结果不符")
+    if "threshold_bytes" in plan_data:
+        require(case["threshold_bytes"] == str(plan_data["threshold_bytes"]), "生效阈值与隔离配置不符")
     require(rows[-1] == {"kind": "done"}, "完成标记无效")
-    require(len(layouts) == sum(mode is not None for _, mode, _, _ in EXPECTED),
+    require(len(layouts) == sum(3 if name == "scroll" else int(mode is not None) for name, mode, _, _ in steps),
             "显示操作缺少独立布局分段或混入预热")
     layouts = iter(layouts)
     previous_end = int(gate["epoch_ns"])
     require(previous_end > 0, "gate 未激活")
-    for index, (row, (name, mode, revision, stage)) in enumerate(zip(operations, EXPECTED)):
+    for index, (row, (name, mode, revision, stage)) in enumerate(zip(operations, steps)):
         require((int(row["op_index"]), row["op"], row["status"], int(row["revision"]))
                 == (index, name, "ok", revision), "探针操作或版本不符")
         start, end = int(row["trigger_epoch_ns"]), int(row["action_end_epoch_ns"])
@@ -126,29 +133,42 @@ def validate_probe(rows, launch, plan_data):
                 and abs(b - a - duration) <= TRACE_UNCERTAINTY_NS, "原始计时分段越界或时长不符")
         if name == "open":
             require(row["behavior"] == case["open_behavior"], "打开模式不符")
-        elif name == "input":
-            require(row["behavior"] == "mode=visual revision=0", "输入模式不符")
+        elif name in ("input", "replace"):
+            require(row["behavior"] == f"mode={mode} revision={revision}", "输入模式不符")
+        elif name == "stale-result":
+            require(row["behavior"] == f"stale-rejected old-search=1 revision={revision}", "旧查找结果未拒绝")
+        elif name.startswith("scroll"):
+            geometry(row)
         elif name == "commit":
             require(row["behavior"] == "outcome=Committed { revision: DocumentRevision(1) } revision=1",
                     "块未提交")
         elif name.startswith("switch-"):
             require(row["behavior"] == f"mode={mode}", "切换模式不符")
         elif name == "find":
-            require(row["behavior"] == f'matches={plan_data["expected_matches"]} mode={mode}',
-                    "查找命中数或模式不符")
+            if "hits" in plan_data:
+                count, left, right = plan_data["hits"][str(index)]
+                expected = f"matches={count} mode={mode} hit={left}:{right} selection={left}:{right}"
+            else:
+                expected = f'matches={plan_data["expected_matches"]} mode={mode}'
+            require(row["behavior"] == expected, "查找命中数、原文选区或模式不符")
         if mode is None:
             require(row["frames"] == "", "块提交不能冒充显示操作")
         else:
-            layout = next(layouts)
-            require(layout["stage"] == "first_layout" and layout["timing_clock"] == "instant-monotonic"
-                    and layout["timing_origin"] == "measured-boundaries"
-                    and start <= int(layout["started_epoch_ns"]) <= int(layout["epoch_ns"]) <= end
-                    and int(layout["finished_monotonic_ns"]) - int(layout["started_monotonic_ns"])
-                    == int(layout["duration_ns"]) > 0, "布局分段未绑定到操作")
-            require(re.fullmatch(r"[1-9][0-9]*", row["frames"])
-                    and re.fullmatch(r"[1-9][0-9]*(,[1-9][0-9]*)*", row["candidate_frames"])
-                    and row["candidate_frames"].split(",")[0] == row["frames"],
+            anchors = row["frames"].split(",")
+            candidates = row["candidate_frames"].split(",")
+            require(len(anchors) == (3 if name == "scroll" else 1)
+                    and all(re.fullmatch(r"[1-9][0-9]*", value) for value in anchors + candidates)
+                    and candidates[0] == anchors[0] and all(anchor in candidates for anchor in anchors),
                     "应用帧号无效或重绘替换了提交锚点")
+            previous_layout = start
+            for _ in anchors:
+                layout = next(layouts)
+                require(layout["stage"] == "first_layout" and layout["timing_clock"] == "instant-monotonic"
+                        and layout["timing_origin"] == "measured-boundaries"
+                        and previous_layout <= int(layout["started_epoch_ns"]) <= int(layout["epoch_ns"]) <= end
+                        and int(layout["finished_monotonic_ns"]) - int(layout["started_monotonic_ns"])
+                        == int(layout["duration_ns"]) > 0, "布局分段未绑定到操作")
+                previous_layout = int(layout["epoch_ns"])
     require(len({r["window_id"] for r in operations}) == 1, "操作跨越多个窗口")
     return int(gate["epoch_ns"]), operations, rows[2]
 
@@ -185,13 +205,13 @@ def trace_inputs(directory, pid, gate_ns):
     return toc, load_tables(paths)
 
 
-def application_frames(presentation, operations):
+def application_frames(presentation, operations, steps=EXPECTED):
     """应用帧可用于冒烟检验，不等同于 Metal 呈现。"""
-    require(len(operations) == len(EXPECTED), "操作记录不完整")
+    require(len(operations) == len(steps), "操作记录不完整")
     frames = {row["frame_id"]: row for row in presentation}
     require(len(frames) == len(presentation), "帧重复")
     seen, identity = set(), None
-    for row, (_, mode, _, stage) in zip(operations, EXPECTED):
+    for row, (_, mode, _, stage) in zip(operations, steps):
         if mode is None:
             continue
         start, end = int(row["trigger_epoch_ns"]), int(row["action_end_epoch_ns"])
@@ -201,6 +221,8 @@ def application_frames(presentation, operations):
         ready = int(row[f"stage_{stage}_finished_epoch_ns"])
         require(anchor in frames and start <= ready <= frames[anchor]["utc_ns"] <= end,
                 "提交锚点早于动作后态或晚于动作结束")
+        require(all(ready <= frames[int(a)]["utc_ns"] <= end for a in row["frames"].split(",")),
+                "帧锚点超出动作边界")
         # 不凭版本或相邻时间猜帧。只接受应用为该操作明确标记的连续自然重绘，
         # 不允许略过有歧义的中间帧、换文档、换窗口或借用下个操作的帧号。
         expected = [r["frame_id"] for r in presentation
@@ -263,6 +285,7 @@ def first_display(toc, tables, frames, row, buffers):
         link = links[0]
         require(link["display_duration_trace_ns"] > 0 and link["display"], "显示器或显示时长无效")
         display = link["display_start_trace_ns"]
+        require(origin + display < cutoff - TRACE_UNCERTAINTY_NS, "显示超出考虑时钟误差的操作边界")
         require(display > previous_display and (selected is None or link["display"] == selected[1]["display"]),
                 "同一操作存在多义呈现、显示乱序或切换屏幕")
         previous_display = display
@@ -272,7 +295,7 @@ def first_display(toc, tables, frames, row, buffers):
     return selected
 
 
-def link_operations(toc, tables, frames, operations, control_buffer):
+def link_operations(toc, tables, frames, operations, control_buffer, steps=EXPECTED):
     # M1 的线程格式允许子串匹配；这里 42 不能匹配 421，显式进程与线程也不得互相矛盾。
     def belongs(row):
         pids = re.findall(r"\((\d+)\)", row["process"]["fmt"])
@@ -281,7 +304,7 @@ def link_operations(toc, tables, frames, operations, control_buffer):
     tables = {**tables, "request": {"rows": [r for r in tables["request"]["rows"] if belongs(r)]}}
     buffers, result = {control_buffer}, []
     previous_display = 0
-    for index, (row, (_, mode, _, stage)) in enumerate(zip(operations, EXPECTED)):
+    for index, (row, (_, mode, _, stage)) in enumerate(zip(operations, steps)):
         start, end = int(row["trigger_epoch_ns"]), int(row["action_end_epoch_ns"])
         cutoff = int(row["display_cutoff_epoch_ns"])
         require(toc["start_epoch_ns"] <= start < end <= cutoff <= toc["end_epoch_ns"],
@@ -291,14 +314,17 @@ def link_operations(toc, tables, frames, operations, control_buffer):
         result.append(item)
         if mode is None:
             continue
-        frame, link, skipped = first_display(toc, tables, frames, row, buffers)
+        if row["op"].startswith("scroll"):
+            (frame, link, skipped), item["scroll"] = scroll_displays(toc, tables, frames, row, buffers, first_display)
+        else:
+            frame, link, skipped = first_display(toc, tables, frames, row, buffers)
         display_ns = toc["start_epoch_ns"] + link["display_start_trace_ns"]
         require(max(previous_display, start + TRACE_UNCERTAINTY_NS) < display_ns
                 < cutoff - TRACE_UNCERTAINTY_NS, "显示帧经过时钟误差后不能唯一归属到操作")
-        item.update({"submitted_frame_id": int(row["frames"]), "candidate_frames": candidate_ids(row),
+        item.update({"submitted_frame_id": int(row["frames"].split(",")[0]), "candidate_frames": candidate_ids(row),
                      "not_presented": skipped, "action_end_epoch_ns": end,
                      "display_cutoff_epoch_ns": cutoff, "display_turns": int(row["display_turns"])})
-        previous_display = display_ns
+        previous_display = item["scroll"]["frames"][-1]["display_epoch_ns"] if "scroll" in item else display_ns
         item.update({"frame": frame, "display_epoch_ns": display_ns,
                      "present_ns": display_ns - start, "uncertainty_ns": TRACE_UNCERTAINTY_NS,
                      "metal": link})
@@ -314,6 +340,9 @@ def finish(directory, plan_data, kind, build_path, build, *, smoke=False):
             and launch["fixture_sha256"] == plan_data["fixture_sha256"]
             and launch["build_sha256"] == sha256(build_path)
             and launch["binary_sha256"] == build["binary"]["sha256"], "启动收据与构建/夹具不符")
+    if "settings" in plan_data:
+        require(launch["settings_sha256"] == hashlib.sha256(plan_data["settings"].encode()).hexdigest(),
+                "独立配置与阈值不符")
     specification = evidence_file(directory, "spec.txt")
     require(specification.read_bytes() == materialize(plan_data, kind, directory).encode()
             and sha256(specification) == launch["spec_sha256"], "规格或预热序列不符")
@@ -343,7 +372,8 @@ def finish(directory, plan_data, kind, build_path, build, *, smoke=False):
             and active["mode"]["window_display_id"] in [d["display_id"] for d in active["mode"]["displays"]],
             "测试窗口不在前台显示器")
     presentation = load_presentation(evidence_file(directory, "presentation.tsv"))
-    frames = application_frames(presentation, operations)
+    steps = plan_data.get("steps", EXPECTED)
+    frames = application_frames(presentation, operations, steps)
     empty = check_empty_control(control, launch, gate, operations, presentation)
     startup = startup_receipt(launch, gate)
     if smoke:
@@ -357,7 +387,7 @@ def finish(directory, plan_data, kind, build_path, build, *, smoke=False):
             "app_sha256": launch["binary_sha256"], "spec_sha256": launch["spec_sha256"],
             "raw_sha256": sha256(directory / "raw.tsv"),
             "presentation_sha256": sha256(directory / "presentation.tsv"),
-            "operations": link_operations(toc, tables, frames, operations, calibration["command_buffer"]),
+            "operations": link_operations(toc, tables, frames, operations, calibration["command_buffer"], steps),
             "app_rss": process_peak(receipt, pid),
             "main_thread_stall": stall(toc, tables, int(operations[0]["trigger_epoch_ns"]),
                                        int(operations[-1]["display_cutoff_epoch_ns"])),
