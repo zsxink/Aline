@@ -447,6 +447,15 @@ impl ProbeState {
     }
 }
 
+/// 用例结束后是否关闭文档：只有最后一个用例收尾才关闭。
+///
+/// hot 重放在同一进程内先跑 `warmup-*` 再跑正式用例；若 warmup 结束就关闭
+/// 唯一标签页，窗口会话为空，下一用例 `request_open()` 会返回 `ClosedWindow`。
+/// 保留窗口后 `request_open()` 会在同一窗口替换文档，正是同进程热态语义。
+fn close_after_case(index: usize, case_count: usize) -> bool {
+    index + 1 >= case_count
+}
+
 impl NativeDocumentWindow {
     /// 验证探针的一次推进；返回 true 表示已写出证据，可以结束循环。
     pub(super) fn probe_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -566,7 +575,9 @@ impl NativeDocumentWindow {
                     return false;
                 }
                 self.probe_emit_bytes(probe);
-                self.close_document(&CloseDocument, window, cx);
+                if close_after_case(probe.index, probe.cases.len()) {
+                    self.close_document(&CloseDocument, window, cx);
+                }
                 probe.next_case();
                 false
             }
@@ -827,5 +838,17 @@ mod tests {
         let steps: Vec<_> = BYTE_STEPS.split(',').collect();
         assert!(!steps.contains(&"hit"));
         assert!(!steps.contains(&"jump"));
+    }
+
+    #[test]
+    fn hot_replay_keeps_window_until_last_case() {
+        // warmup-* + 正式用例同进程热态重放：warmup 结束不得关闭唯一标签页。
+        assert!(!close_after_case(0, 2));
+        assert!(close_after_case(1, 2));
+        // 单用例冷态仍在收尾时关闭。
+        assert!(close_after_case(0, 1));
+        // 多用例套件只在最后一个收尾。
+        assert!(!close_after_case(1, 3));
+        assert!(close_after_case(2, 3));
     }
 }
