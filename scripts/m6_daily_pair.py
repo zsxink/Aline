@@ -39,8 +39,8 @@ def check_display(tools, pid=None):
             "无法取得显示器状态")
     require(20 <= mode["idle_seconds"] < 1e9, "桌面未空闲 20 秒或无有效读数，停止采集")
     if pid:
-        require(mode["pid"] == session["frontmost_pid"] == pid
-                and mode.get("window_display_id", 0) > 0, "目标文档窗口未在前台")
+        require(mode["pid"] == session["frontmost_pid"] == pid, "目标文档窗口未在前台")
+        require(mode.get("window_display_id", 0) > 0, "目标窗口无法归属到唯一显示器")
     return {"session": session, "mode": mode}
 
 

@@ -13,6 +13,30 @@ func emit(_ payload: [String: Any]) {
     FileHandle.standardOutput.write(Data("\n".utf8))
 }
 
+// CGRect 的字段在 Any 中仍是 CGFloat，直接 as? Double 会返回 nil。
+// 输出字典统一存 Double，窗口与显示器仍按同一逻辑点坐标计算。
+func displayGeometry(_ id: Int, _ bounds: CGRect) -> [String: Any] {
+    [
+        "display_id": id,
+        "bounds_x": Double(bounds.origin.x),
+        "bounds_y": Double(bounds.origin.y),
+        "bounds_width": Double(bounds.size.width),
+        "bounds_height": Double(bounds.size.height),
+    ]
+}
+
+func containingDisplay(_ center: CGPoint, _ displays: [[String: Any]]) -> Int {
+    let matches = displays.filter { display in
+        guard let bx = display["bounds_x"] as? Double,
+              let by = display["bounds_y"] as? Double,
+              let bw = display["bounds_width"] as? Double,
+              let bh = display["bounds_height"] as? Double else { return false }
+        return CGRect(x: bx, y: by, width: bw, height: bh).contains(center)
+    }
+    guard matches.count == 1 else { return 0 }
+    return matches[0]["display_id"] as? Int ?? 0
+}
+
 func activeDisplays() -> [[String: Any]] {
     var count: UInt32 = 0
     CGGetActiveDisplayList(0, nil, &count)
@@ -22,19 +46,14 @@ func activeDisplays() -> [[String: Any]] {
     return ids.prefix(Int(count)).map { id in
         let mode = CGDisplayCopyDisplayMode(id)
         let bounds = CGDisplayBounds(id)
-        return [
-            "display_id": Int(id),
+        return displayGeometry(Int(id), bounds).merging([
             "is_main": id == main,
             "width": mode?.width ?? 0,
             "height": mode?.height ?? 0,
             "pixel_width": mode?.pixelWidth ?? 0,
             "pixel_height": mode?.pixelHeight ?? 0,
             "refresh_hz": mode?.refreshRate ?? 0,
-            "bounds_x": bounds.origin.x,
-            "bounds_y": bounds.origin.y,
-            "bounds_width": bounds.size.width,
-            "bounds_height": bounds.size.height,
-        ]
+        ]) { current, _ in current }
     }
 }
 
@@ -65,6 +84,19 @@ func documentWindow(_ pid: Int32) -> [String: Any]? {
     return nil
 }
 
+if CommandLine.arguments.dropFirst().first == "--self-test" {
+    // 纯几何用例，不读取会话或触碰窗口。
+    let left = displayGeometry(1, CGRect(x: 0, y: 0, width: 1400, height: 900))
+    let right = displayGeometry(2, CGRect(x: 1400, y: -100, width: 1600, height: 1000))
+    let center = CGPoint(x: 1700, y: -50)
+    precondition(containingDisplay(center, [left, right]) == 2)
+    precondition(containingDisplay(.zero, [left, right]) == 1)
+    precondition(containingDisplay(center, [left]) == 0)
+    precondition(containingDisplay(center, [right, right]) == 0)
+    print("synthetic geometry: 4 passed")
+    exit(0)
+}
+
 let pid = CommandLine.arguments.count > 1 ? Int32(CommandLine.arguments[1]) ?? 0 : 0
 let displays = activeDisplays()
 var payload: [String: Any] = ["schema": schema, "pid": Int(pid), "displays": displays]
@@ -75,14 +107,7 @@ if pid > 0, let window = documentWindow(pid),
    let x = window["x"] as? Double, let y = window["y"] as? Double,
    let width = window["width"] as? Double, let height = window["height"] as? Double {
     let center = CGPoint(x: x + width / 2, y: y + height / 2)
-    let containing = displays.first { display in
-        guard let bx = display["bounds_x"] as? Double,
-              let by = display["bounds_y"] as? Double,
-              let bw = display["bounds_width"] as? Double,
-              let bh = display["bounds_height"] as? Double else { return false }
-        return CGRect(x: bx, y: by, width: bw, height: bh).contains(center)
-    }
     payload["window"] = window
-    payload["window_display_id"] = containing?["display_id"] ?? 0
+    payload["window_display_id"] = containingDisplay(center, displays)
 }
 emit(payload)
