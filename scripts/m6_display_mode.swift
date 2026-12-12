@@ -68,6 +68,9 @@ func documentWindow(_ pid: Int32) -> [String: Any]? {
 let pid = CommandLine.arguments.count > 1 ? Int32(CommandLine.arguments[1]) ?? 0 : 0
 let displays = activeDisplays()
 var payload: [String: Any] = ["schema": schema, "pid": Int(pid), "displays": displays]
+// 只取最后一次人机输入距今的秒数，不采集按键或鼠标事件。
+payload["idle_seconds"] = CGEventSource.secondsSinceLastEventType(
+    .hidSystemState, eventType: CGEventType(rawValue: ~0)!)
 if pid > 0, let window = documentWindow(pid),
    let x = window["x"] as? Double, let y = window["y"] as? Double,
    let width = window["width"] as? Double, let height = window["height"] as? Double {
