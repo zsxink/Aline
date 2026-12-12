@@ -14,10 +14,11 @@ from m1_trace_metrics import TRACE_UNCERTAINTY_NS, load_tables, parse_toc, parse
 from m1_trace_record import MARKER, TABLES, build_export_argv, build_record_argv, sha256
 from m6_mode_switch_trace import frame_links, load_presentation, raw, submission_for_frame
 from m6_daily_metrics import process_peak, stall
+from m6_daily_calibration import check_empty_control, startup_receipt, trace_control
 from sample_m1_performance import TRACE_TIME_LIMIT, _require_activation, _require_display_ready, fixed_utf8
 from validation_output import ROOT
 
-SCHEMA = "aline-m6-daily-pair/v2"
+SCHEMA = "aline-m6-daily-pair/v3"
 SIZES = {"32KiB": 32768, "128KiB": 131072}
 DAILY_OPS = ("open", "input:12:X", "commit", "find:Section", "switch:source",
              "find:Section", "switch:visual", "undo-all")
@@ -65,6 +66,11 @@ def plan(manifest_path, condition):
     changed = data[:12] + b"X" + data[12:]
     return data, {
         "schema": SCHEMA, "scenario": scenario, "condition": condition,
+        "temperature_scope": {"cold": "fresh-process-no-prior-document-open",
+                              "hot": "same-process-complete-document-warmup",
+                              "render_control": "empty-window-after-trace-attach",
+                              "application_startup": "separate-spawn-to-probe-ready-not-first-present",
+                              "filesystem_cache": "uncontrolled-fixture-read-and-copied-by-host"},
         "fixture_sha256": item["sha256"], "manifest_sha256": sha256(manifest_path),
         "expected_edit_sha256": hashlib.sha256(changed).hexdigest(),
         "expected_matches": changed.count(b"Section"),
@@ -81,7 +87,7 @@ def validate_probe(rows, launch, plan_data):
     layouts = [row for row in rows if row["kind"] == "stage"]
     rows = [row for row in rows if row["kind"] != "stage"]
     kinds = [row["kind"] for row in rows]
-    require(kinds == ["run", "gate"] + ["op"] * len(EXPECTED) + ["case", "method", "done"],
+    require(kinds == ["run", "gate", "empty-calibration"] + ["op"] * len(EXPECTED) + ["case", "method", "done"],
             "探针记录缺失、重复、乱序或存在预热/操作错误")
     gate = rows[1]
     require(gate["kind"] == "gate" and gate["pid"] == str(pid) and gate["run_id"] == run_id,
@@ -144,7 +150,7 @@ def validate_probe(rows, launch, plan_data):
                     and row["candidate_frames"].split(",")[0] == row["frames"],
                     "应用帧号无效或重绘替换了提交锚点")
     require(len({r["window_id"] for r in operations}) == 1, "操作跨越多个窗口")
-    return int(gate["epoch_ns"]), operations
+    return int(gate["epoch_ns"]), operations, rows[2]
 
 
 def trace_inputs(directory, pid, gate_ns):
@@ -266,14 +272,14 @@ def first_display(toc, tables, frames, row, buffers):
     return selected
 
 
-def link_operations(toc, tables, frames, operations):
+def link_operations(toc, tables, frames, operations, control_buffer):
     # M1 的线程格式允许子串匹配；这里 42 不能匹配 421，显式进程与线程也不得互相矛盾。
     def belongs(row):
         pids = re.findall(r"\((\d+)\)", row["process"]["fmt"])
         pids += re.findall(r"pid:\s*(\d+)", row["thread"]["fmt"])
         return set(pids) == {str(toc["pid"])}
     tables = {**tables, "request": {"rows": [r for r in tables["request"]["rows"] if belongs(r)]}}
-    buffers, result = set(), []
+    buffers, result = {control_buffer}, []
     previous_display = 0
     for index, (row, (_, mode, _, stage)) in enumerate(zip(operations, EXPECTED)):
         start, end = int(row["trigger_epoch_ns"]), int(row["action_end_epoch_ns"])
@@ -312,7 +318,7 @@ def finish(directory, plan_data, kind, build_path, build, *, smoke=False):
     require(specification.read_bytes() == materialize(plan_data, kind, directory).encode()
             and sha256(specification) == launch["spec_sha256"], "规格或预热序列不符")
     require(evidence_file(directory, "done").read_text() == "ok", "原生探针未成功结束")
-    gate, operations = validate_probe(parse_tsv(evidence_file(directory, "raw.tsv")), launch, plan_data)
+    gate, operations, control = validate_probe(parse_tsv(evidence_file(directory, "raw.tsv")), launch, plan_data)
     require(sha256(evidence_file(directory, "fixture.md")) == plan_data["fixture_sha256"]
             and sha256(evidence_file(directory, "memory/measured.final.bin"))
             == plan_data["expected_edit_sha256"], "盘上夹具或提交后的内存补丁不符")
@@ -338,16 +344,20 @@ def finish(directory, plan_data, kind, build_path, build, *, smoke=False):
             "测试窗口不在前台显示器")
     presentation = load_presentation(evidence_file(directory, "presentation.tsv"))
     frames = application_frames(presentation, operations)
+    empty = check_empty_control(control, launch, gate, operations, presentation)
+    startup = startup_receipt(launch, gate)
     if smoke:
         return {"diagnostic_only": True, "release_matrix_complete": False, "trace_collected": False,
                 "run_id": launch["run_id"], "pid": pid, "operations": len(operations),
                 "application_frames": len(presentation)}
     toc, tables = trace_inputs(directory, pid, gate)
-    return {"temperature": kind, "pid": pid, "run_id": launch["run_id"],
+    calibration = trace_control(toc, tables, control, empty)
+    return {"startup": startup, "empty_control": calibration, "temperature_scope": plan_data["temperature_scope"],
+            "temperature": kind, "pid": pid, "run_id": launch["run_id"],
             "app_sha256": launch["binary_sha256"], "spec_sha256": launch["spec_sha256"],
             "raw_sha256": sha256(directory / "raw.tsv"),
             "presentation_sha256": sha256(directory / "presentation.tsv"),
-            "operations": link_operations(toc, tables, frames, operations),
+            "operations": link_operations(toc, tables, frames, operations, calibration["command_buffer"]),
             "app_rss": process_peak(receipt, pid),
             "main_thread_stall": stall(toc, tables, int(operations[0]["trigger_epoch_ns"]),
                                        int(operations[-1]["display_cutoff_epoch_ns"])),

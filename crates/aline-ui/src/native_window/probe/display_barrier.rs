@@ -9,6 +9,8 @@ use std::rc::{Rc, Weak};
 
 use gpui::Window;
 
+use super::StageTimer;
+
 const FRAME_TURNS: u8 = 6;
 
 /// 每个操作各自持有回调计数；操作退出即使上轮有未消费回调也无法推进下一轮。
@@ -53,9 +55,68 @@ fn advance(token: &Weak<Cell<u8>>) -> bool {
     turns.get() < FRAME_TURNS
 }
 
+/// 连接 trace 后的空窗口对照。只记录第一帧的提交身份，不能作为文档呈现样本。
+pub(super) struct EmptyCalibration {
+    started: StageTimer,
+    first_frame: Option<u64>,
+    barrier: Option<DisplayBarrier>,
+}
+
+impl EmptyCalibration {
+    pub(super) fn new() -> Self {
+        Self {
+            started: StageTimer::start(),
+            first_frame: None,
+            barrier: None,
+        }
+    }
+
+    pub(super) fn observe(&mut self, frame: Option<u64>) {
+        if self.first_frame.is_none() {
+            self.first_frame = frame;
+        }
+    }
+
+    pub(super) fn ready(&mut self, window: &Window) -> bool {
+        if self.first_frame.is_none() {
+            return false;
+        }
+        self.barrier
+            .get_or_insert_with(|| {
+                DisplayBarrier::start(window, StageTimer::start().finish().started_epoch_ns)
+            })
+            .ready()
+    }
+
+    pub(super) fn receipt(self, run_id: &str, window_id: u64) -> Option<String> {
+        let barrier = self.barrier?;
+        let frame = self.first_frame?;
+        if !barrier.ready() {
+            return None;
+        }
+        let timing = self.started.finish();
+        Some(format!(
+            "kind=empty-calibration\trun_id={run_id}\tpid={}\twindow_id={window_id}\tframe_id={frame}\tstarted_epoch_ns={}\tcutoff_epoch_ns={}\tdisplay_turns={}",
+            std::process::id(),
+            timing.started_epoch_ns,
+            timing.finished_epoch_ns,
+            barrier.turns()
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_calibration_cannot_relabel_a_later_redraw_or_finish_without_barrier() {
+        let mut calibration = EmptyCalibration::new();
+        calibration.observe(Some(4));
+        calibration.observe(Some(5));
+        assert_eq!(calibration.first_frame, Some(4));
+        assert!(calibration.receipt("test", 1).is_none());
+    }
 
     #[test]
     fn display_barrier_requires_distinct_turns_and_isolates_expired_callbacks() {

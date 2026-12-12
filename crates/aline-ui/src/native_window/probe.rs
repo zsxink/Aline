@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use aline_app_core::LARGE_SOURCE_REASON_KEY;
 use aline_buffer::SrcSelection;
 use aline_edit::FindCase;
-use display_barrier::DisplayBarrier;
+use display_barrier::{DisplayBarrier, EmptyCalibration};
 use gpui::{Context, SharedString, Window};
 
 use crate::EditorMode;
@@ -169,6 +169,7 @@ enum M6Expect {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum M6Phase {
     Start,
+    Calibrating,
     WaitingOpen,
     Ready,
     WaitingFrame,
@@ -205,6 +206,7 @@ struct M6Active {
 
 struct M6Run {
     phase: M6Phase,
+    calibration: Option<EmptyCalibration>,
     index: usize,
     active: Option<M6Active>,
     opened: bool,
@@ -521,6 +523,10 @@ impl ProbeState {
 
     /// 第一份待测元素树开始构造；后续重绘不覆盖同一动作的开始时间。
     pub(super) fn begin_render(&mut self, presentation_frame: Option<u64>) -> Option<u64> {
+        if let Some(control) = self.m6.as_mut().and_then(|run| run.calibration.as_mut()) {
+            control.observe(presentation_frame);
+            return None;
+        }
         // 第一帧可能被合成器丢弃。只在已武装的同一操作内记录自然重绘，
         // 不替换提交帧号，也不把重绘冒充新的样本或重新开始计时。
         if let Some(active) = self.m6.as_mut().and_then(|run| run.active.as_mut())
@@ -648,6 +654,7 @@ impl ProbeState {
     fn m6_begin(&mut self) {
         self.m6 = Some(M6Run {
             phase: M6Phase::Start,
+            calibration: None,
             index: 0,
             active: None,
             opened: false,
@@ -1016,6 +1023,17 @@ impl NativeDocumentWindow {
         let phase = probe.m6.as_ref().map_or(M6Phase::Start, |run| run.phase);
         match phase {
             M6Phase::Start => {
+                // 两臂同口径：新进程只在首次触碰夹具前请求一次空窗口对照。
+                // 不改变 M1、未请求校准的 M6、同进程正式热态重放的路径。
+                if probe.index == 0
+                    && std::env::var("ALINE_M6_PROBE_CALIBRATE").as_deref() == Ok("empty-window")
+                    && let Some(run) = probe.m6.as_mut()
+                {
+                    run.phase = M6Phase::Calibrating;
+                    run.calibration = Some(EmptyCalibration::new());
+                    cx.notify();
+                    return false;
+                }
                 if let Some(run) = probe.m6.as_mut() {
                     run.phase = M6Phase::Ready;
                     run.index = 0;
@@ -1025,6 +1043,40 @@ impl NativeDocumentWindow {
                     run.final_captured = false;
                 }
                 self.m6_execute_next(probe, &case, window, cx);
+                false
+            }
+            M6Phase::Calibrating => {
+                let ready = probe
+                    .m6
+                    .as_mut()
+                    .and_then(|run| run.calibration.as_mut())
+                    .is_some_and(|control| control.ready(window));
+                if !ready {
+                    // 未收到真实渲染则绝不开始工作负载，宿主有独立进程时限。
+                    return false;
+                }
+                let receipt = probe
+                    .m6
+                    .as_mut()
+                    .and_then(|run| run.calibration.take())
+                    .and_then(|control| {
+                        control.receipt(&probe.run_id, window.window_handle().window_id().as_u64())
+                    });
+                if let Some(line) = receipt
+                    && self
+                        .state
+                        .session()
+                        .and_then(|session| session.document())
+                        .is_none()
+                    && let Some(run) = probe.m6.as_mut()
+                {
+                    probe.lines.push(line);
+                    run.phase = M6Phase::Ready;
+                } else {
+                    probe.error("空窗口校准前已有文档或缺失校准帧".to_owned());
+                    probe.write_output();
+                    return true;
+                }
                 false
             }
             M6Phase::WaitingOpen => {

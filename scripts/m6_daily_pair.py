@@ -63,6 +63,8 @@ def launch_probe(app, env, directory, launch, tools, smoke):
     write_json(directory / "display-before.json", before)
     with (directory / "native.stdout").open("xb") as stdout, (directory / "native.stderr").open("xb") as stderr:
         deadline = time.monotonic() + 8
+        spawn_epoch = time.time_ns()
+        spawn_clock = time.monotonic_ns()
         process = subprocess.Popen([str(app)], env=env, cwd=ROOT, stdout=stdout, stderr=stderr)
         watchdog = threading.Timer(max(0, deadline - time.monotonic()), process.kill)
         if smoke:
@@ -70,8 +72,10 @@ def launch_probe(app, env, directory, launch, tools, smoke):
         try:
             pid = process.pid
             launch.update({"pid": pid, "smoke": smoke})
-            write_json(directory / "launch.json", launch)
             ready = _wait_text(directory / "gate.ready", 3 if smoke else 15, "gate.ready", r"pid=(\d+)")
+            launch.update({"spawn_epoch_ns": spawn_epoch, "gate_ready_epoch_ns": time.time_ns(),
+                           "spawn_to_probe_ready_ns": time.monotonic_ns() - spawn_clock})
+            write_json(directory / "launch.json", launch)
             require(int(ready.group(1)) == pid and process.poll() is None, "gate 准备记录 PID 不符")
             check_display(tools)
             activation = _window_activation(tools / "state", pid, 1200 if smoke else 5000)
@@ -130,6 +134,7 @@ def collect(fixture, data, kind, directory, tools, build_path, build, smoke):
                   "APP_SHA256": digest, "SPEC_SHA256": launch["spec_sha256"]}
         env.update({f"ALINE_M1_PROBE_{key}": str(value) for key, value in values.items()})
         env["ALINE_M6_PRESENTATION_EVIDENCE_DIR"] = str(directory)
+        env["ALINE_M6_PROBE_CALIBRATE"] = "empty-window"
         launch_probe(app, env, directory, launch, tools, smoke)
     if not smoke:
         export_trace(directory / "record.trace", directory / "trace")

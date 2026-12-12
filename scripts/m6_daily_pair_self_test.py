@@ -57,6 +57,8 @@ def synthetic(directory, kind, data, build_path, build):
     binary = build["binary"]["sha256"]
     write_json(directory / "launch.json", {"temperature": kind, "pid": pid, "run_id": run,
                "spec_sha256": spec_hash, "binary_sha256": binary, "smoke": False,
+               "spawn_epoch_ns": EPOCH - 200 * MS, "gate_ready_epoch_ns": EPOCH - 100 * MS,
+               "spawn_to_probe_ready_ns": 100 * MS,
                "fixture_sha256": data["fixture_sha256"], "build_sha256": sha256(build_path)})
     write_json(directory / "exit.json", {"exit_code": 0, "pid": pid, "smoke": False,
                "binary_sha256": binary, "app_rss": {"pid": pid, "method": "darwin-wait4-ru_maxrss",
@@ -81,9 +83,14 @@ def synthetic(directory, kind, data, build_path, build):
                "stderr_sha256": sha256(directory / "trace.stderr"), "error": None, "recording_started": True})
     (directory / "gate").write_text(str(EPOCH + 2 * MS))
     raw = [f"kind=run\trun_id={run}\tapp_sha256={binary}\tspec_sha256={spec_hash}\tpid={pid}",
-           f"kind=gate\trun_id={run}\tpid={pid}\tepoch_ns={EPOCH + 3 * MS}"]
+           f"kind=gate\trun_id={run}\tpid={pid}\tepoch_ns={EPOCH + 3 * MS}",
+           f"kind=empty-calibration\trun_id={run}\tpid={pid}\twindow_id=99\tframe_id=2"
+           f"\tstarted_epoch_ns={EPOCH + 4 * MS}\tcutoff_epoch_ns={EPOCH + 30 * MS}\tdisplay_turns=6"]
     identity = f"run_id={run}\tcase=measured\tcondition=32KiB\ttemperature={kind}\tsample_id=1"
     frames = ["\t".join(PRESENTATION_FIELDS)]
+    frames.append(f"2\t{6 * MS}\t{EPOCH + 6 * MS}\t0\t0\tnone\t960\t672\t99")
+    if kind == "hot":
+        frames.append(f"3\t{35 * MS}\t{EPOCH + 35 * MS}\t1\t0\tvisual\t960\t672\t99")
     tables = {key: [] for key in TABLES}
     for kind_name, identifier, begin, end in (("individual_iteration", "r1_i1", 60, 80),
                                               ("waiting_for_events", "r1_i1_w1", 63, 78)):
@@ -119,6 +126,16 @@ def synthetic(directory, kind, data, build_path, build):
         tables["display"].append({"start": t + 12 * MS, "duration": 16 * MS, "display-name": "test",
                                   "event-label": f"{process}:Frame {i+1}:Surface 9",
                                   "cpu-to-display-latency": 6 * MS})
+    # 空窗口对照使用独立缓冲，故意保留实测首条 assignment 的矛盾，不计样本。
+    tables["submissions"].append({"cmdbuffer-id": 99, "process": process, "start": 7 * MS,
+                                  "duration": MS, "event-label": 'Committed "aline-frame-2" with 1 encoder'})
+    tables["assignment"].append({"cmdbuffer-id": 99, "pid": pid, "has-present": 0, "commit-time": 8 * MS,
+                                 "frame-number": 100, "present-surface-id": 0})
+    tables["request"].append({"cmdbuffer-id": 99, "surface-id": 19, "process": process,
+                              "thread": f"pid: {pid}", "timestamp": 9 * MS})
+    tables["display"].append({"start": 18 * MS, "duration": 10 * MS, "display-name": "test",
+                              "event-label": f"{process}:Frame 100:Surface 19",
+                              "cpu-to-display-latency": 10 * MS})
     raw.extend([f"kind=case\t{identity}\texpect=Visual\topen_mode=Visual\topen_behavior={STEPS[0][-1]}"
                 "\tfinal_file=measured.final.bin\tfinal_revision=2\tfinal_mode=Visual\tfinal_captured=true",
                 "kind=method", "kind=done"])
@@ -168,6 +185,9 @@ class DailyTests(unittest.TestCase):
         synthetic(hot, "hot", self.data, self.path, self.build)
         for result in (self.replay(), finish(hot, self.data, "hot", self.path, self.build)):
             self.assertTrue(result["diagnostic_only"])
+            self.assertFalse(result["empty_control"]["counted_as_sample"])
+            self.assertTrue(result["empty_control"]["assignment_ca_conflict"])
+            self.assertEqual(result["startup"]["spawn_to_probe_ready_ns"], 100 * MS)
             self.assertEqual(result["main_thread_stall"]["duration_ns"], 3 * MS)
             self.assertEqual(result["app_rss"]["peak_rss_bytes"], 4096)
             self.assertFalse(result["release_matrix_complete"])
@@ -190,7 +210,7 @@ class DailyTests(unittest.TestCase):
             "frames=10\tcandidate_frames=10", "frames=9\tcandidate_frames=9,10", 1))
         path = self.directory / "presentation.tsv"
         lines = path.read_text().splitlines()
-        lines.insert(1, f"9\t{53*MS}\t{EPOCH + 53*MS}\t5\t0\tvisual\t960\t672\t99")
+        lines.insert(2, f"9\t{53*MS}\t{EPOCH + 53*MS}\t5\t0\tvisual\t960\t672\t99")
         path.write_text("\n".join(lines) + "\n")
         self.tables["submissions"].insert(0, {"cmdbuffer-id": 100, "process": "aline (42)",
             "start": 53 * MS, "duration": MS, "event-label": 'Committed "aline-frame-9" with 1 encoder'})
@@ -255,13 +275,58 @@ class DailyTests(unittest.TestCase):
     def test_replay_each_arm_but_never_accept_partial_pair(self):
         synthetic(self.root / "hot", "hot", self.data, self.path, self.build)
         raw = self.directory / "raw.tsv"
-        raw.write_text(raw.read_text().replace("display_turns=6", "display_turns=0", 1))
+        raw.write_text(raw.read_text().replace("candidate_frames=10\tdisplay_turns=6", "candidate_frames=10\tdisplay_turns=0", 1))
         for replay in (False, True):
             with self.assertRaisesRegex(ValueError, "cold.*帧屏障"):
                 evaluate_pair(self.root, self.data, self.path, self.build, replay=replay)
         self.assertTrue((self.root / "hot/diagnostic.json").exists())
         self.assertTrue((self.root / "cold/rejected.json").exists())
         self.assertFalse((self.root / "cold/diagnostic.json").exists())
+
+    def test_empty_control_cannot_be_missing_duplicated_or_borrowed(self):
+        for key in ("assignment", "request", "display", "submissions"):
+            rows = self.tables[key]
+            for invalid in (rows[:-1], rows + [rows[-1]]):
+                with self.subTest(key=key, count=len(invalid)):
+                    self.write_table(key, invalid)
+                    with self.assertRaises(ValueError):
+                        self.replay()
+                    self.write_table(key, rows)
+        for key, field, value in [
+            ("request", "thread", "pid: 421"), ("assignment", "pid", 421),
+            ("submissions", "process", "aline (421)"), ("display", "start", 52 * MS),
+            ("request", "timestamp", 5 * MS), ("display", "event-label", "aline (42):Frame 101:Surface 19")]:
+            with self.subTest(key=key, field=field):
+                rows = self.tables[key]
+                self.write_table(key, rows[:-1] + [{**rows[-1], field: value}])
+                with self.assertRaises(ValueError):
+                    self.replay()
+                self.write_table(key, rows)
+        for file, old, new in [
+            ("raw.tsv", "window_id=99", "window_id=98"),
+            ("raw.tsv", "frame_id=2", "frame_id=10"),
+            ("raw.tsv", "kind=empty-calibration", "kind=missing"),
+            ("raw.tsv", f"cutoff_epoch_ns={EPOCH + 30 * MS}", f"cutoff_epoch_ns={EPOCH + 51 * MS}"),
+            ("raw.tsv", "frames=10\tcandidate_frames=10", "frames=2\tcandidate_frames=2"),
+            ("presentation.tsv", "\t0\t0\tnone", "\t1\t0\tvisual"),
+            ("launch.json", '"spawn_to_probe_ready_ns": 100000000', '"spawn_to_probe_ready_ns": 1')]:
+            with self.subTest(old=old):
+                path = self.directory / file
+                original = path.read_text()
+                self.assertIn(old, original)
+                path.write_text(original.replace(old, new, 1))
+                with self.assertRaises(ValueError):
+                    self.replay()
+                path.write_text(original)
+
+    def test_control_does_not_reclassify_first_workload_frame(self):
+        # 若工作负载尚未触发，不能把提前出现的正文当作冷开后的内容帧。
+        path = self.directory / "presentation.tsv"
+        lines = path.read_text().splitlines()
+        lines.insert(2, f"3\t{35*MS}\t{EPOCH+35*MS}\t1\t0\tvisual\t960\t672\t99")
+        path.write_text("\n".join(lines) + "\n")
+        with self.assertRaisesRegex(ValueError, "预热身份"):
+            self.replay()
 
     def test_reject_bad_raw_and_identities(self):
         for file, old, new in [
