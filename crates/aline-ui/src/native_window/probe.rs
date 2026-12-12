@@ -217,6 +217,7 @@ struct M6Active {
 }
 
 struct M6Run {
+    resource_wait: Option<Instant>,
     phase: M6Phase,
     calibration: Option<EmptyCalibration>,
     pending_find: Option<PendingFind>,
@@ -689,6 +690,7 @@ impl ProbeState {
 
     fn m6_begin(&mut self) {
         self.m6 = Some(M6Run {
+            resource_wait: None,
             phase: M6Phase::Start,
             calibration: None,
             pending_find: None,
@@ -1306,6 +1308,20 @@ impl NativeDocumentWindow {
             self.m6_finish_case(probe, case, window, cx);
             return;
         };
+        // 只调整隔离探针发出输入的时机，不阻塞、不延迟生产任务。
+        // 真实重叠仍须由后台终结时间和同一子进程的独立观测证明。
+        if case.condition == "resource-render"
+            && matches!(op, M6Op::Input { .. })
+            && !self.asset_preview.render_started()
+            && let Some(run) = probe.m6.as_mut()
+        {
+            if run.resource_wait.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(3)
+            {
+                probe.error("resource-render: 未观察到后台渲染".into());
+                self.m6_abort_case(probe, window, cx);
+            }
+            return;
+        }
         let mut active = M6Active {
             op_index,
             op: op.clone(),

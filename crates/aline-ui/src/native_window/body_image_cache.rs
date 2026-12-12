@@ -91,6 +91,21 @@ impl BodyImageCache {
         }
     }
 
+    pub(super) fn witness(&self, destination: &str) -> Option<super::resource_evidence::Witness> {
+        let frame = self.trace.as_ref()?;
+        let ticket = self.traces.get(destination)?;
+        let stage = match self.entries.get(destination) {
+            Some(Some(_)) => "visible-ready",
+            Some(None) => "visible-fallback",
+            None => "visible-pending",
+        };
+        Some(super::resource_evidence::Witness(
+            frame.clone(),
+            ticket.clone(),
+            stage,
+        ))
+    }
+
     /// 可视行只查询缓存。首次请求由当前阅读面持有，离开阅读面即停止采纳。
     pub(super) fn request(
         cache: &Rc<RefCell<Self>>,

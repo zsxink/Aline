@@ -8,6 +8,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const CAPACITY: usize = 4096;
@@ -29,6 +30,7 @@ pub(super) struct Frame {
 pub(super) struct Ticket {
     id: u64,
     requested: u64,
+    render_start: Arc<OnceLock<Instant>>,
     kind: &'static str,
     origin: Instant,
     send: SyncSender<Event>,
@@ -104,6 +106,7 @@ impl Frame {
         let ticket = Ticket {
             id,
             requested: self.id,
+            render_start: Arc::default(),
             kind,
             origin: self.origin,
             send: self.send.clone(),
@@ -119,7 +122,16 @@ impl Frame {
 
 impl Ticket {
     pub(super) fn mark(&self, stage: &'static str) {
+        if stage == "render-start" {
+            let _ = self.render_start.set(Instant::now());
+        }
         self.record(0, stage);
+    }
+
+    pub(super) fn rendering_started(&self) -> bool {
+        self.render_start
+            .get()
+            .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(5))
     }
 
     fn record(&self, frame: u64, stage: &'static str) {
@@ -137,6 +149,23 @@ impl Ticket {
             elapsed_ns,
             epoch_ns,
         });
+    }
+}
+
+/// 只把已有元素的实际子边界与当帧裁剪区相交的记录交给显示关联，不添加布局层。
+pub(super) struct Witness(pub(super) Frame, pub(super) Ticket, pub(super) &'static str);
+
+impl Witness {
+    pub(super) fn observe(self, parent: gpui::Div) -> gpui::Div {
+        use gpui::px;
+        parent.on_children_prepainted(move |children, window, _| {
+            if let Some(last) = children.last() {
+                let visible = last.intersect(&window.content_mask().bounds);
+                if visible.size.width > px(0.) && visible.size.height > px(0.) {
+                    self.0.show(&self.1, self.2);
+                }
+            }
+        })
     }
 }
 

@@ -412,6 +412,28 @@ impl AssetPreview {
         })
     }
 
+    pub(super) fn render_started(&self) -> bool {
+        self.traces
+            .values()
+            .any(|ticket| ticket.rendering_started())
+    }
+
+    pub(super) fn witness(&self, row: usize) -> Option<super::resource_evidence::Witness> {
+        let frame = self.trace.as_ref()?;
+        let key = PreviewKey::block(row);
+        let ticket = self.traces.get(&key)?;
+        let stage = match self.entries.get(&key) {
+            Some(Some(_)) => "visible-ready",
+            Some(None) => "visible-fallback",
+            None => "visible-pending",
+        };
+        Some(super::resource_evidence::Witness(
+            frame.clone(),
+            ticket.clone(),
+            stage,
+        ))
+    }
+
     pub(super) fn element(
         &self,
         key: PreviewKey,

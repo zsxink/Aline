@@ -1980,7 +1980,19 @@ impl ReaderSurface {
                     .child(text_wrap);
                 let images = self.row_images(document, leaves, window, cx);
                 if images.is_empty() {
-                    line.into_any_element()
+                    // 单图行的最后一个子元素是保留下来的替代文字。
+                    let witness = if self.probe_rows.is_some()
+                        && let [leaf] = leaves.as_slice()
+                        && leaf.kind == LeafKind::Image
+                    {
+                        leaf.destination
+                            .as_deref()
+                            .and_then(|target| self.images.borrow().witness(target))
+                    } else {
+                        None
+                    };
+                    line.when_some(witness, |line, witness| witness.observe(line))
+                        .into_any_element()
                 } else {
                     // 行内混排图片无法嵌进单一 `StyledText`：图片显示在文字上方，
                     // 替代文字仍在同一行保留，命中与锚点映射不受影响。
@@ -1999,6 +2011,9 @@ impl ReaderSurface {
                                         body_image_element_id(source_start, index),
                                         destination.clone(),
                                         on_context.clone(),
+                                        self.probe_rows.as_ref().and_then(|_| {
+                                            self.images.borrow().witness(destination)
+                                        }),
                                     )
                                 }),
                         )
@@ -2497,6 +2512,10 @@ impl ReaderSurface {
                 )
             })
             .child(block)
+            .when_some(
+                preview.as_ref().and_then(|_| assets.witness(row)),
+                |content, witness| witness.observe(content),
+            )
             .children(preview);
         let element_id =
             SharedString::from(format!("reader-row-{}-{source_start}", self.generation));
@@ -3272,6 +3291,7 @@ fn body_image_element(
     element_id: gpui::ElementId,
     destination: SharedString,
     on_context: Rc<ContextCallback>,
+    witness: Option<super::resource_evidence::Witness>,
 ) -> AnyElement {
     use super::body_image_cache::fitted_size;
 
@@ -3282,6 +3302,7 @@ fn body_image_element(
         .flex()
         .justify_center()
         .pb(px(8.0))
+        .when_some(witness, |parent, witness| witness.observe(parent))
         .child(
             img(source)
                 .id(element_id)
