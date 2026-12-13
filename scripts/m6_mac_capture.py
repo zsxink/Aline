@@ -37,6 +37,8 @@ REVIEWED = {
         [80, '桌面未空闲 20 秒或无有效读数，停止采集', '5f5d5e087063b2a7d693b45ac7d6235f30826ad8d691078f06198067f18c3270', 'da21790dce7a61b1e38eb5d2c4f80eb9aeb4a9f197410847802042cd0e0dc189'],
         [128, 'trace-record-timeout-60s', '7dabafd0339a978b152003a4a063fa03474ec0733c9a375f94c4ee649c3b8c43', '9e70b7f2a626b658eb2860a7d8e3cd9ccb3d6282e4d6e905eaefc70a3a68f3a2'],
         [131, '跨窗口、文档或版本显示', 'b05a40718db05c03620d525e1d1a1ff046cd10c7322ed565186049a433214c99', '54b48d7000dceb88e94a1cc2c85e0e0ce0de354dd443eb8b5f6e03e52c4da01b'],
+        [152, '时钟校准漂移过大', 'ad5b8891388c28b1fb9c80e9ed1e15558df4ad9e7df86aa7b7dcc098408dd4b1', '02a946feaaf68c1acc356b2486671a1f8c768cc2a301f6d25d478693dcdca2e5'],
+        [154, '桌面未空闲 20 秒或无有效读数，停止采集', 'd8dce10fc841ea931041ba83b96e72ce235c92cce1dd5de1afc417431621e100', 'e1202dcc55e8612dbfa834c749b08225490c8ee313ea9e12fc7c74f4b7c82824'],
     ], "edit28": [],
     "focus": [
         [5,"时钟校准漂移过大","cb31b3871f8023f29ce8f57d7fb3d481cbe1e01ee68e0a7126ca6bac7a91d39a","a28ca6470273e3596d052d919d475ce77b5691b01b95cd7f89f57b86b849f626"],
@@ -263,14 +265,21 @@ def recover(base, family, args):
                             and evidence_file(d, "trace.recording.json").is_file(), "录制超时缺项不符")
                 elif reason == "桌面未空闲 20 秒或无有效读数，停止采集":
                     # 已固定检查点和完整目录摘要；输入活动不能离线重现，只复核缺证。
-                    require(family in FULL and failure["type"] == "ValueError"
-                            and isinstance(error, FileNotFoundError) and Path(error.filename) == d / "exit.json"
-                            and not (d / "display-after.json").exists()
-                            and not (d / "diagnostic.json").exists()
-                            and not (d.parent / "diagnostic.json").exists()
-                            and json_object(evidence_file(d, "launch.json"))["build_sha256"] == FULL_BUILD
-                            and evidence_file(d, "done").read_text() == "ok"
-                            and evidence_file(d, "display-active.json").is_file(), "桌面中断缺项不符")
+                    if isinstance(error, FileNotFoundError) and Path(error.filename) == d / "launch.json":
+                        # 二次空闲检查在写 display-before 和启动应用之前拒绝，只留夹具。
+                        require(family == "asset28" and failure["type"] == "ValueError"
+                                and {entry.name for entry in d.iterdir()}
+                                == {"spec.txt", "fixture.md", "memory", "resources"}
+                                and not any((d / "memory").iterdir()), "未启动的资源目录不符")
+                    else:
+                        require(family in FULL and failure["type"] == "ValueError"
+                                and isinstance(error, FileNotFoundError) and Path(error.filename) == d / "exit.json"
+                                and not (d / "display-after.json").exists()
+                                and not (d / "diagnostic.json").exists()
+                                and not (d.parent / "diagnostic.json").exists()
+                                and json_object(evidence_file(d, "launch.json"))["build_sha256"] == FULL_BUILD
+                                and evidence_file(d, "done").read_text() == "ok"
+                                and evidence_file(d, "display-active.json").is_file(), "桌面中断缺项不符")
                 else:
                     require(str(error) == reason, "复算未重现拒收")
             else:
