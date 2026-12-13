@@ -1,0 +1,53 @@
+"""本机验收分态；只用小合成数字，不把自测写成设备测量。"""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from check_m6_mac_gate import compare, evaluate
+from draft_m6_mac_budget import comparison
+
+
+class LocalGateTests(unittest.TestCase):
+    def setUp(self):
+        self.rule = dict(cell="daily32/cold", metric="busy", field="max", op="<=", limit=50,
+                         unit="ns", observe_only=False)
+        self.value = comparison("daily32/cold", "busy", dict(max=50, n=20), 50, field="max")
+
+    def test_missing_and_blocked(self):
+        self.assertEqual(compare([], [self.value])["counts"], {"budget_not_frozen": 1})
+        self.assertEqual(compare([self.rule], [])["counts"], {"not_tested": 1})
+        for wrong in [dict(limit=51), dict(op="<"), dict(unit="ms"), dict(observe_only=True)]:
+            self.assertEqual(compare([dict(self.rule, **wrong)], [self.value])["counts"], {"blocked": 1})
+        self.value["stats"]["n"] = 19
+        self.assertEqual(compare([self.rule], [self.value])["status"], "blocked")
+
+    def test_threshold_and_observation(self):
+        self.assertEqual(compare([self.rule], [self.value])["status"], "passed")
+        self.rule["op"] = "<"
+        self.value.update(op="<", outside_proposal=True)
+        self.assertEqual(compare([self.rule], [self.value])["status"], "over_budget")
+        self.rule.update(observe_only=True)
+        self.value.update(basis="observation-only")
+        self.assertEqual(compare([self.rule], [self.value])["counts"], {"observation_only": 1})
+
+    def test_corruption_and_duplication(self):
+        self.value["stats"]["max"] = 51
+        self.assertEqual(compare([self.rule], [self.value])["status"], "blocked")
+        with self.assertRaises(ValueError):
+            compare([self.rule], [self.value, self.value])
+
+    def test_no_records(self):
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+            result = evaluate(base)
+            self.assertEqual(result["status"], "budget_not_frozen")
+            self.assertEqual(result["v1_release"], "blocked")
+            self.assertEqual(set(result["required_platforms"].values()), {"not_tested"})
+            (base / "m6_m5_local_budget.json").write_text("{}")
+            for family in ("edit", "asset"):
+                (base / f"verify-{family}-01").mkdir()
+            self.assertEqual(evaluate(base)["status"], "blocked")
+
+
+if __name__ == "__main__":
+    unittest.main()
