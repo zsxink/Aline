@@ -33,6 +33,10 @@ REVIEWED = {
     ], "pilot28": [],
     "asset28": [
         [13, '桌面未空闲 20 秒或无有效读数，停止采集', '4a22a4a5a2c94ac57f192804932f943965ba8e93f81bb24e86fe2fecb8820d78', 'c848c10b8b81872c1c6c606194633aee0cbaba680ed557200998d73020cf4cf1'],
+        [30, '显示超出考虑时钟误差的操作边界', '51c5e5647d54d0f01a71cf9e402fb01f1fa0e8a99affb351e5ad0dc0cba3fe92', '3227828bf8ec9db4a5e62dfe7f97c3731e0871d7940c6fe7b87971606832de48'],
+        [80, '桌面未空闲 20 秒或无有效读数，停止采集', '5f5d5e087063b2a7d693b45ac7d6235f30826ad8d691078f06198067f18c3270', 'da21790dce7a61b1e38eb5d2c4f80eb9aeb4a9f197410847802042cd0e0dc189'],
+        [128, 'trace-record-timeout-60s', '7dabafd0339a978b152003a4a063fa03474ec0733c9a375f94c4ee649c3b8c43', '9e70b7f2a626b658eb2860a7d8e3cd9ccb3d6282e4d6e905eaefc70a3a68f3a2'],
+        [131, '跨窗口、文档或版本显示', 'b05a40718db05c03620d525e1d1a1ff046cd10c7322ed565186049a433214c99', '54b48d7000dceb88e94a1cc2c85e0e0ce0de354dd443eb8b5f6e03e52c4da01b'],
     ], "edit28": [],
     "focus": [
         [5,"时钟校准漂移过大","cb31b3871f8023f29ce8f57d7fb3d481cbe1e01ee68e0a7126ca6bac7a91d39a","a28ca6470273e3596d052d919d475ce77b5691b01b95cd7f89f57b86b849f626"],
@@ -208,6 +212,14 @@ def evidence_digest(root):
     return hash_value(records)
 
 
+def failure_label(failure):
+    reason = failure["reason"]
+    if (failure["type"] == "TimeoutExpired" and "m1_trace_record.py" in reason
+            and "'--record'" in reason and reason.endswith("timed out after 60 seconds")):
+        return "trace-record-timeout-60s"
+    return reason
+
+
 def recover(base, family, args):
     _, _, _, _, plan, jobs = args
     rows = []
@@ -237,11 +249,19 @@ def recover(base, family, args):
             failure, = data["failures"]
             require(index == end and sha256(saved) == check_hash and not d.parent.is_symlink()
                     and evidence_digest(d.parent) == rejected_hash and failure["job"] == list(jobs[end])
-                    and failure["reason"] == reason, "拒收原因或指纹变化")
+                    and failure_label(failure) == reason, "拒收原因或指纹变化")
             try:
                 measure(base, family, args, d, jobs[end])
             except (ValueError, FileNotFoundError) as error:
-                if reason == "桌面未空闲 20 秒或无有效读数，停止采集":
+                if reason == "trace-record-timeout-60s":
+                    require(family in FULL and isinstance(error, FileNotFoundError)
+                            and Path(error.filename) == d / "trace.done.json"
+                            and not (d / "trace").exists()
+                            and json_object(evidence_file(d, "exit.json"))["exit_code"] == 0
+                            and json_object(evidence_file(d, "launch.json"))["build_sha256"] == FULL_BUILD
+                            and evidence_file(d, "done").read_text() == "ok"
+                            and evidence_file(d, "trace.recording.json").is_file(), "录制超时缺项不符")
+                elif reason == "桌面未空闲 20 秒或无有效读数，停止采集":
                     # 已固定检查点和完整目录摘要；输入活动不能离线重现，只复核缺证。
                     require(family in FULL and failure["type"] == "ValueError"
                             and isinstance(error, FileNotFoundError) and Path(error.filename) == d / "exit.json"
