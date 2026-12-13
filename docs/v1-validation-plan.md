@@ -457,6 +457,32 @@ PYTHONPATH="scripts:$proof_tree/scripts" python3 -m summarize_long_doc --baselin
 
 两段终态 `v23-matrix-s02/checkpoint.json` SHA-256 `b19258eedea84bbc3a077a235b1bac636a53ffea1f08031e3f73a436077f4f06`。逐项复算 `v23-summary.json` SHA-256 `e9a83da9913123af758130b5cbfb746283ab37e16d9efc80f521e16348ead796`（含冻结、排队、后台、交付、发布、未归属段及各操作全部提案比较）。短对照位于旧源码树相邻独立 `task-4.1-long-doc-control/v21-control`；仅将 v23 调度器与汇总器副本放在该验证目录读取旧版原生路径，SHA 校验老构建和原矩阵投影；不改旧版代码、夹具或旧证据。
 
+**v24 长文开发复验（2026-12-13，仍非 4.2）。** 在 v23 基础上只改阅读器：滚动条绘制和延后回调共用同一次行高提示；按 GPUI 列表的实际宽度判断，宽度变化、零宽再恢复、布局重置和折叠/展开后重建，不改探针时序、输入、预算及夹具。增加同宽与零宽、侧栏变化、行集变更的回归。候选 `75ef6b65ca86cb96320140d678a00c1e0cf2df42`，锁定 macOS arm64 Release SHA-256 `68ad1815905a18ee2d95da4d5563afcb6e191d740ba0a10cf4acd48c7e1db5b6`，构建登记 `9fa6522f47aae079ed29ae6a1d0d6b34428e9fcf7d706d6843f5c6b62b801311`。本机与 v23 同一双屏拓扑，测量仍在内屏。先导三次单列；正式开发复验只投影原计划的三格冷进程，共 60 次有效、无拒收。每组三次，组前确认桌面空闲 ≥60 秒、CPU 空闲 ≥70%、1 分钟负载 <5、供电与屏幕不变；超负载先等、不删除已跑样本。每次续采复算前缀，最终回放 60 份追踪并独立重排。
+
+| 夹具（各 20） | 打开 P95 | 输入首显 P95 | 封口 P95 / 其中后台 P95 | 至就绪屏障 P95 | 最长忙段 max | 应用峰值 RSS max（MiB） |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 MiB | 198.14 | 33.28 | 199.38 / 199.33 | 330.91 | 28.72 | 1242.89 |
+| 4 MiB+1 | 164.43 | 33.53 | 121.91 / 121.86 | 196.20 | 32.40 | 750.03 |
+| 5 MiB 中文 | 257.07 | 33.05 | 245.12 / 245.07 | 417.61 | 42.57 | 1391.53 |
+
+时长单位 ms。三格 **0/60 忙段超 50 ms、封口各格 P95 ≤300 ms**，适用的 19 个提案比较均在范围内；4 MiB 单键处理 max 0.009875 ms。5 MiB 封口中冻结、排队、回送、发布各段 P95 0.00767、0.02888、0.01137、0.00375 ms，完整分布见下述 JSON。5 MiB 至就绪屏障仍为 417.61 ms，不能当成键入延迟，也不是 300 ms 封口的判据。
+
+**保留的取舍。** 相对 v21，4 MiB+1 长忙段 max 从 28.37 增至 32.40 ms。4 MiB 切源码首显 P95 从 50.80 增至 58.57 ms（提案 ≤75 ms），触发到 Metal 提交中位 24.46→30.68 ms；抽查第 1、10、20 轮栈，重置行集后在绘制内补提示，与原来帧末处理的时序不同。5 MiB 启动滚动至首个有效位移显示 P95 从 30.60 增至 41.31 ms（独立观察，无新增门槛），其中 Metal 提交至显示中位 24.94→32.02 ms；连续三帧的两次间隔取较大者，P95 仍为 8.33 ms，帧率中位约 120 fps。这不是持续滚动或硬件输入验收。拓扑、背景负载与组间空闲控制不同，不将全部差异归因为代码。
+
+**复算。** 工作区 39/39、Rust 1862 通过 4 忽略、严格 OpenSpec 22/22、采集自测 18、无头对照 17。先按上述流程核验 v21、v23。以下从 v24 锁定树执行，`v23_tree` 指原 v23 树，`proof_tree` 指含此脚本的证据树，`old_tree` 同上。重新测量用新目录，先跑 `long-doc-smoke`，再用 `long-doc --native-idle --max-launches 3 --seconds 480` 分组启动，后 19 组加 `--resume`，按上文在启动前检查状态。
+
+```sh
+L=logs/validation/m6-v05-performance-release-gate/task-4.1-long-doc
+for arm in pilot matrix; do
+  scope=long-doc; if [ "$arm" = pilot ]; then scope=long-doc-smoke; fi
+  python3 scripts/m6_edit_matrix.py --fixtures "$L/m6-fixtures/scenarios.json" --build "$L/candidate-v24/build-identity.json" --scope "$scope" --output-dir "$L/v24-$arm" --replay
+done
+python3 scripts/m6_commit_cpu.py --long-doc --build "$L/candidate-v24/build-identity.json" --batch "$L/v24-matrix" --output-dir "$L/v24-matrix-cpu"
+PYTHONPATH="scripts:$proof_tree/scripts" python3 -m summarize_list_reuse --v23-tree "$v23_tree" --v21-tree "$old_tree" | shasum -a 256
+```
+
+`v24-matrix/checkpoint.json` SHA-256 `8f8140df4c19156e64c80358f784adeffcc07908632a0e478b10f256b81bb9c5`；`v24-latencies.json` SHA-256 `d42ad661f6341dfc2d47370033ae0e0787bb241af0ba4eccd6fcbaa646f9fc63`。保留原提案历史，不混用多个构建，不以这 60 次代替冻结后整套独立采集。V-06 和其它 V 项不在本次验证范围。
+
 **3.3 其余发布平台（2026-12-13，本轮按用户指示跳过，非通过）。** 以下是指示前完成的预检，保留用于今后正式 V1 取证；不新增非本机验证。 当前 macOS arm64 简中 2× 开发证据见下文。依 V-01 先 macOS，再 Windows/Linux；下面是设备清点、离线交叉检查和用例比对，**未在其他目标设备上运行 Aline**。各目标有效原生样本均为 0，未取得 P50/P95、帧间隔、主线程忙段、应用/子进程峰值或行为判定；不是零耗时、超预算、产品失败或无条件通过。未启动相应采集，无可纳入或拒收的原生试次，未冻结预算，也未改动 V-01 的候选范围。
 
 | 目标 | 预检事实与阻塞 | 继续取证条件 |
