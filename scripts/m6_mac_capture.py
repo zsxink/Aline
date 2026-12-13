@@ -42,6 +42,7 @@ REVIEWED = {
     ], "edit28": [
         [7, 'trace-record-timeout-60s', 'fb46b3d9045f661b15725a340f712e2d1805e91f3d131aa206859b4094a5bb18', '217e2b10665c6944cd33635c4c9d88558a00a73a5e1809d0e8daee4293566ce7'],
         [48, '桌面未空闲 20 秒或无有效读数，停止采集', '05face84d84d6d7e1616f5409bea3b1ab10ad59ede2677cd755f2c45bfab305f', '38d376c1e21414b5394a660cd7ebd11d8fb782cca28ca2935ae815204cdf2c63'],
+        [120, '桌面未空闲 20 秒或无有效读数，停止采集', '9945c603ad0275ed91105987595dcc1f146d7bdbbea06f3c27e6f8f688d71ba7', '750f6d675651cdd41db66cc3d610ef89af9587629d2ff8336bbdeda5dbe12bab'],
     ],
     "focus": [
         [5,"时钟校准漂移过大","cb31b3871f8023f29ce8f57d7fb3d481cbe1e01ee68e0a7126ca6bac7a91d39a","a28ca6470273e3596d052d919d475ce77b5691b01b95cd7f89f57b86b849f626"],
@@ -273,12 +274,18 @@ def recover(base, family, args):
                             and evidence_file(d, "trace.recording.json").is_file(), "录制超时缺项不符")
                 elif reason == "桌面未空闲 20 秒或无有效读数，停止采集":
                     # 已固定检查点和完整目录摘要；输入活动不能离线重现，只复核缺证。
-                    if isinstance(error, FileNotFoundError) and Path(error.filename) == d / "launch.json":
+                    if not (d / "launch.json").exists():
                         # 二次空闲检查在写 display-before 和启动应用之前拒绝，只留夹具。
-                        require(family == "asset28" and failure["type"] == "ValueError"
-                                and {entry.name for entry in d.iterdir()}
-                                == {"spec.txt", "fixture.md", "memory", "resources"}
-                                and not any((d / "memory").iterdir()), "未启动的资源目录不符")
+                        files = {"spec.txt", "fixture.md", "memory"}
+                        if family == "asset28":
+                            files.add("resources")
+                            require(isinstance(error, FileNotFoundError)
+                                    and Path(error.filename) == d / "launch.json", "资源缺项错误")
+                        else:
+                            require(family == "edit28" and str(error) == "没有原始 Instruments 记录包",
+                                    "编辑缺项错误")
+                        require(failure["type"] == "ValueError" and {entry.name for entry in d.iterdir()} == files
+                                and not any((d / "memory").iterdir()), "未启动的目录不符")
                     else:
                         missing_exit = (family in ASSETS and isinstance(error, FileNotFoundError)
                                         and Path(error.filename) == d / "exit.json")
