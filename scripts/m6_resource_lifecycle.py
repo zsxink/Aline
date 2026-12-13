@@ -127,9 +127,9 @@ def observe_short(d, tools, fast):
 
 def run(args):
     base = require_validation_path(args.base)
-    if args.version == 21:
+    if args.version in (21, 24):
         from m6_resource_candidate import candidate, inputs
-        bp, build = candidate(base, 21)
+        bp, build = candidate(base, args.version)
         raw, assets = inputs(base / "fixtures", args.sample)
     else:
         bp = evidence_file(base, "build/build-identity.json")
@@ -147,17 +147,17 @@ def run(args):
             for tool, source in (("state", "m1_display_state"), ("mode", "m6_display_mode"), ("rss", "m6_process_rss")):
                 subprocess.run(["swiftc", "-O", ROOT / "scripts" / (source + ".swift"), "-o", tools / tool],
                                check=True, timeout=45)
-            if args.version == 21:
+            if args.version in (21, 24):
                 # 对新编译的观察器做无 PID 的参数自检，移出首次启动成本。
                 ready = subprocess.run([tools / "rss"], capture_output=True, timeout=5)
                 require(ready.returncode == 1 and "需要 Aline PID" in ready.stderr.decode(),
                         "采样器参数检查不符")
-            observer = pool.submit(observe_short if args.version == 21 else observe, d, tools, True)
-            collect(raw, profile, "cold", d, tools, bp, build, True, resources=assets, resource_events=args.version == 21)
+            observer = pool.submit(observe_short if args.version in (21, 24) else observe, d, tools, True)
+            collect(raw, profile, "cold", d, tools, bp, build, True, resources=assets, resource_events=args.version in (21, 24))
             observer.result()
     result = check(d, profile, raw, other, assets, args.phase, args.capture_original, build["binary"]["sha256"])
     result.update(id=args.name, sample=args.sample, phase=args.phase)
-    if args.version == 21:
+    if args.version in (21, 24):
         audit(d, result, args.capture_original, args.native_idle)
     if args.native_idle:
         write_json(d / "lifecycle.json", result)
@@ -168,7 +168,7 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", type=int, choices=(19, 21), default=19)
+    parser.add_argument("--version", type=int, choices=(19, 21, 24), default=19)
     parser.add_argument("--base", required=True)
     parser.add_argument("--sample", choices=("dense-formula", "heavy-mermaid", "multi-image-at-pixel-limit", "scaled-formula", "multi-image-pressure", "valid-formula", "valid-mermaid"), required=True)
     parser.add_argument("--phase", choices=("replace", "close"), required=True)

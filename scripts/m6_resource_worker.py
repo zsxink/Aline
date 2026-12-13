@@ -52,7 +52,7 @@ def one(binary, output, kind, name, body, expected, limit=SVG, *, identity=BINAR
 
 
 def run(base, output, *, version=19):
-    if version == 21:
+    if version in (21, 24):
         from m6_resource_candidate import candidate
         bp, build = candidate(base, version)
     else:
@@ -85,7 +85,7 @@ def run(base, output, *, version=19):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", type=int, choices=(19, 21), default=19)
+    parser.add_argument("--version", type=int, choices=(19, 21, 24), default=19)
     parser.add_argument("--base", required=True)
     parser.add_argument("--output-dir", required=True)
     args = parser.parse_args()

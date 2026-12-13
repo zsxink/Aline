@@ -71,7 +71,7 @@ def checkpoint(plan, rows, failures):
 
 def run(args):
     base = require_validation_path(args.base)
-    bp, build = candidate(base, 21)
+    bp, build = candidate(base, args.version)
     require(re.fullmatch("[a-z0-9-]{1,32}", args.name), "非法批次名")
     output = base / args.name
     require(not output.is_symlink(), "批次目录不能为链接")
@@ -89,7 +89,7 @@ def run(args):
                 {path(i).name for i in range(n)}, "未登记尝试或缺项")
         for i in range(n):
             require(not path(i).is_symlink(), "不允许复用目录")
-            rows.append(one(base, path(i), 21, *jobs[i][:3]))
+            rows.append(one(base, path(i), args.version, *jobs[i][:3]))
         require(checkpoint(plan, rows, []) == saved, "独立复核与检查点不符")
     elif args.native_idle:
         output.mkdir()
@@ -107,7 +107,7 @@ def run(args):
                 require(shutil.disk_usage(base).free > 4*1024**3, "余量不足 4 GiB")
                 print("start", jobs[i], flush=True)
                 try:
-                    row = one(base, path(i), 21, *jobs[i][:3], tools=Path(tmp), deadline=deadline)
+                    row = one(base, path(i), args.version, *jobs[i][:3], tools=Path(tmp), deadline=deadline)
                     data = checkpoint(plan, [*rows,row], [])
                 except Exception as error:
                     failure = {"job": list(jobs[i]), "type": type(error).__name__, "reason": str(error)}
@@ -122,6 +122,7 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", required=True)
+    parser.add_argument("--version", type=int, choices=(21, 24), default=21)
     parser.add_argument("--name", required=True)
     parser.add_argument("--scope", choices=("smoke", "controls", "matrix"), required=True)
     parser.add_argument("--resume", action="store_true")

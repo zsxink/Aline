@@ -14,6 +14,7 @@ from m6_resource_baseline import (check_build, digest, edit_profile, evidence_fi
 from m6_resource_frames import summarize
 
 IDENTITIES = {
+    24: ("75ef6b65ca86cb96320140d678a00c1e0cf2df42", "68ad1815905a18ee2d95da4d5563afcb6e191d740ba0a10cf4acd48c7e1db5b6"),
     20: ("26ef4bb772e1871ddfcd504282cf9390f83c6f06", "15eaefcd3e51c009b0a9cf6ae40d39e94967a56eae9cb204e563610e7d3e6bfd"),
     21: ("18eb76a0d6c2644bec905ca53b45d2d0c49cc37e", "7019123c2e50220370b55c0ea485cbc8f9ae62da8f9fc9d56fd72d0a67ca9760"),
 }
@@ -23,6 +24,9 @@ def candidate(base, version):
     bp = evidence_file(base, f"candidate-v{version}/build-identity.json")
     build = json_object(bp)
     check_build(bp.parent, build, {})
+    if version == 24:
+        require(sha256(bp) == "9fa6522f47aae079ed29ae6a1d0d6b34428e9fcf7d706d6843f5c6b62b801311",
+                "非 4.2 登记构建")
     commit, binary = IDENTITIES[version]
     require(build["commit"] == commit and build["binary"] == {"path": "aline", "sha256": binary}
             and build["target"] == "aarch64-apple-darwin", "非登记构建")
