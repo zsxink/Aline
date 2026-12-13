@@ -1,0 +1,1734 @@
+{
+  "version": "mac-m5-draft-1",
+  "scope": "local-mac-only",
+  "frozen": true,
+  "approved_local_date": "2026-12-13",
+  "approval": "按这版本机预算跑 4.2",
+  "source_commit": "77d2d9ed226fa10aeb3c4663bf0585045baec98c",
+  "source_plan_sha256": "d11a856aa326cb735baa9c759400f8120e2ce45b1b10c71854055945d792bf05",
+  "source_draft_sha256": "76a086f05d4e9e93409d64ab6078744290a4385c2377fd007b8ca2baf98bfa71",
+  "platform": "Apple M5 32 GiB | 26B131 arm64 | zh-Hans | built-in 2x 120 Hz | 960x640 | xctrace 27.2",
+  "samples_per_performance_cell": 20,
+  "percentiles": "nearest-rank: P50=10 P95=19 max=20",
+  "rules": [
+    {
+      "cell": "daily32/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 268435456,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/cold",
+      "metric": "0:open/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 100000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/cold",
+      "metric": "1:input/processing",
+      "field": "max",
+      "op": "<",
+      "limit": 1000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/cold",
+      "metric": "1:input/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/cold",
+      "metric": "2:cross-block/processing",
+      "field": "max",
+      "op": "<",
+      "limit": 10000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/cold",
+      "metric": "2:cross-block/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/cold",
+      "metric": "3:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/cold",
+      "metric": "4:switch-source/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/cold",
+      "metric": "5:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/cold",
+      "metric": "6:switch-visual/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/hot",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/hot",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 268435456,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/hot",
+      "metric": "0:open/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 100000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/hot",
+      "metric": "1:input/processing",
+      "field": "max",
+      "op": "<",
+      "limit": 1000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/hot",
+      "metric": "1:input/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/hot",
+      "metric": "2:cross-block/processing",
+      "field": "max",
+      "op": "<",
+      "limit": 10000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/hot",
+      "metric": "2:cross-block/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/hot",
+      "metric": "3:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/hot",
+      "metric": "4:switch-source/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/hot",
+      "metric": "5:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily32/hot",
+      "metric": "6:switch-visual/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 268435456,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/cold",
+      "metric": "0:open/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 100000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/cold",
+      "metric": "1:input/processing",
+      "field": "max",
+      "op": "<",
+      "limit": 1000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/cold",
+      "metric": "1:input/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/cold",
+      "metric": "2:cross-block/processing",
+      "field": "max",
+      "op": "<",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/cold",
+      "metric": "2:cross-block/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/cold",
+      "metric": "3:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/cold",
+      "metric": "4:switch-source/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/cold",
+      "metric": "5:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/cold",
+      "metric": "6:switch-visual/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/hot",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/hot",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 268435456,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/hot",
+      "metric": "0:open/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 100000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/hot",
+      "metric": "1:input/processing",
+      "field": "max",
+      "op": "<",
+      "limit": 1000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/hot",
+      "metric": "1:input/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/hot",
+      "metric": "2:cross-block/processing",
+      "field": "max",
+      "op": "<",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/hot",
+      "metric": "2:cross-block/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/hot",
+      "metric": "3:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/hot",
+      "metric": "4:switch-source/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/hot",
+      "metric": "5:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "daily128/hot",
+      "metric": "6:switch-visual/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-visual/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-visual/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 536870912,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "long-visual/cold",
+      "metric": "0:open/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 125000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-visual/cold",
+      "metric": "1:scroll/interval",
+      "field": "p95",
+      "op": "<=",
+      "limit": 17000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-visual/cold",
+      "metric": "1:scroll/fps",
+      "field": "p50",
+      "op": ">=",
+      "limit": 60,
+      "unit": "fps",
+      "observe_only": false
+    },
+    {
+      "cell": "long-visual/cold",
+      "metric": "3:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-visual/cold",
+      "metric": "5:stale-result/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-visual/cold",
+      "metric": "6:commit/seal",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-visual/cold",
+      "metric": "7:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-visual/hot",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-visual/hot",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 536870912,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "long-visual/hot",
+      "metric": "0:open/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 125000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-visual/hot",
+      "metric": "1:scroll/interval",
+      "field": "p95",
+      "op": "<=",
+      "limit": 17000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-visual/hot",
+      "metric": "1:scroll/fps",
+      "field": "p50",
+      "op": ">=",
+      "limit": 60,
+      "unit": "fps",
+      "observe_only": false
+    },
+    {
+      "cell": "long-visual/hot",
+      "metric": "3:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-visual/hot",
+      "metric": "5:stale-result/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-visual/hot",
+      "metric": "6:commit/seal",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-visual/hot",
+      "metric": "7:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 536870912,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/cold",
+      "metric": "0:open/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 125000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/cold",
+      "metric": "1:switch-source/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/cold",
+      "metric": "2:scroll/interval",
+      "field": "p95",
+      "op": "<=",
+      "limit": 17000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/cold",
+      "metric": "2:scroll/fps",
+      "field": "p50",
+      "op": ">=",
+      "limit": 60,
+      "unit": "fps",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/cold",
+      "metric": "4:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/cold",
+      "metric": "7:input/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/cold",
+      "metric": "8:commit/seal",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/cold",
+      "metric": "9:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/hot",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/hot",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 536870912,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/hot",
+      "metric": "0:open/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 125000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/hot",
+      "metric": "1:switch-source/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/hot",
+      "metric": "2:scroll/interval",
+      "field": "p95",
+      "op": "<=",
+      "limit": 17000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/hot",
+      "metric": "2:scroll/fps",
+      "field": "p50",
+      "op": ">=",
+      "limit": 60,
+      "unit": "fps",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/hot",
+      "metric": "4:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/hot",
+      "metric": "7:input/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/hot",
+      "metric": "8:commit/seal",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "long-source/hot",
+      "metric": "9:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "chinese5/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "chinese5/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 2147483648,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "chinese5/cold",
+      "metric": "0:open/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 300000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "chinese5/cold",
+      "metric": "2:input/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "chinese5/cold",
+      "metric": "3:commit/seal",
+      "field": "p95",
+      "op": "<=",
+      "limit": 300000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "chinese5/cold",
+      "metric": "4:scroll/interval",
+      "field": "p95",
+      "op": "<=",
+      "limit": 17000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "chinese5/cold",
+      "metric": "4:scroll/fps",
+      "field": "p50",
+      "op": ">=",
+      "limit": 60,
+      "unit": "fps",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-many-short-blocks/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-many-short-blocks/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 268435456,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-many-short-blocks/cold",
+      "metric": "0:open/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 100000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-many-short-blocks/cold",
+      "metric": "1:scroll/interval",
+      "field": "p95",
+      "op": "<=",
+      "limit": 17000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-many-short-blocks/cold",
+      "metric": "1:scroll/fps",
+      "field": "p50",
+      "op": ">=",
+      "limit": 60,
+      "unit": "fps",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-many-short-blocks/cold",
+      "metric": "4:switch-source/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-many-short-blocks/cold",
+      "metric": "5:scroll/interval",
+      "field": "p95",
+      "op": "<=",
+      "limit": 17000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-many-short-blocks/cold",
+      "metric": "5:scroll/fps",
+      "field": "p50",
+      "op": ">=",
+      "limit": 60,
+      "unit": "fps",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-single-giant-paragraph/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-single-giant-paragraph/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 268435456,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-single-giant-paragraph/cold",
+      "metric": "0:open/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 100000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-single-giant-paragraph/cold",
+      "metric": "4:switch-source/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-single-giant-paragraph/cold",
+      "metric": "5:scroll/interval",
+      "field": "p95",
+      "op": "<=",
+      "limit": 17000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-single-giant-paragraph/cold",
+      "metric": "5:scroll/fps",
+      "field": "p50",
+      "op": ">=",
+      "limit": 60,
+      "unit": "fps",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-long-line/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-long-line/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 268435456,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-long-line/cold",
+      "metric": "0:open/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 100000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-long-line/cold",
+      "metric": "4:switch-source/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-long-line/cold",
+      "metric": "5:scroll/interval",
+      "field": "p95",
+      "op": "<=",
+      "limit": 17000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-long-line/cold",
+      "metric": "5:scroll/fps",
+      "field": "p50",
+      "op": ">=",
+      "limit": 60,
+      "unit": "fps",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-giant-table/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-giant-table/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 268435456,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-giant-table/cold",
+      "metric": "0:open/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 100000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-giant-table/cold",
+      "metric": "4:switch-source/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-giant-table/cold",
+      "metric": "5:scroll/interval",
+      "field": "p95",
+      "op": "<=",
+      "limit": 17000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-giant-table/cold",
+      "metric": "5:scroll/fps",
+      "field": "p50",
+      "op": ">=",
+      "limit": 60,
+      "unit": "fps",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-dense-entities/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-dense-entities/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 268435456,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-dense-entities/cold",
+      "metric": "0:open/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 100000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-dense-entities/cold",
+      "metric": "4:switch-source/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-dense-entities/cold",
+      "metric": "5:scroll/interval",
+      "field": "p95",
+      "op": "<=",
+      "limit": 17000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "structure-dense-entities/cold",
+      "metric": "5:scroll/fps",
+      "field": "p50",
+      "op": ">=",
+      "limit": 60,
+      "unit": "fps",
+      "observe_only": false
+    },
+    {
+      "cell": "equal4/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "equal4/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 2147483648,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "equal4/cold",
+      "metric": "0:open/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 300000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "equal4/cold",
+      "metric": "1:switch-source/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "equal4/cold",
+      "metric": "3:input/processing",
+      "field": "max",
+      "op": "<",
+      "limit": 4000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "equal4/cold",
+      "metric": "3:input/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "equal4/cold",
+      "metric": "4:commit/seal",
+      "field": "p95",
+      "op": "<=",
+      "limit": 300000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "plus4/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "plus4/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 2147483648,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "plus4/cold",
+      "metric": "0:open/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 300000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "plus4/cold",
+      "metric": "2:input/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "plus4/cold",
+      "metric": "3:commit/seal",
+      "field": "p95",
+      "op": "<=",
+      "limit": 300000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "unicode/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "unicode/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 268435456,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "unicode/cold",
+      "metric": "0:open/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 100000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "unicode/cold",
+      "metric": "1:replace/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "unicode/cold",
+      "metric": "2:commit/seal",
+      "field": "p95",
+      "op": "<=",
+      "limit": 10000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "unicode/cold",
+      "metric": "3:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "unicode/cold",
+      "metric": "4:switch-source/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "unicode/cold",
+      "metric": "5:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "unicode/cold",
+      "metric": "6:switch-visual/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "unicode/hot",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "unicode/hot",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 268435456,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "unicode/hot",
+      "metric": "0:open/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 100000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "unicode/hot",
+      "metric": "1:replace/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "unicode/hot",
+      "metric": "2:commit/seal",
+      "field": "p95",
+      "op": "<=",
+      "limit": 10000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "unicode/hot",
+      "metric": "3:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "unicode/hot",
+      "metric": "4:switch-source/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "unicode/hot",
+      "metric": "5:find/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "unicode/hot",
+      "metric": "6:switch-visual/present",
+      "field": "p95",
+      "op": "<=",
+      "limit": 75000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "multi-image-pressure/early/cold",
+      "metric": "edit",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "multi-image-pressure/early/cold",
+      "metric": "request",
+      "field": "p95",
+      "op": "<=",
+      "limit": 150000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "multi-image-pressure/early/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "multi-image-pressure/early/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 805306368,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "multi-image-pressure/early/cold",
+      "metric": "busy_minus_idle",
+      "field": "difference_of_p95",
+      "op": "<=",
+      "limit": 8333334,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "multi-image-pressure/settled/cold",
+      "metric": "edit",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "multi-image-pressure/settled/cold",
+      "metric": "request",
+      "field": "p95",
+      "op": "<=",
+      "limit": 150000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "multi-image-pressure/settled/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "multi-image-pressure/settled/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 805306368,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "multi-image-pressure/early/hot",
+      "metric": "edit",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "multi-image-pressure/early/hot",
+      "metric": "request",
+      "field": "p95",
+      "op": "<=",
+      "limit": 150000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "multi-image-pressure/early/hot",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "multi-image-pressure/early/hot",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 805306368,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "multi-image-pressure/early/hot",
+      "metric": "busy_minus_idle",
+      "field": "difference_of_p95",
+      "op": "<=",
+      "limit": 8333334,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "multi-image-pressure/settled/hot",
+      "metric": "edit",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "multi-image-pressure/settled/hot",
+      "metric": "request",
+      "field": "p95",
+      "op": "<=",
+      "limit": 150000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "multi-image-pressure/settled/hot",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "multi-image-pressure/settled/hot",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 805306368,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-formula/render/cold",
+      "metric": "edit",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-formula/render/cold",
+      "metric": "request",
+      "field": "p95",
+      "op": "<=",
+      "limit": 500000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-formula/render/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-formula/render/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 268435456,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-formula/render/cold",
+      "metric": "worker_observed",
+      "field": "max",
+      "op": "<=",
+      "limit": 33554432,
+      "unit": "bytes",
+      "observe_only": true
+    },
+    {
+      "cell": "valid-formula/render/cold",
+      "metric": "busy_minus_idle",
+      "field": "difference_of_p95",
+      "op": "<=",
+      "limit": 8333334,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-formula/control/cold",
+      "metric": "edit",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-formula/control/cold",
+      "metric": "request",
+      "field": "p95",
+      "op": "<=",
+      "limit": 500000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-formula/control/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-formula/control/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 268435456,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-formula/control/cold",
+      "metric": "worker_observed",
+      "field": "max",
+      "op": "<=",
+      "limit": 33554432,
+      "unit": "bytes",
+      "observe_only": true
+    },
+    {
+      "cell": "valid-mermaid/render/cold",
+      "metric": "edit",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-mermaid/render/cold",
+      "metric": "request",
+      "field": "p95",
+      "op": "<=",
+      "limit": 500000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-mermaid/render/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-mermaid/render/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 268435456,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-mermaid/render/cold",
+      "metric": "worker_observed",
+      "field": "max",
+      "op": "<=",
+      "limit": 33554432,
+      "unit": "bytes",
+      "observe_only": true
+    },
+    {
+      "cell": "valid-mermaid/render/cold",
+      "metric": "busy_minus_idle",
+      "field": "difference_of_p95",
+      "op": "<=",
+      "limit": 8333334,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-mermaid/control/cold",
+      "metric": "edit",
+      "field": "p95",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-mermaid/control/cold",
+      "metric": "request",
+      "field": "p95",
+      "op": "<=",
+      "limit": 500000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-mermaid/control/cold",
+      "metric": "busy",
+      "field": "max",
+      "op": "<=",
+      "limit": 50000000,
+      "unit": "ns",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-mermaid/control/cold",
+      "metric": "app",
+      "field": "max",
+      "op": "<=",
+      "limit": 268435456,
+      "unit": "bytes",
+      "observe_only": false
+    },
+    {
+      "cell": "valid-mermaid/control/cold",
+      "metric": "worker_observed",
+      "field": "max",
+      "op": "<=",
+      "limit": 33554432,
+      "unit": "bytes",
+      "observe_only": true
+    }
+  ]
+}
