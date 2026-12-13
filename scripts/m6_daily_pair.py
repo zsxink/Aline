@@ -150,6 +150,10 @@ def collect(fixture, data, kind, directory, tools, build_path, build, smoke, *, 
         env.update({f"ALINE_M1_PROBE_{key}": str(value) for key, value in values.items()})
         env["ALINE_M6_PRESENTATION_EVIDENCE_DIR"] = str(directory)
         env["ALINE_M6_PROBE_CALIBRATE"] = "empty-window"
+        if data.get("lifecycle_close_frame"):
+            require(smoke and resource_events, "关闭空态帧屏障仅用于生命周期单次对照")
+            env["ALINE_M6_LIFECYCLE_CLOSE_FRAME"] = "1"
+            launch["lifecycle_close_frame"] = True
         if resource_events:
             env["ALINE_M6_RESOURCE_EVENTS"] = "1"
             launch["resource_events"] = True

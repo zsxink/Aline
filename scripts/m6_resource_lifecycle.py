@@ -31,6 +31,27 @@ def prepared(raw, sample, phase, capture):
     return {"cases": {"cold": spec}, "fixture_sha256": digest(raw), "prior_sha256": digest(other)}, other
 
 
+def close_witness(rows, frames, ops):
+    """核对真实渲染序列，不用旧空帧、迟到帧或退出成功码代替关闭证据。"""
+    proof = [row for row in rows if row["kind"] == "closed-frame"]
+    require(len(proof) == 1 and proof[0]["session_empty"] == "true"
+            and proof[0]["mode"] == "none", "关闭空态回执缺失或冲突")
+    after = int(proof[0]["after"])
+    frame_id = int(proof[0]["frame_id"])
+    old = [frame for frame in frames if frame["frame_id"] == after]
+    new = [frame for frame in frames if frame["frame_id"] == frame_id]
+    require(0 < after < frame_id and len(old) == len(new) == 1, "非本次关闭后的唯一帧")
+    prior, closed = old[0], new[0]
+    require(prior["mode"] == "visual" and prior["document_seq"] > 0
+            and prior["document_seq"] == closed["document_seq"]
+            and prior["window_id"] == closed["window_id"] == int(ops[-1]["window_id"])
+            and prior["utc_ns"] < closed["utc_ns"] and closed["utc_ns"] > int(ops[-1]["display_cutoff_epoch_ns"])
+            and closed["mode"] == "none" and closed["revision"] == 0
+            and all(frame["mode"] == "none" for frame in frames if frame["frame_id"] >= frame_id),
+            "关闭帧、文档、窗口或会话状态不符")
+    return frame_id
+
+
 def check(d, profile, raw, other, assets, phase, capture, binary=BINARY):
     rows = parse_tsv(evidence_file(d, "raw.tsv"))
     ops = [r for r in rows if r["kind"] == "op"]
@@ -55,6 +76,9 @@ def check(d, profile, raw, other, assets, phase, capture, binary=BINARY):
             "原文档版本或内存结果错误")
     require(frames[-1]["mode"] == "none" and any(f["mode"] == "visual" and f["document_seq"] == 1 for f in frames),
             "首个文档或关闭后状态缺失")
+    if profile.get("lifecycle_close_frame"):
+        require(launch.get("lifecycle_close_frame") is True, "关闭屏障未启用")
+        close_witness(rows, frames, ops)
     if phase == "replace":
         require(cases[1]["final_revision"] == "2" and cases[1]["final_captured"] == "true"
                 and evidence_file(d, "memory/other.final.bin").read_bytes() == other[:12] + b"IN" + other[12:]
@@ -127,7 +151,7 @@ def observe_short(d, tools, fast):
 
 def run(args):
     base = require_validation_path(args.base)
-    if args.version in (21, 24):
+    if args.version in (21, 24, 27, 28):
         from m6_resource_candidate import candidate, inputs
         bp, build = candidate(base, args.version)
         raw, assets = inputs(base / "fixtures", args.sample)
@@ -140,6 +164,8 @@ def run(args):
     require(re.fullmatch("[a-z0-9-]{1,64}", args.name), "无效运行名")
     d = require_validation_path(base / args.name / "cold")
     profile, other = prepared(raw, args.sample, args.phase, args.capture_original)
+    if args.version == 28:
+        profile["lifecycle_close_frame"] = True
     if args.native_idle:
         d.parent.mkdir()
         with tempfile.TemporaryDirectory(prefix="m6-transition-") as tmp, ThreadPoolExecutor(max_workers=1) as pool:
@@ -147,17 +173,17 @@ def run(args):
             for tool, source in (("state", "m1_display_state"), ("mode", "m6_display_mode"), ("rss", "m6_process_rss")):
                 subprocess.run(["swiftc", "-O", ROOT / "scripts" / (source + ".swift"), "-o", tools / tool],
                                check=True, timeout=45)
-            if args.version in (21, 24):
+            if args.version in (21, 24, 27, 28):
                 # 对新编译的观察器做无 PID 的参数自检，移出首次启动成本。
                 ready = subprocess.run([tools / "rss"], capture_output=True, timeout=5)
                 require(ready.returncode == 1 and "需要 Aline PID" in ready.stderr.decode(),
                         "采样器参数检查不符")
-            observer = pool.submit(observe_short if args.version in (21, 24) else observe, d, tools, True)
-            collect(raw, profile, "cold", d, tools, bp, build, True, resources=assets, resource_events=args.version in (21, 24))
+            observer = pool.submit(observe_short if args.version in (21, 24, 27, 28) else observe, d, tools, True)
+            collect(raw, profile, "cold", d, tools, bp, build, True, resources=assets, resource_events=args.version in (21, 24, 27, 28))
             observer.result()
     result = check(d, profile, raw, other, assets, args.phase, args.capture_original, build["binary"]["sha256"])
     result.update(id=args.name, sample=args.sample, phase=args.phase)
-    if args.version in (21, 24):
+    if args.version in (21, 24, 27, 28):
         audit(d, result, args.capture_original, args.native_idle)
     if args.native_idle:
         write_json(d / "lifecycle.json", result)
@@ -168,7 +194,7 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", type=int, choices=(19, 21, 24), default=19)
+    parser.add_argument("--version", type=int, choices=(19, 21, 24, 27, 28), default=19)
     parser.add_argument("--base", required=True)
     parser.add_argument("--sample", choices=("dense-formula", "heavy-mermaid", "multi-image-at-pixel-limit", "scaled-formula", "multi-image-pressure", "valid-formula", "valid-mermaid"), required=True)
     parser.add_argument("--phase", choices=("replace", "close"), required=True)

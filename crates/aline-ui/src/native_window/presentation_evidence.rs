@@ -127,6 +127,10 @@ impl PresentationWriter {
 }
 
 impl PresentationEvidence {
+    pub(super) fn last_frame_id(&self) -> u64 {
+        self.next_frame_id.saturating_sub(1)
+    }
+
     pub(super) fn resource_frame(&self, id: u64) -> Option<super::resource_evidence::Frame> {
         self.resources.as_ref().map(|capture| capture.frame(id))
     }

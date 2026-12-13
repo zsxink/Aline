@@ -240,7 +240,34 @@ enum Phase {
     Start,
     WaitingRead,
     WaitingFrame,
+    Closing(CloseFrame),
     Done,
+}
+
+/// 生命周期单次对照专用；不驱动重绘、不延迟资源任务，不把渲染记录称为上屏。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CloseFrame {
+    after: u64,
+    deadline: Instant,
+    observed: Option<u64>,
+}
+
+impl CloseFrame {
+    fn observe(&mut self, id: u64, empty: bool, now: Instant) {
+        if id > self.after && empty && now < self.deadline && self.observed.is_none() {
+            self.observed = Some(id);
+        }
+    }
+
+    fn poll(self, now: Instant, empty: bool) -> Result<Option<u64>, &'static str> {
+        if now >= self.deadline {
+            return Err("close-frame-timeout");
+        }
+        if self.observed.is_some() && !empty {
+            return Err("close-session-changed");
+        }
+        Ok(self.observed)
+    }
 }
 
 /// 窗口内唯一的探针状态；不设全局状态，随窗口实体一起释放。
@@ -449,6 +476,12 @@ fn parse_expect(text: &str) -> Result<M6Expect, String> {
 }
 
 impl ProbeState {
+    pub(super) fn observe_close(&mut self, id: u64, empty: impl FnOnce() -> bool) {
+        if let Phase::Closing(wait) = &mut self.phase {
+            wait.observe(id, empty(), Instant::now());
+        }
+    }
+
     /// 四个环境变量齐全才启用；解析失败也写出可检查的失败证据。
     pub(super) fn from_env() -> Option<Self> {
         let spec = std::env::var_os("ALINE_M1_PROBE_SPEC")?;
@@ -916,6 +949,19 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Phase::Closing(wait) = probe.phase {
+            let empty = self.state.tab_count() == 0 && self.state.session().is_none();
+            match wait.poll(Instant::now(), empty) {
+                Ok(None) => return false,
+                Ok(Some(id)) => probe.lines.push(format!(
+                    "kind=closed-frame\tafter={}\tframe_id={id}\tmode=none\tsession_empty=true",
+                    wait.after
+                )),
+                Err(error) => probe.error(error.into()),
+            }
+            probe.next_case();
+            return true;
+        }
         if probe.phase == Phase::Done {
             return true;
         }
@@ -962,7 +1008,7 @@ impl NativeDocumentWindow {
         }
         probe.m6 = None;
         match probe.phase {
-            Phase::Done => true,
+            Phase::Done | Phase::Closing(_) => true,
             Phase::Start => {
                 let Some(case) = probe.cases.get(probe.index).cloned() else {
                     probe.phase = Phase::Done;
@@ -1775,6 +1821,23 @@ impl NativeDocumentWindow {
         if last {
             self.close_document(&CloseDocument, window, cx);
         }
+        if last
+            && case.condition == "resource"
+            && std::env::var("ALINE_M6_LIFECYCLE_CLOSE_FRAME").as_deref() == Ok("1")
+        {
+            // 只在真正发出关闭之后武装。旧文档、启动空窗和旧帧回调不能满足屏障。
+            let after = self
+                .presentation_evidence
+                .as_ref()
+                .map_or(0, |e| e.last_frame_id());
+            probe.phase = Phase::Closing(CloseFrame {
+                after,
+                deadline: Instant::now() + Duration::from_secs(1),
+                observed: None,
+            });
+            probe.m6 = None;
+            return;
+        }
         probe.m6 = None;
         probe.next_case();
     }
@@ -2401,6 +2464,39 @@ mod tests {
             None
         );
         Ok(())
+    }
+
+    #[test]
+    fn lifecycle_close_rejects_previous_frames_and_open_sessions() {
+        let now = Instant::now();
+        let mut wait = CloseFrame {
+            after: 8,
+            deadline: now + Duration::from_secs(1),
+            observed: None,
+        };
+        wait.observe(7, true, now);
+        wait.observe(8, true, now);
+        wait.observe(9, false, now);
+        assert_eq!(wait.poll(now, true), Ok(None));
+        wait.observe(10, true, now);
+        wait.observe(11, true, now);
+        assert_eq!(wait.poll(now, true), Ok(Some(10)));
+        assert_eq!(wait.poll(now, false), Err("close-session-changed"));
+    }
+
+    #[test]
+    fn lifecycle_close_never_passes_on_timeout_or_late_frame() {
+        let now = Instant::now();
+        let mut wait = CloseFrame {
+            after: 3,
+            deadline: now,
+            observed: None,
+        };
+        wait.observe(4, true, now);
+        assert_eq!(wait.observed, None);
+        assert_eq!(wait.poll(now, true), Err("close-frame-timeout"));
+        wait.observe(5, true, now + Duration::from_millis(1));
+        assert_eq!(wait.observed, None);
     }
 
     #[test]

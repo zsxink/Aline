@@ -5412,6 +5412,13 @@ impl NativeDocumentWindow {
                 reader.resource_frame(trace);
             }
         }
+        if mode == "none"
+            && let Some(probe) = &mut self.probe
+        {
+            probe.observe_close(frame_id, || {
+                self.state.tab_count() == 0 && self.state.session().is_none()
+            });
+        }
         window.set_diagnostic_frame_id(frame_id);
         Some(frame_id)
     }
