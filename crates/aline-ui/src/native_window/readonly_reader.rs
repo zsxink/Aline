@@ -799,6 +799,28 @@ pub(super) struct SourceNavigationTarget {
     pub(super) source: SrcOffset,
 }
 
+/// 两个入口共用一次提示。GPUI 按列表实际宽度作废提示；重复应用会重建整棵行树。
+#[derive(Clone, Default)]
+struct HeightHints(Rc<Cell<Option<Pixels>>>);
+
+impl HeightHints {
+    fn invalidate(&self) {
+        self.0.set(None);
+    }
+
+    fn claim(&self, width: Pixels) -> bool {
+        let valid = (width > px(0.0)).then_some(width);
+        let previous = self.0.replace(valid);
+        valid.is_some() && previous != valid
+    }
+
+    fn apply(&self, list: &ListState, height: f32) {
+        if self.claim(list.viewport_bounds().size.width) {
+            list.clone().with_uniform_item_height(px(height));
+        }
+    }
+}
+
 pub(super) struct ReaderSurface {
     generation: u64,
     index: Arc<ReaderIndex>,
@@ -822,8 +844,7 @@ pub(super) struct ReaderSurface {
     /// 只采纳同一解析快照的语法跨度，两种阅读模式共用。
     highlights: HighlightCache,
     alive: Rc<Cell<bool>>,
-    /// 上次补高度提示时的视口宽度；列表宽度变化时 GPUI 会清空高度提示。
-    hint_width: Rc<Cell<Option<f32>>>,
+    hints: HeightHints,
 }
 impl ReaderSurface {
     pub(super) fn resource_frame(&self, frame: super::resource_evidence::Frame) {
@@ -910,7 +931,7 @@ impl ReaderSurface {
             ))),
             highlights: HighlightCache::default(),
             alive: Rc::new(Cell::new(true)),
-            hint_width: Rc::new(Cell::new(None)),
+            hints: HeightHints::default(),
         }
     }
     /// 准备当前布局键；返回是否重建了列表（调用方需在帧末补未测量行高度提示）。
@@ -957,6 +978,7 @@ impl ReaderSurface {
                 }
                 let count = self.index.row_count(mode);
                 self.list.reset(list_row(self.folded_rows.as_ref(), count));
+                self.hints.invalidate();
             }
             if let Some(anchor) = anchor {
                 let target = self
@@ -1019,11 +1041,12 @@ impl ReaderSurface {
         let list = self.list.clone();
         let alive = self.alive.clone();
         let row_height = self.estimated_row_height();
+        let hints = self.hints.clone();
         let heights = self.heights.clone();
         let token = heights.borrow().token();
         window.defer(cx, move |window, _| {
             if alive.get() && heights.borrow().token() == token {
-                list.with_uniform_item_height(px(row_height));
+                hints.apply(&list, row_height);
                 window.refresh();
             }
         });
@@ -1247,6 +1270,7 @@ impl ReaderSurface {
             self.list.splice(rows.clone(), 1);
         }
         self.folded_rows = next;
+        self.hints.invalidate();
         // 同一次开块或关块可能保持 Parsed 身份。清除旧行的几何，等待当前帧测量。
         self.measured.borrow_mut().clear();
         if let Some(row) = restore {
@@ -2888,7 +2912,7 @@ impl ReaderSurface {
     ) -> AnyElement {
         let bounds = self.rail_bounds.clone();
         let rail_list = self.list.clone();
-        let hint_width = self.hint_width.clone();
+        let hints = self.hints.clone();
         let click_list = self.list.clone();
         let click_bounds = self.rail_bounds.clone();
         let move_list = self.list.clone();
@@ -2933,15 +2957,11 @@ impl ReaderSurface {
                                 bounds.set(Some(rail));
                             },
                             move |rail, (), window, _| {
-                                // 窗口宽度变化时 gpui list 会把所有行重建为无高度提示的
+                                // 列表宽度变化时 gpui list 会把所有行重建为无高度提示的
                                 // 未测量行，而布局键可能不变（例如内容列已达 880 上限）。
                                 // 这里按实际视口宽度补一次统一高度；绘制阶段排在同帧列表
                                 // 之后，本轮滚动条与后续翻页直接使用恢复后的总高度。
-                                let width = f32::from(window.viewport_size().width);
-                                if hint_width.get() != Some(width) {
-                                    hint_width.set(Some(width));
-                                    rail_list.clone().with_uniform_item_height(px(height_hint));
-                                }
+                                hints.apply(&rail_list, height_hint);
                                 window.paint_quad(fill(rail, rgb(rail_color)));
                                 let height = f32::from(rail.size.height);
                                 let maximum =
@@ -3604,6 +3624,25 @@ mod tests {
     }
 
     #[test]
+    fn height_hint_is_shared_by_paint_and_deferred_update_until_width_or_rows_change() {
+        let hints = HeightHints::default();
+        let deferred = hints.clone();
+        // 首次 prepaint 前没有真实宽度，不能提前消耗提示。
+        assert!(!deferred.claim(px(0.0)));
+        assert!(hints.claim(px(800.0)));
+        assert!(!deferred.claim(px(800.0)));
+        // 列表压到零宽后恢复到同一宽度也需要重新补提示。
+        assert!(!hints.claim(px(0.0)));
+        assert!(deferred.claim(px(800.0)));
+        // 主窗尺寸未变，侧栏也能改变列表宽度。
+        assert!(deferred.claim(px(740.0)));
+        assert!(!hints.claim(px(740.0)));
+        hints.invalidate();
+        assert!(deferred.claim(px(740.0)));
+        assert!(!hints.claim(px(740.0)));
+    }
+
+    #[test]
     fn opening_a_loose_quoted_list_replaces_its_rows_and_leaves_neighbors_visible()
     -> Result<(), Box<dyn std::error::Error>> {
         use super::super::editable_input::tests::session;
@@ -3614,11 +3653,13 @@ mod tests {
         let document = state.document_mut().ok_or("没有文档")?;
         let mut reader = ReaderSurface::new(document, 1, None, None)?;
         let initial_count = reader.list.item_count();
+        assert!(reader.hints.claim(px(600.0)));
         let input = reader
             .prepare_container_input(document, None)
             .ok_or("没有引用列表输入区")?;
         assert_eq!(input.rows, 0..2);
         assert_eq!(reader.list.item_count(), initial_count - 1);
+        assert!(reader.hints.claim(px(600.0)));
         assert_eq!(content_row(reader.folded_rows.as_ref(), 0), 0);
         assert_eq!(content_row(reader.folded_rows.as_ref(), 1), 2);
         assert_eq!(list_row(reader.folded_rows.as_ref(), 1), 0);
@@ -3633,6 +3674,7 @@ mod tests {
         assert!(document.open_visual_at(&identity, &selection)?);
         assert!(reader.prepare_container_input(document, None).is_none());
         assert_eq!(reader.list.item_count(), initial_count);
+        assert!(reader.hints.claim(px(600.0)));
         assert_eq!(content_row(reader.folded_rows.as_ref(), 1), 1);
         assert_eq!(document.core().buffer_text()?, SOURCE);
         assert_eq!(document.core().history_node_count(), 0);
