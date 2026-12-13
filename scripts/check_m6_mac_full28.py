@@ -17,7 +17,17 @@ from m6_mac_capture import (BUDGET, FULL_BUILD, FULL, REVIEWED, batch, current_b
                             evidence_file, json_object, require, segment, sha256)
 
 
+# 首次准入后、启动前用户恢复操作。目录只含夹具、脚本，无进程或 gate。
+UNLAUNCHED = {
+    "life-heavy-mermaid-replace-snapshot": "255b07de554672a607131dc52f2f355ab41abee5a9f99fa1b925fbac42ed7e71",
+}
+
+
 def lifecycle(base, native=False):
+    for name, digest in UNLAUNCHED.items():
+        root = base / name
+        require(root.is_dir() and not root.is_symlink() and m.evidence_digest(root) == digest
+                and not (root / "cold/launch.json").exists(), "未启动的原始目录变化")
     bp, build, host, *_ = batch(base, "controls28")
     deadline = time.monotonic() + 540
     if native:
@@ -27,6 +37,8 @@ def lifecycle(base, native=False):
         for phase in ("replace", "close"):
             for capture in (False, True):
                 label = f"life-{sample}-{phase}-" + ("snapshot" if capture else "direct")
+                if label in UNLAUNCHED:
+                    label += "-b"
                 root = base / label
                 d = root / "cold"
                 args = argparse.Namespace(base=base, sample=sample, phase=phase, name=label,
@@ -46,7 +58,7 @@ def lifecycle(base, native=False):
                 result = json_object(evidence_file(d, "lifecycle.json"))
                 checks[label] = result["events_sha256"]
     require(len(checks) == 12 and set(base.glob("life-*/cold")) ==
-            {base / name / "cold" for name in checks}, "存在额外或缺少的生命周期尝试")
+            {base / name / "cold" for name in [*checks, *UNLAUNCHED]}, "存在额外或缺少的生命周期尝试")
     return checks
 
 
@@ -94,11 +106,13 @@ def admissions(base):
     require(index == len(guards) and len(launches) == 547, "先导、正式或拒收的准入条目数不符")
     life_log = evidence_file(base, "life-admission.jsonl")
     life_guards = [json.loads(line) for line in life_log.read_text().splitlines()]
-    require(len(life_guards) == len({g["label"] for g in life_guards}) == 12, "生命周期准入数不符")
+    require(len(life_guards) == len({g["label"] for g in life_guards}) == 12 + len(UNLAUNCHED), "生命周期准入数不符")
     for guard in life_guards:
         require(guard["every_load"] and guard["load"] < 5 and guard["cpu_idle_percent"] >= 70
                 and guard["idle_seconds"] >= 60 and guard["clock_guard_ns"] < 100_000,
                 "生命周期准入不符")
+        if guard["label"] in UNLAUNCHED:
+            continue
         launch = json_object(evidence_file(base, guard["label"] + "/cold/launch.json"))
         require(host["clock_ns"] < guard["clock_ns"] < launch["spawn_epoch_ns"] < launches[21][0],
                 "生命周期混入正式样本")

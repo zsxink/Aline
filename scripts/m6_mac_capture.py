@@ -28,8 +28,12 @@ BUILD = "9fa6522f47aae079ed29ae6a1d0d6b34428e9fcf7d706d6843f5c6b62b801311"
 FOCUS_BUILD = "19ef1a578de36cc2ab1f4d55b6770952e3012de927c4d3cc4a4ec7a452fb0690"
 # 只接纳逐条复核过的取证失败，不能跳过真实超限或产品失败。
 REVIEWED = {
-    "controls28": [], "smoke28": [], "pilot28": [],
-    "asset28": [], "edit28": [],
+    "controls28": [], "smoke28": [
+        [7, '帧 34 没有唯一真实 Metal 显示区间', '96427c025d02165b959ee2a36141466fe988792c910631999441750884692c37', 'aa88bf9274515a7c3a6ee88847e5143f1dcee3beea344896acad4b77d311fdae'],
+    ], "pilot28": [],
+    "asset28": [
+        [13, '桌面未空闲 20 秒或无有效读数，停止采集', '4a22a4a5a2c94ac57f192804932f943965ba8e93f81bb24e86fe2fecb8820d78', 'c848c10b8b81872c1c6c606194633aee0cbaba680ed557200998d73020cf4cf1'],
+    ], "edit28": [],
     "focus": [
         [5,"时钟校准漂移过大","cb31b3871f8023f29ce8f57d7fb3d481cbe1e01ee68e0a7126ca6bac7a91d39a","a28ca6470273e3596d052d919d475ce77b5691b01b95cd7f89f57b86b849f626"],
         [25,"帧 35 没有唯一真实 Metal 显示区间","52ee9ee6083d935afd68775e27052b1450ee273cc9a5c2a2658b9a1bf0dcaefd","c75c234396f7e20a107aa46c409cd39315341dbcb9c2af357e45a4c62536ad5c"],
@@ -237,7 +241,18 @@ def recover(base, family, args):
             try:
                 measure(base, family, args, d, jobs[end])
             except (ValueError, FileNotFoundError) as error:
-                require(str(error) == reason, "复算未重现拒收")
+                if reason == "桌面未空闲 20 秒或无有效读数，停止采集":
+                    # 已固定检查点和完整目录摘要；输入活动不能离线重现，只复核缺证。
+                    require(family in FULL and failure["type"] == "ValueError"
+                            and isinstance(error, FileNotFoundError) and Path(error.filename) == d / "exit.json"
+                            and not (d / "display-after.json").exists()
+                            and not (d / "diagnostic.json").exists()
+                            and not (d.parent / "diagnostic.json").exists()
+                            and json_object(evidence_file(d, "launch.json"))["build_sha256"] == FULL_BUILD
+                            and evidence_file(d, "done").read_text() == "ok"
+                            and evidence_file(d, "display-active.json").is_file(), "桌面中断缺项不符")
+                else:
+                    require(str(error) == reason, "复算未重现拒收")
             else:
                 raise ValueError("原拒收改判，需重新审阅")
         require(data == checkpoint(family, plan, jobs, rows, data["failures"]), "独立复算不符")
