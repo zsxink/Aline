@@ -39,7 +39,9 @@ REVIEWED = {
         [131, '跨窗口、文档或版本显示', 'b05a40718db05c03620d525e1d1a1ff046cd10c7322ed565186049a433214c99', '54b48d7000dceb88e94a1cc2c85e0e0ce0de354dd443eb8b5f6e03e52c4da01b'],
         [152, '时钟校准漂移过大', 'ad5b8891388c28b1fb9c80e9ed1e15558df4ad9e7df86aa7b7dcc098408dd4b1', '02a946feaaf68c1acc356b2486671a1f8c768cc2a301f6d25d478693dcdca2e5'],
         [154, '桌面未空闲 20 秒或无有效读数，停止采集', 'd8dce10fc841ea931041ba83b96e72ce235c92cce1dd5de1afc417431621e100', 'e1202dcc55e8612dbfa834c749b08225490c8ee313ea9e12fc7c74f4b7c82824'],
-    ], "edit28": [],
+    ], "edit28": [
+        [7, 'trace-record-timeout-60s', 'fb46b3d9045f661b15725a340f712e2d1805e91f3d131aa206859b4094a5bb18', '217e2b10665c6944cd33635c4c9d88558a00a73a5e1809d0e8daee4293566ce7'],
+    ],
     "focus": [
         [5,"时钟校准漂移过大","cb31b3871f8023f29ce8f57d7fb3d481cbe1e01ee68e0a7126ca6bac7a91d39a","a28ca6470273e3596d052d919d475ce77b5691b01b95cd7f89f57b86b849f626"],
         [25,"帧 35 没有唯一真实 Metal 显示区间","52ee9ee6083d935afd68775e27052b1450ee273cc9a5c2a2658b9a1bf0dcaefd","c75c234396f7e20a107aa46c409cd39315341dbcb9c2af357e45a4c62536ad5c"],
@@ -256,9 +258,14 @@ def recover(base, family, args):
                 measure(base, family, args, d, jobs[end])
             except (ValueError, FileNotFoundError) as error:
                 if reason == "trace-record-timeout-60s":
-                    require(family in FULL and isinstance(error, FileNotFoundError)
-                            and Path(error.filename) == d / "trace.done.json"
-                            and not (d / "trace").exists()
+                    # 资源验证先读结束标记，编辑验证先核对原包；半写下的 run 不能作证。
+                    missing_done = (family in ASSETS and isinstance(error, FileNotFoundError)
+                                    and Path(error.filename) == d / "trace.done.json")
+                    partial_run = (family == "edit28" and str(error) == "没有原始 Instruments 记录包"
+                                   and (d / "record.trace/Trace1.run").is_dir()
+                                   and not (d / "record.trace/form.template").exists())
+                    require(family in FULL and (missing_done or partial_run)
+                            and not (d / "trace.done.json").exists() and not (d / "trace").exists()
                             and json_object(evidence_file(d, "exit.json"))["exit_code"] == 0
                             and json_object(evidence_file(d, "launch.json"))["build_sha256"] == FULL_BUILD
                             and evidence_file(d, "done").read_text() == "ok"
