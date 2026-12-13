@@ -2653,6 +2653,12 @@ impl ReadonlyDocument {
         &self.parsed
     }
 
+    /// 由窗口在刷新采用前临时持有旧的不可变解析，仅用于移交释放。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn retained_parse(&self) -> Arc<Parsed> {
+        Arc::clone(&self.parsed)
+    }
+
     fn current_parsed_snapshot(
         &mut self,
         identity: &InputIdentity,
@@ -2758,6 +2764,8 @@ pub(crate) struct OpenTimings {
     pub(crate) parse_mapping: StageTiming,
     pub(crate) dispatch_wait: StageTiming,
     pub(crate) result_wait: StageTiming,
+    #[cfg(target_os = "macos")]
+    pub(crate) reader_index: Option<StageTiming>,
 }
 
 /// 后台完成候选；只能由只读 job 产生，必须交回所属会话复验后发布。
@@ -3260,6 +3268,53 @@ mod tests {
             OpenDisposition::Applied
         ));
         Ok(session)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_preparation_tracks_candidate_and_cooperative_cancellation() -> Result<(), Box<dyn Error>>
+    {
+        let mut session = editable_session(b"existing")?;
+        let previous = session
+            .document()
+            .ok_or("应有原文档")?
+            .core()
+            .document_id()
+            .clone();
+        let request = session.request_open()?;
+        let job = session.accept_untitled(&request)?;
+        let (completion, prepared) = job.run_preparing(|doc| {
+            assert_ne!(doc.core().document_id(), &previous);
+            assert!(session.cancel_open(&request));
+        });
+        assert!(matches!(completion.failure(), Some(OpenError::Cancelled)));
+        assert!(prepared.is_none());
+        assert!(matches!(
+            session.accept_open(completion),
+            OpenDisposition::Stale
+        ));
+        let request = session.request_open()?;
+        let job = session.accept_untitled(&request)?;
+        let (completion, prepared) = std::thread::spawn(move || {
+            job.run_preparing(|doc| doc.parsed().projection().id().clone())
+        })
+        .join()
+        .map_err(|_| "后台准备失败")?;
+        assert!(completion.timings.reader_index.is_some());
+        let result = session.accept_open_with(completion, |doc| {
+            assert_eq!(prepared.as_ref(), Some(doc.parsed().projection().id()));
+            Err::<(), _>("索引失败")
+        });
+        assert!(matches!(result, Err("索引失败")));
+        assert_eq!(
+            session
+                .document()
+                .ok_or("应保留原文档")?
+                .core()
+                .document_id(),
+            &previous
+        );
+        Ok(())
     }
 
     #[test]

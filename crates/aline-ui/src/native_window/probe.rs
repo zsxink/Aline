@@ -644,7 +644,12 @@ impl ProbeState {
         ] {
             self.stage_line(&case, stage, timing, 0);
         }
-        self.diagnostic_line(&case, "reader_index_build_ns", self.reader_index);
+        if let Some(index) = self.background.reader_index {
+            self.diagnostic_line(&case, "reader_index_build_ns", index);
+            self.diagnostic_line(&case, "reader_surface_prepare_ns", self.reader_index);
+        } else {
+            self.diagnostic_line(&case, "reader_index_build_ns", self.reader_index);
+        }
         self.diagnostic_line(
             &case,
             "background_dispatch_wait_ns",
@@ -1239,7 +1244,12 @@ impl NativeDocumentWindow {
                 false
             }
             M6Phase::WaitingParse => {
+                // 不以旧版数据尚在释放中的时间点提前结束取证。
                 let parse_ready = self.parse_task.is_none()
+                    && self
+                        .reader_retirement
+                        .as_ref()
+                        .is_none_or(|task| task.is_ready())
                     && self
                         .state
                         .session()

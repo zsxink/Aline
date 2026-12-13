@@ -460,6 +460,7 @@ impl NativeDocumentWindow {
                                 this.media_budget,
                             ),
                             generation,
+                            document.retained_parse(),
                         ))
                     });
                 #[cfg(debug_assertions)]
@@ -467,7 +468,7 @@ impl NativeDocumentWindow {
                     eprintln!("m5-source-resume-parse published={}", prepared.is_some());
                 }
                 this.parse_task = None;
-                if let Some((reader, generation)) = prepared {
+                if let Some((reader, generation, previous)) = prepared {
                     this.restore_visual_input();
                     if this.state.feedback == Some("document.source_input_waiting") {
                         this.state.feedback = None;
@@ -486,7 +487,20 @@ impl NativeDocumentWindow {
                         this.state.feedback = Some(layout_error_key(error));
                     }
                     reader.schedule_height_hint(window, cx);
-                    this.reader = Some(reader);
+                    let old = this
+                        .reader
+                        .replace(reader)
+                        .map(ReaderSurface::into_retired_index);
+                    // 旧解析已撤下，旧视图已经同步失效。回收槽忙时就地释放，不积压整份文档。
+                    if this
+                        .reader_retirement
+                        .as_ref()
+                        .is_none_or(|task| task.is_ready())
+                    {
+                        this.reader_retirement = Some(cx.background_executor().spawn(async move {
+                            drop((old, previous));
+                        }));
+                    }
                     this.next_reader_generation = generation;
                     this.update_menu(cx);
                     this.refresh_statistics(window, cx);

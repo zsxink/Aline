@@ -801,7 +801,7 @@ pub(super) struct SourceNavigationTarget {
 
 pub(super) struct ReaderSurface {
     generation: u64,
-    index: ReaderIndex,
+    index: Arc<ReaderIndex>,
     list: ListState,
     /// 需要用同一个输入区显示的阅读行；列表只保留这组的首行。
     folded_rows: Option<Range<usize>>,
@@ -836,7 +836,23 @@ impl ReaderSurface {
         evidence: Option<super::readonly_evidence::SharedEvidence>,
         media_budget: Option<crate::media::MediaBudget>,
     ) -> Result<Self, LayoutError> {
-        let index = ReaderIndex::new(document, MAX_ROWS)?;
+        let index = Self::prepare_index(document)?;
+        Self::from_open_index(index, document, generation, evidence, media_budget)
+    }
+
+    pub(super) fn prepare_index(document: &ReadonlyDocument) -> Result<ReaderIndex, LayoutError> {
+        ReaderIndex::new(document, MAX_ROWS)
+    }
+
+    /// 不把模式冻结到后台：使用打开协调器完成阈值和降级决策后的当前模式。
+    pub(super) fn from_open_index(
+        index: ReaderIndex,
+        document: &ReadonlyDocument,
+        generation: u64,
+        evidence: Option<super::readonly_evidence::SharedEvidence>,
+        media_budget: Option<crate::media::MediaBudget>,
+    ) -> Result<Self, LayoutError> {
+        index.check(document.parsed())?;
         Ok(Self::from_index(
             index,
             document.core().document_id().clone(),
@@ -845,6 +861,11 @@ impl ReaderSurface {
             evidence,
             media_budget,
         ))
+    }
+
+    /// 先就地销毁 GPUI 状态并取消恢复，只把不可变行数据送往回收槽。
+    pub(super) fn into_retired_index(self) -> Arc<ReaderIndex> {
+        Arc::clone(&self.index)
     }
 
     /// 组装已预检的索引，让宿主可在采用候选解析前完成阅读面准备。
@@ -870,7 +891,7 @@ impl ReaderSurface {
         });
         Self {
             generation,
-            index,
+            index: Arc::new(index),
             list,
             folded_rows: None,
             mode,
@@ -3369,6 +3390,34 @@ mod tests {
 
     use super::super::readonly_content::InlineStyle;
     use super::*;
+
+    #[test]
+    fn retired_reader_drops_window_state_before_worker_releases_immutable_data()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::editable_input::tests::session;
+        use aline_buffer::HistoryBudget;
+        let mut loaded = session(
+            "# 标题\r\n正文",
+            HistoryBudget::new(8, 4096),
+            EditorMode::Source,
+        )?;
+        let document = loaded.document_mut().ok_or("没有文档")?;
+        let reader = ReaderSurface::new(document, 1, None, None)?;
+        let alive = reader.alive.clone();
+        let previous = document.retained_parse();
+        let index = reader.into_retired_index();
+        assert!(!alive.get());
+        let weak_index = Arc::downgrade(&index);
+        let weak_parsed = Arc::downgrade(&previous);
+        drop(loaded);
+        assert_eq!(weak_parsed.strong_count(), 1);
+        assert_eq!(weak_index.strong_count(), 1);
+        std::thread::spawn(move || drop((index, previous)))
+            .join()
+            .map_err(|_| "回收失败")?;
+        assert!(weak_index.upgrade().is_none() && weak_parsed.upgrade().is_none());
+        Ok(())
+    }
 
     #[test]
     fn asset_source_preserves_formula_body_and_mermaid_code()

@@ -4011,6 +4011,8 @@ struct NativeDocumentWindow {
     activation_subscription: Option<Subscription>,
     appearance_subscription: Option<Subscription>,
     parse_task: Option<Task<()>>,
+    /// 每窗最多一个只析构不可变值的回收任务；不回调窗口，也不排队。
+    reader_retirement: Option<Task<()>>,
     find_panel: Option<(Entity<FindPanel>, Subscription)>,
     find_return_focus: Option<FocusHandle>,
     find_replace_task: Option<Task<()>>,
@@ -4190,6 +4192,7 @@ impl NativeDocumentWindow {
             activation_subscription: None,
             appearance_subscription: None,
             parse_task: None,
+            reader_retirement: None,
             find_panel: None,
             find_return_focus: None,
             find_replace_task: None,
@@ -5035,12 +5038,12 @@ impl NativeDocumentWindow {
         let dispatch_started = StageTimer::start();
         let work = cx.background_executor().spawn(async move {
             let dispatch_wait = dispatch_started.finish();
-            let mut completion = job.run();
+            let (mut completion, index) = job.run_preparing(ReaderSurface::prepare_index);
             completion.timings.dispatch_wait = dispatch_wait;
-            (completion, StageTimer::start())
+            (completion, index, StageTimer::start())
         });
         self.read_task = Some(cx.spawn_in(window, async move |weak, cx| {
-            let (mut completion, result_wait) = work.await;
+            let (mut completion, index, result_wait) = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 completion.timings.result_wait = result_wait.finish();
                 let background = completion.timings;
@@ -5057,16 +5060,21 @@ impl NativeDocumentWindow {
                         .read_finished(completion, unsettled_input, |document| {
                             let generation = generation.ok_or(LayoutError::GenerationExhausted)?;
                             let layout_started = StageTimer::start();
-                            let result = ReaderSurface::new(
-                                document,
-                                generation,
-                                this.evidence.clone(),
-                                this.media_budget,
-                            )
-                            .and_then(|mut reader| {
-                                reader.prepare(document, window, metrics, &this.appearance)?;
-                                Ok((reader, generation))
-                            });
+                            let result = index
+                                .ok_or(LayoutError::StaleInput)
+                                .and_then(|candidate| {
+                                    ReaderSurface::from_open_index(
+                                        candidate?,
+                                        document,
+                                        generation,
+                                        this.evidence.clone(),
+                                        this.media_budget,
+                                    )
+                                })
+                                .and_then(|mut reader| {
+                                    reader.prepare(document, window, metrics, &this.appearance)?;
+                                    Ok((reader, generation))
+                                });
                             layout_timing = layout_started.finish();
                             adopt_started = Some(StageTimer::start());
                             result
