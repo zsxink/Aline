@@ -24,6 +24,8 @@ mod insert_dialog;
 mod m2_evidence;
 mod markdown_commands;
 pub(crate) mod media_assets;
+#[cfg(any(target_os = "macos", test))]
+mod menu_snapshot;
 pub(super) mod preferences;
 mod presentation_evidence;
 mod probe;
@@ -3744,13 +3746,20 @@ impl NativeWindowCopy {
                 MenuItem::action(self.sidebar.outline_view.clone(), ShowOutlineView),
             ]),
         ];
-        cx.set_menus(
-            application
-                .into_iter()
-                .chain(menus)
-                .chain(additional_menus.into_iter().flatten())
-                .chain([preferences::help_menu(&self.translator)]),
-        );
+        let requested = application
+            .into_iter()
+            .chain(menus)
+            .chain(additional_menus.into_iter().flatten())
+            .chain([preferences::help_menu(&self.translator)])
+            .collect::<Vec<_>>();
+        #[cfg(target_os = "macos")]
+        if cx
+            .get_menus()
+            .is_some_and(|old| menu_snapshot::same_bar(&requested, &old))
+        {
+            return;
+        }
+        cx.set_menus(requested);
     }
 }
 
@@ -3978,6 +3987,9 @@ struct ImageLoad {
 }
 
 struct NativeDocumentWindow {
+    /// macOS 菜单是整个应用共用的。这里只保存 GPUI 窗口身份，不另存菜单快照。
+    #[cfg(target_os = "macos")]
+    menu_window: gpui::WindowId,
     copy: NativeWindowCopy,
     preferences: preferences::Preferences,
     /// 设置目录派生的主题根；新建窗口沿用它。
@@ -4166,6 +4178,8 @@ impl NativeDocumentWindow {
         let mut formula_settings = formula_settings::FormulaSettings::default();
         formula_settings.apply_preferences(initial.formula);
         let mut state = Self {
+            #[cfg(target_os = "macos")]
+            menu_window: window.window_handle().window_id(),
             copy,
             preferences,
             theme_root: theme_root.clone(),
@@ -4332,6 +4346,9 @@ impl NativeDocumentWindow {
         // 且不做初始检查（Ruling W4-30）。
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                // 另一窗口可能安装了不同的命令或启用状态，即使本窗本身没有编辑。
+                #[cfg(target_os = "macos")]
+                this.update_menu(cx);
                 this.check_external(ExternalCheckIntent::Focus, window, cx);
             }
         });
@@ -8004,6 +8021,11 @@ impl NativeDocumentWindow {
     }
 
     fn update_menu(&mut self, cx: &App) {
+        #[cfg(target_os = "macos")]
+        if !menu_snapshot::is_publisher(self.menu_window, cx.active_window().map(|w| w.window_id()))
+        {
+            return;
+        }
         let editable = self
             .state
             .session()
