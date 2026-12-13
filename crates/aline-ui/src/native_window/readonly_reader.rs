@@ -814,8 +814,17 @@ impl HeightHints {
         valid.is_some() && previous != valid
     }
 
+    /// GPUI 的统一提示会把已测量行也还原成未测量，导致本帧的行边界丢失。
+    /// 短列表只有在全部行都有实际边界时才跳过；不缓存高度，后续可见行仍会重新布局。
+    /// 大列表继续走原路径，避免逐行查找；首项不在视口起点时也保守地沿用原提示。
+    fn needs_uniform_hint(count: usize, measured: impl FnMut(usize) -> bool) -> bool {
+        count > HEIGHT_CACHE_CAPACITY || !(0..count).all(measured)
+    }
+
     fn apply(&self, list: &ListState, height: f32) {
-        if self.claim(list.viewport_bounds().size.width) {
+        if self.claim(list.viewport_bounds().size.width)
+            && Self::needs_uniform_hint(list.item_count(), |i| list.bounds_for_item(i).is_some())
+        {
             list.clone().with_uniform_item_height(px(height));
         }
     }
@@ -3621,6 +3630,38 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn height_hint_preserves_complete_short_lists_but_not_missing_rows() {
+        assert!(!HeightHints::needs_uniform_hint(0, |_| false));
+        assert!(!HeightHints::needs_uniform_hint(1, |_| true));
+        assert!(!HeightHints::needs_uniform_hint(4, |_| true));
+        assert!(HeightHints::needs_uniform_hint(4, |_| false));
+        for missing in 0..4 {
+            assert!(HeightHints::needs_uniform_hint(4, |row| row != missing));
+        }
+        // 已完整测量后再插入一条新行，不可复用旧的判断。
+        assert!(HeightHints::needs_uniform_hint(5, |row| row < 4));
+        assert!(!HeightHints::needs_uniform_hint(5, |_| true));
+    }
+
+    #[test]
+    fn height_hint_does_not_scan_long_lists_or_continue_after_first_unknown() {
+        let mut visits = 0;
+        let mut measured = |_| {
+            visits += 1;
+            false
+        };
+        assert!(HeightHints::needs_uniform_hint(
+            super::HEIGHT_CACHE_CAPACITY + 1,
+            &mut measured
+        ));
+        assert!(HeightHints::needs_uniform_hint(
+            super::HEIGHT_CACHE_CAPACITY,
+            &mut measured
+        ));
+        assert_eq!(visits, 1);
     }
 
     #[test]
