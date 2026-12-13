@@ -61,7 +61,7 @@ def independent(base, assets, edits):
     log = evidence_file(base, "batch-admission.jsonl")
     guards = [json.loads(line) for line in log.read_text().splitlines()]
     accepted = []
-    require(len(guards) == len(receipts) + sum(len(v) for v in REVIEWED.values()), "缺失启动记录")
+    require(len(guards) == len(receipts) + sum(len(REVIEWED[k]) for k in ("asset", "edit")), "缺失启动记录")
     offset = 0
     for family in ("asset", "edit"):
         plan = batch(base, family)[-1]
@@ -97,23 +97,29 @@ def independent(base, assets, edits):
                 excluded_preliminary=len(prior), trace_chain=hash_value(receipts), admission_sha256=sha256(log))
 
 
-def behavior(base):
-    from m6_resource_candidate import inputs, IDENTITIES
-    from m6_resource_lifecycle import prepared, check, audit
-    from m6_edit_matrix import restore
-    digest = IDENTITIES[24][1]
+def headless(base, build, version):
+    from m6_resource_candidate import IDENTITIES
     engine = json_object(evidence_file(base, "engine/summary.json"))
-    require(engine["build_sha256"] == BUILD and len(engine["rows"]) == 17
+    require(engine["build_sha256"] == build and len(engine["rows"]) == 17
             and all(row["exit_code"] == 0 for row in engine["rows"])
             and sha256(evidence_file(base, "engine/engine")) == engine["compiler"]["sha256"],
             "编辑行为或构建不符")
     worker = json_object(evidence_file(base, "worker/result.json"))
-    require(worker["checks"] == 15 and (worker["commit"], worker["sha256"]) == IDENTITIES[24],
+    require(worker["checks"] == 15 and (worker["commit"], worker["sha256"]) == IDENTITIES[version],
             "IPC 对照异常")
     contract = json_object(evidence_file(base, "contract/compile.json"))
     require(sha256(evidence_file(base, "contract/engine")) == contract["sha256"], "资源对照程序变化")
     checks = {"engine": 17, "ipc": 15, "contract_log": sha256(evidence_file(base, "contract/stdout.log"))}
     require(checks["contract_log"] == "a8a9561b8828d86e3aa4d2a17e22c433963dc84ee17485bd236132c4783cb234", "契约原始输出变化")
+    return checks
+
+
+def behavior(base):
+    from m6_resource_candidate import inputs, IDENTITIES
+    from m6_resource_lifecycle import prepared, check, audit
+    from m6_edit_matrix import restore
+    digest = IDENTITIES[24][1]
+    checks = headless(base, BUILD, 24)
     for scope, name in [("controls", "asset-controls-b"), ("smoke", "asset-smoke")]:
         root = base / name
         args = batch(base, "asset")
@@ -192,7 +198,7 @@ def family_result(base, family):
     groups = defaultdict(list)
     details = {}
     for index, (job, row) in enumerate(zip(jobs, rows)):
-        if family == "edit":
+        if family in ("edit", "edit28"):
             groups["/".join(job[:2])].append(row)
         else:
             part = segment(base, family, sum(index >= record[0] for record in REVIEWED[family]))
@@ -214,7 +220,7 @@ def family_result(base, family):
     require(groups.keys() == summary["cells"].keys(), "样本格不符")
     for label, values in groups.items():
         cell = summary["cells"][label]
-        if family == "edit":
+        if family in ("edit", "edit28"):
             with redirect_stdout(StringIO()):
                 audit_cell(label, cell, values)
         else:

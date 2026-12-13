@@ -14,6 +14,8 @@ from m6_resource_baseline import (check_build, digest, edit_profile, evidence_fi
 from m6_resource_frames import summarize
 
 IDENTITIES = {
+    28: ("a6d4404d1e6ead54488a054512e26afffab1d16d", "64a37c40f7d4c4ff2c3e958ebc8552e6510d518b7ce33c65b1b3e70475fc9e78"),
+    27: ("0ece4d3f253ca649221404bcf804dd827089938e", "fc8c943f1c8a1cec24e5d779f15b3f697d2f03ddce42258a615a745f85443d12"),
     24: ("75ef6b65ca86cb96320140d678a00c1e0cf2df42", "68ad1815905a18ee2d95da4d5563afcb6e191d740ba0a10cf4acd48c7e1db5b6"),
     20: ("26ef4bb772e1871ddfcd504282cf9390f83c6f06", "15eaefcd3e51c009b0a9cf6ae40d39e94967a56eae9cb204e563610e7d3e6bfd"),
     21: ("18eb76a0d6c2644bec905ca53b45d2d0c49cc37e", "7019123c2e50220370b55c0ea485cbc8f9ae62da8f9fc9d56fd72d0a67ca9760"),

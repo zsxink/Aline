@@ -25,8 +25,15 @@ from validation_output import require_validation_path
 
 BUDGET = "e13dd2046bad26fb977b750ac291c048a86586ef318a0ecb21b05b9ed5013bba"
 BUILD = "9fa6522f47aae079ed29ae6a1d0d6b34428e9fcf7d706d6843f5c6b62b801311"
+FOCUS_BUILD = "19ef1a578de36cc2ab1f4d55b6770952e3012de927c4d3cc4a4ec7a452fb0690"
 # 只接纳逐条复核过的取证失败，不能跳过真实超限或产品失败。
 REVIEWED = {
+    "controls28": [], "smoke28": [], "pilot28": [],
+    "asset28": [], "edit28": [],
+    "focus": [
+        [5,"时钟校准漂移过大","cb31b3871f8023f29ce8f57d7fb3d481cbe1e01ee68e0a7126ca6bac7a91d39a","a28ca6470273e3596d052d919d475ce77b5691b01b95cd7f89f57b86b849f626"],
+        [25,"帧 35 没有唯一真实 Metal 显示区间","52ee9ee6083d935afd68775e27052b1450ee273cc9a5c2a2658b9a1bf0dcaefd","c75c234396f7e20a107aa46c409cd39315341dbcb9c2af357e45a4c62536ad5c"],
+    ],
     "asset": [
         [17,"空窗口没有同进程 Metal 提交","5b4c897f95957ee6afe9175dcb816b36c8d292f2387fe9474f38f3ff5d79d31a","d7f5b11196e851f57a38806c153d5e5d16857f0d96f2839255659b710b8660f5"],
         [19,"提交早于应用渲染、乱序或越过操作屏障","a08b970769a36b9bce7b56580b8b5ed3cf0379d6b4a36dc34d2adc6cbe55a812","e31a9222133500db0776f2d7f5c20f50797d1aadeef07df513e5e706caaa18ee"],
@@ -44,13 +51,32 @@ def hash_value(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+FULL = ("controls28", "smoke28", "pilot28", "asset28", "edit28")
+ASSETS = ("asset", "focus", "smoke28", "controls28", "asset28")
+HOST28 = "1efcf46a708a7098aacee377b3538800311c75acf525b213c1ce15453e32f774"
+FULL_BUILD = "0a8ddd72bb0041aa4db998874b360d3c29df852038b7855ae4463a20e1164ee1"
+
+
+def focus_jobs():
+    jobs = [j for j in asset.planned("matrix") if j[1] == "control"]
+    require(jobs == [(sample, "control", "cold", n) for n in range(1, 21)
+                     for sample in ("valid-formula", "valid-mermaid")], "定向复验计划变化")
+    return jobs
+
+
 def batch(base, family):
-    bp, build = candidate(base, 24)
+    bp, build = candidate(base, 28 if family in FULL else 27 if family == "focus" else 24)
     snapshot = evidence_file(base, "frozen-host.json")
-    require(sha256(snapshot) == "05cfea4ad62d9b5edc0eda4f7466ee04754d982827bf4642063bc723d30f3061",
+    require(sha256(snapshot) == (HOST28 if family in FULL else
+            "05cfea4ad62d9b5edc0eda4f7466ee04754d982827bf4642063bc723d30f3061"),
             "本次登记的实机或显示条件变化")
     host = json_object(snapshot)
-    require(sha256(bp) == host["build"] == BUILD
+    if family == "focus":
+        # 原 v24 实机快照不可变；v27 另登记构建，不复用 v24 的任何试次或拒收记录。
+        fresh = json_object(evidence_file(base, "focus-host.json"))
+        require(fresh == dict(host, build=FOCUS_BUILD), "定向复验实机契约变化")
+        host = fresh
+    require(sha256(bp) == host["build"] == (FULL_BUILD if family in FULL else FOCUS_BUILD if family == "focus" else BUILD)
             and sha256(evidence_file(base, "m6_m5_local_budget.json")) == BUDGET, "候选或预算变化")
     paths, plan = matrix_plan(evidence_file(base, "m6-fixtures/scenarios.json"))
     jobs = edit.schedule(plan, "matrix")
@@ -59,18 +85,35 @@ def batch(base, family):
     require(sha256(recorded) == "a4ad793d58accc6adf40ce08919954df6b48b444492c32bc9a3d770edf6dbf3e"
             and plan == json_object(recorded) and len(jobs) == 366,
             "编辑计划变化")
-    plan["build_sha256"] = BUILD
-    if family == "asset":
+    plan["build_sha256"] = host["build"]
+    if family == "pilot28":
+        jobs = edit.schedule(plan, "smoke")
+        require(len(jobs) == 7, "编辑先导计划变化")
+        plan.update(scope="smoke", jobs=[list(j) for j in jobs])
+    if family in ASSETS:
         jobs = asset.planned("matrix")
         require(len(jobs) == 160, "资源计划变化")
-        plan = dict(scope="matrix", build=BUILD, jobs=[list(j) for j in jobs])
+        if family == "focus":
+            jobs = focus_jobs()
+        scope = {"controls28": "controls", "smoke28": "smoke"}.get(family, "matrix")
+        if scope != "matrix":
+            jobs = asset.planned(scope)
+            require(len(jobs) == (6 if scope == "controls" else 8), "资源先导计划变化")
+        plan = dict(scope=scope, build=host["build"], jobs=[list(j) for j in jobs])
     require(family in REVIEWED, "未知批次")
     return bp, build, host, paths, plan, jobs
 
 
-def wait_ready(base, expected, deadline, sample_cpu):
+def admitted(drift, idle, cpu, load, every_load):
+    return (drift < 100_000 and 60 <= idle < 1e9
+            and (not every_load or load < 5)
+            and (cpu is None or (cpu >= 70 and load < 5)))
+
+
+def wait_ready(base, expected, deadline, sample_cpu, *, every_load=False):
     """每次开窗前都核实桌面和显示；每组三个进程另查 CPU，等待不剔除任何实测。"""
     tools = base / "tools"
+    started = time.monotonic_ns()
     passes = 0
     waiting = False
     while True:
@@ -89,7 +132,7 @@ def wait_ready(base, expected, deadline, sample_cpu):
         stamps = first + clock_bounds()
         drift = max(stamps) - min(stamps)
         load = os.getloadavg()[0]
-        ok = drift < 100_000 and 60 <= mode["idle_seconds"] < 1e9 and (cpu is None or (cpu >= 70 and load < 5))
+        ok = admitted(drift, mode["idle_seconds"], cpu, load, every_load)
         if ok:
             passes += 1
             if not waiting or passes >= 3:
@@ -98,7 +141,8 @@ def wait_ready(base, expected, deadline, sample_cpu):
                 active = check_display(tools)["mode"]
                 require(active["displays"] == expected and active["idle_seconds"] >= 60, "启动前条件变化")
                 return dict(clock_ns=time.time_ns(), idle_seconds=active["idle_seconds"],
-                            load=load, cpu_idle_percent=cpu, waited=waiting, clock_guard_ns=drift)
+                            load=load, cpu_idle_percent=cpu, waited=waiting, clock_guard_ns=drift,
+                            every_load=every_load, admission_ns=time.monotonic_ns()-started)
         else:
             passes = 0
             if not waiting:
@@ -112,22 +156,23 @@ def segment(base, family, index):
 
 
 def directory(root, family, job, index):
-    if family == "asset":
+    if family in ASSETS:
         return root / f"{root.name}-{index + 1:03d}" / job[2]
     return trial_dir(root, job)
 
 
 def checkpoint(family, plan, jobs, rows, errors):
-    if family == "asset":
+    if family in ASSETS:
         return asset.checkpoint(plan, rows, errors)
-    return edit.checkpoint(plan, "matrix", jobs, dict(zip(jobs, rows)), errors, BUILD)
+    return edit.checkpoint(plan, plan["scope"], jobs, dict(zip(jobs, rows)), errors, plan["build_sha256"])
 
 
 def measure(base, family, args, d, job, native=False, deadline=None):
     bp, build, host, paths, plan, _ = args
     tools = base / "tools"
-    if family == "asset":
-        row = one(base, d.parent, 24, *job[:3], tools=tools if native else None, deadline=deadline)
+    if family in ASSETS:
+        row = one(base, d.parent, 28 if family in FULL else 27 if family == "focus" else 24, *job[:3],
+                  tools=tools if native else None, deadline=deadline)
         screen, width, height, display = row["env"]
         env = dict(display=screen, viewport=[width, height], metal=display)
     else:
@@ -213,13 +258,21 @@ def run(base, family, native=False, launches=0, seconds=0):
         write_json(root / "plan.json", plan)
         save_checkpoint(root, checkpoint(family, plan, jobs, rows, []))
     deadline = time.monotonic() + seconds
+    def stop_if_decisive():
+        if family in ("asset28", "edit28"):
+            from m6_mac_stop import decisive
+            require(sha256(base / "m6_m5_local_budget.json") == BUDGET, "预算变化")
+            outside = decisive(json_object(base / "m6_m5_local_budget.json"), family, jobs, rows)
+            require(not outside, f"有效样本已确定超预算，保持检查点：{outside}")
+    stop_if_decisive()
     for i in range(len(rows), min(len(rows) + launches, len(jobs))):
         job = jobs[i]
-        guard = wait_ready(base, host["display"]["displays"], deadline, i % 3 == 0)
+        guard = wait_ready(base, host["display"]["displays"], deadline, i % 3 == 0,
+                           every_load=family in FULL)
         guard.update(index=i, job=job, part=root.name)
         with (base / "batch-admission.jsonl").open("a") as f:
             f.write(json.dumps(guard) + "\n")
-        require(sha256(bp) == BUILD and sha256(base / "m6_m5_local_budget.json") == BUDGET,
+        require(sha256(bp) == host["build"] and sha256(base / "m6_m5_local_budget.json") == BUDGET,
                 "候选或冻结预算变化")
         d = directory(root, family, job, i)
         require(not d.parent.exists() and not d.parent.is_symlink(), "目录已存在")
@@ -234,13 +287,14 @@ def run(base, family, native=False, launches=0, seconds=0):
         rows.append(row)
         save_checkpoint(root, record)
         print("accepted", family, len(rows), "/", len(jobs), flush=True)
+        stop_if_decisive()
     return rows
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path, required=True)
-    parser.add_argument("--family", choices=("edit", "asset"), required=True)
+    parser.add_argument("--family", choices=("edit", "asset", "focus", *FULL), required=True)
     parser.add_argument("--native-idle", action="store_true")
     parser.add_argument("--max-launches", type=int, default=0)
     parser.add_argument("--seconds", type=int, default=0)
