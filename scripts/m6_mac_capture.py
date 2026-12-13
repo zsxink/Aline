@@ -26,7 +26,18 @@ from validation_output import require_validation_path
 BUDGET = "e13dd2046bad26fb977b750ac291c048a86586ef318a0ecb21b05b9ed5013bba"
 BUILD = "9fa6522f47aae079ed29ae6a1d0d6b34428e9fcf7d706d6843f5c6b62b801311"
 # 只接纳逐条复核过的取证失败，不能跳过真实超限或产品失败。
-REVIEWED = {"asset": [], "edit": []}
+REVIEWED = {
+    "asset": [
+        [17,"空窗口没有同进程 Metal 提交","5b4c897f95957ee6afe9175dcb816b36c8d292f2387fe9474f38f3ff5d79d31a","d7f5b11196e851f57a38806c153d5e5d16857f0d96f2839255659b710b8660f5"],
+        [19,"提交早于应用渲染、乱序或越过操作屏障","a08b970769a36b9bce7b56580b8b5ed3cf0379d6b4a36dc34d2adc6cbe55a812","e31a9222133500db0776f2d7f5c20f50797d1aadeef07df513e5e706caaa18ee"],
+        [25,"空窗口没有同进程 Metal 提交","d99c7ea045ef280dc9ffbcd5e50cfb162f129e8c1549fc45f31f085b6b28acca","10053eed0a64036369ee3c89845f687b765f5ed7bb67ebf834a26a5004c1f74d"],
+        [26,"帧 46 没有唯一真实 Metal 显示区间","6d5a33115bca898cc680eca4af66622e5242737075116b04d4d713853e3d212a","da7e9e301e135d76210549e1d7514954a2be83f69378855dd8a36fa6bf08ed5e"],
+        [63,"空窗口对照越界、延迟不符或与工作负载重叠","3ae14a32c179a380737ddff29af86e2b528e7bc223960ff2aea13eeede209885","513113446cd44a7a243d499c9f73f893f77709ec6b2d6eb5f563a018042e47a9"],
+    ],
+    "edit": [
+
+    ],
+}
 
 
 def hash_value(value):
