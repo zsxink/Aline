@@ -699,6 +699,7 @@ impl DocCore {
             self.open.as_ref().and_then(OpenBlock::visual_extent),
             self.edit_budget(),
             false,
+            None,
         )?;
         let Some(buffer) = prepared.buffer else {
             return Ok(ApplyOutcome::Unchanged);
@@ -750,10 +751,18 @@ impl InputPatch {
         extent: Option<&Range<usize>>,
         budget: EditBudget,
         raw_on_replace: bool,
+        source_base: Option<&Parsed>,
     ) -> Result<PreparedInputPatch, DocError> {
         let snapshot = base.snapshot();
         let selection = bind_selection(snapshot, self.selections.0)?;
-        let parsed = parse_for_edit(snapshot, budget)?;
+        let fresh;
+        let parsed = match source_base {
+            Some(base) => base,
+            None => {
+                fresh = parse_for_edit(snapshot, budget)?;
+                &fresh
+            }
+        };
         // 真实基线是输入开始前的已提交快照；草稿仍由 DocCore 保留。
         let context = EditContext::new(mode);
         // 原生删除虽以 Replace 发布，但与普通输入一样留在打开块内：必须重绑
@@ -766,7 +775,7 @@ impl InputPatch {
         .then_some(extent)
         .flatten();
         let outcome = plan_single_patch(
-            &parsed,
+            parsed,
             &selection,
             &context,
             raw_block,
@@ -780,7 +789,7 @@ impl InputPatch {
                 target: InputTargetUpdate::Preserve,
             });
         };
-        let change = validate_change(&plan, snapshot, &parsed, &selection, &context)
+        let change = validate_change(&plan, snapshot, parsed, &selection, &context)
             .map_err(DocError::Edit)?;
         self.prepare_validated(base, &change, raw_block, budget)
     }

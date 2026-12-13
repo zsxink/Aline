@@ -76,6 +76,29 @@ def classify(samples, begin, end):
     return dict(sorted(result.items()))
 
 
+def long_doc_profile(record, xml):
+    """仅在已验证的追踪中按栈归类；每点只取首个匹配，不把采样间隔当成耗时。"""
+    busy_start, busy_end = record["busy_trace_ns"]
+    _, publish = record["commit_trace_ns"]
+    margin = record["clock_uncertainty_ns"]
+    groups = {"busy_ui": Counter(), "before_busy_background": Counter()}
+    for timestamp, main, symbols in profile_rows(xml, record["pid"], record["uuid"]):
+        if main and busy_start + margin <= timestamp < busy_end - margin:
+            result = groups["busy_ui"]
+        elif not main and publish + margin <= timestamp < busy_start - margin:
+            result = groups["before_busy_background"]
+        else:
+            continue
+        stack = " ".join(symbols)
+        bucket = next((key for key, marker in (
+            ("index", "ReaderIndex11from_parsed"), ("surface", "ReaderSurface10from_index"),
+            ("drop", "drop_glue"), ("accept", "accept_parse_refresh"), ("list", "ListItem"),
+            ("refresh", "ParseRefreshJob"), ("parser", "parse_with_cancel"),
+        ) if marker in stack), "other")
+        result[bucket] += 1
+    return {key: dict(sorted(counts.items())) for key, counts in groups.items()}
+
+
 def diagnose(directory, build_path, build, uuid, out, export):
     launch = json_object(evidence_file(directory, "launch.json"))
     receipt = json_object(evidence_file(directory, "diagnostic.json"))
@@ -126,6 +149,8 @@ def main():
     for name in ("--build", "--batch", "--output-dir"):
         parser.add_argument(name, type=Path, required=True)
     parser.add_argument("--export", action="store_true", help="只对已有追踪包离线导出 CPU 采样表")
+    parser.add_argument("--long-doc", action="store_true",
+                        help="只抽取三格长文第 1、10、20 次的已完成追踪，另分解发布后间隔和最长忙段")
     args = parser.parse_args()
     path = require_validation_path(args.build)
     build = json_object(path)
@@ -141,11 +166,15 @@ def main():
     summary = {}
     for arm in sorted(batch.glob("*/*/diagnostic.json")):
         directory = arm.parent
+        if args.long_doc and not re.search(r"-(equal4|chinese5|plus4)-(01|10|20)-cold$", directory.parent.name):
+            continue
         if not any(op["operation"] == "commit" for op in json_object(arm)["operations"]):
             continue
         key = directory.parent.name
         require(key not in summary and re.fullmatch(r"[A-Za-z0-9_-]+", key), "运行名无效")
         summary[key] = diagnose(directory, path, build, uuids[0], output / key, args.export)
+        if args.long_doc:
+            summary[key]["long_doc"] = long_doc_profile(summary[key], (output / key).with_suffix(".xml"))
     require(summary, "没有可复核的提交")
     if args.export:
         write_json(output / "summary.json", summary)

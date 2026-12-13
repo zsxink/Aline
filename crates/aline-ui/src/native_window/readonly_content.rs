@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use aline_buffer::{Affinity, SrcRange};
 use aline_markdown::{
@@ -122,7 +122,7 @@ pub(super) struct Leaf {
     pub(super) style: InlineStyle,
     pub(super) kind: LeafKind,
     /// 图片叶子的解析器原始目标；其他叶子为 `None`。目标不进入绘制文字。
-    pub(super) destination: Option<Rc<str>>,
+    pub(super) destination: Option<Arc<str>>,
 }
 
 /// 表格单元格计划；`drawn` 是单元格可见文字的全文绘制范围。
@@ -168,7 +168,7 @@ pub(super) enum Block {
     },
     /// 顶层目录段落；展示为生成导航条目。
     Toc {
-        entries: Rc<Vec<TocEntry>>,
+        entries: Arc<Vec<TocEntry>>,
         truncated: bool,
     },
     /// 分隔线。
@@ -232,7 +232,7 @@ impl ContentIndex {
         let (toc, toc_truncated) = toc_entries(parsed);
         let mut builder = Builder {
             styles,
-            toc: Rc::new(toc),
+            toc: Arc::new(toc),
             toc_truncated,
             rows: Vec::new(),
             max_rows,
@@ -557,7 +557,7 @@ impl Context {
 
 struct Builder {
     styles: Vec<(Range<usize>, TextStyle)>,
-    toc: Rc<Vec<TocEntry>>,
+    toc: Arc<Vec<TocEntry>>,
     toc_truncated: bool,
     rows: Vec<ContentRow>,
     max_rows: usize,
@@ -669,7 +669,7 @@ impl Builder {
                     node.source_range().byte_range(),
                     Some(node.drawn_range().byte_range()),
                     Block::Toc {
-                        entries: Rc::clone(&self.toc),
+                        entries: Arc::clone(&self.toc),
                         truncated: self.toc_truncated,
                     },
                     None,
@@ -853,7 +853,7 @@ impl Builder {
                     drawn,
                     style,
                     kind: LeafKind::Image,
-                    destination: Some(Rc::from(destination.as_str())),
+                    destination: Some(Arc::from(destination.as_str())),
                 });
             }
             return;

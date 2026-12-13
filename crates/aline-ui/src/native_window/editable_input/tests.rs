@@ -1238,6 +1238,100 @@ fn typing_inside_the_window_does_not_parse_and_the_boundary_only_freezes_a_job()
 }
 
 #[test]
+fn seal_reuses_only_committed_source_and_matches_full_reparse() -> TestResult {
+    // 同文档不同来源：已采纳的基线可以复用；刷新过的草稿、配置代次变化均须重算。
+    for case in ["base", "draft", "generation"] {
+        let mut state = ReadonlySession::new(crate::native_window::open_limits());
+        let request = state.request_open()?;
+        let job = state
+            .accept_selection(&request, Some(vec!["test.md".into()]))?
+            .ok_or("没有打开任务")?;
+        let original = "甲乙\r\n\r\n[远处][id]\r\n\r\n[id]: /终";
+        state.accept_open(job.read_with(&File(original)));
+        let doc = state.document_mut().ok_or("没有文档")?;
+        doc.switch_mode(EditorMode::Source)?;
+        let current = doc.current_snapshot()?;
+        let text = current.text();
+        let selection = aline_buffer::SrcSelection::new(text.src_offset(6)?, text.src_offset(3)?)?;
+        let id = doc.input_identity()?;
+        doc.edit_core()?.select(&id, &selection)?;
+        doc.edit_core()?.type_selection(&id, "🙂e\u{301}", 1)?;
+        if case == "draft" {
+            let completion = state.begin_parse_refresh()?.run();
+            assert!(matches!(
+                state.accept_parse_refresh(completion),
+                crate::ParseRefreshDisposition::Applied
+            ));
+        } else if case == "generation" {
+            doc.edit_core()?.advance_parse_config()?;
+        }
+        let doc = state.document_mut().ok_or("没有文档")?;
+        let id = doc.input_identity()?;
+        let current = doc.current_snapshot()?;
+        let before = parse_call_count();
+        let job = prepare_input_seal(&id, &current, doc, 3)?.ok_or("缺少封口")?;
+        assert_eq!(parse_call_count(), before);
+        let prepared = job.run()?;
+        assert_eq!(
+            parse_call_count() - before,
+            usize::from(case != "base"),
+            "{case}"
+        );
+        assert_eq!(doc.core().history_node_count(), 0);
+        doc.edit_core()?.publish_native_input(prepared)?;
+        assert_eq!(doc.core().history_node_count(), 1);
+        let edited = original.replacen('乙', "🙂e\u{301}", 1);
+        assert_eq!(doc.core().buffer_text()?, edited);
+        doc.edit_core()?.undo()?;
+        assert_eq!(doc.core().current_selection(), SelectionSpec::new(6, 3));
+        assert_eq!(doc.core().buffer_text()?, original);
+        doc.edit_core()?.redo()?;
+        assert_eq!(doc.core().buffer_text()?, edited);
+    }
+    Ok(())
+}
+
+#[test]
+fn source_base_does_not_authorize_stale_draft_publish() -> TestResult {
+    let mut state = ReadonlySession::new(crate::native_window::open_limits());
+    let request = state.request_open()?;
+    let open = state
+        .accept_selection(&request, Some(vec!["test.md".into()]))?
+        .ok_or("没有打开任务")?;
+    state.accept_open(open.read_with(&File("ab")));
+    let doc = state.document_mut().ok_or("没有文档")?;
+    doc.switch_mode(EditorMode::Source)?;
+    let id = doc.input_identity()?;
+    doc.edit_core()?.type_selection(&id, "甲", 1)?;
+    let id = doc.input_identity()?;
+    let snapshot = doc.current_snapshot()?;
+    let before = parse_call_count();
+    let stale = prepare_input_seal(&id, &snapshot, doc, 2)?
+        .ok_or("缺少封口")?
+        .run()?;
+    assert_eq!(before, parse_call_count());
+    doc.edit_core()?.type_selection(&id, "乙", 3)?;
+    assert!(matches!(
+        doc.edit_core()?.publish_native_input(stale),
+        Err(DocError::StaleResult)
+    ));
+    assert_eq!(doc.core().open_block_draft(), Some("甲乙"));
+    assert_eq!(doc.core().buffer_text()?, "ab");
+    assert_eq!(doc.core().history_node_count(), 0);
+    let id = doc.input_identity()?;
+    let current = doc.current_snapshot()?;
+    let latest = prepare_input_seal(&id, &current, doc, 4)?
+        .ok_or("缺少最新封口")?
+        .run()?;
+    assert_eq!(before, parse_call_count());
+    doc.edit_core()?.publish_native_input(latest)?;
+    assert_eq!(doc.core().buffer_text()?, "甲乙ab");
+    doc.edit_core()?.undo()?;
+    assert_eq!(doc.core().buffer_text()?, "ab");
+    Ok(())
+}
+
+#[test]
 fn draft_local_backspace_completes_without_a_background_job() -> TestResult {
     let mut state = session("ab", HistoryBudget::new(8, 4096), EditorMode::Source)?;
     let doc = state.document_mut().ok_or("没有文档")?;

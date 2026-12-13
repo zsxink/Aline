@@ -82,6 +82,21 @@ class MatrixTests(unittest.TestCase):
                     self.assertIn("open;set-threshold;reopen;undo-all", data["cases"]["cold"])
                     self.assertEqual([s[1] for s in data["steps"]], ["visual", "visual", "source" if offset else "visual"])
 
+    def test_long_doc_is_exact_subsequence_and_smoke_is_separate(self):
+        jobs = [j for j in schedule(self.plan, "matrix") if j[0] in {"equal4", "plus4", "chinese5"}]
+        self.assertEqual(schedule(self.plan, "long-doc"), jobs)
+        self.assertEqual(schedule(self.plan, "long-doc-smoke"), jobs[:3])
+        self.assertEqual(len(set(jobs)), 60)
+        for scope, target in [("long-doc-smoke", 1), ("long-doc", 20)]:
+            trial = checkpoint(self.plan, scope, schedule(self.plan, scope), {}, [], "example")
+            self.assertFalse(trial["scheduled_subset_complete"])
+            self.assertFalse(trial["release_matrix_complete"])
+            self.assertEqual({c["target"] for c in trial["cells"].values()}, {target})
+        profiles = dict(self.plan["profiles"])
+        del profiles["plus4"]
+        with self.assertRaisesRegex(ValueError, "长文原矩阵"):
+            schedule({"profiles": profiles}, "long-doc")
+
     def test_threshold_persistence_is_not_the_seed_or_an_unrelated_key(self):
         seed = "[general]\nautosave = false\n"
         published = seed + "[editor]\nlarge_document_source_threshold_bytes = 1048576\n"
@@ -185,6 +200,19 @@ class MatrixTests(unittest.TestCase):
             del missing[f"stage_{stage}_started_epoch_ns"]
             with self.assertRaises(KeyError):
                 validate_seal(missing)
+
+    def test_long_doc_cpu_buckets_separate_worker_and_clip_uncertain_edges(self):
+        from unittest.mock import patch
+        from m6_commit_cpu import long_doc_profile
+        record = {"busy_trace_ns": (90, 150), "commit_trace_ns": (0, 30),
+                  "clock_uncertainty_ns": 5, "pid": 1, "uuid": "test"}
+        samples = [(31, False, ["ParseRefreshJob"]), (53, False, ["ReaderIndex11from_parsed", "ParseRefreshJob"]),
+                   (75, False, ["ParseRefreshJob"]), (88, True, ["drop_glue"]), (91, True, ["drop_glue"]),
+                   (99, False, ["ignored"]), (99, True, ["drop_glue"]), (130, True, ["unknown"]),
+                   (145, True, ["ReaderSurface10from_index"])]
+        with patch("m6_commit_cpu.profile_rows", return_value=samples):
+            self.assertEqual(long_doc_profile(record, "fixture"), {
+                "before_busy_background": {"refresh": 1, "index": 1}, "busy_ui": {"drop": 1, "other": 1}})
 
     def test_no_percentiles_for_short_or_smoke(self):
         self.assertEqual(distribution(list(range(1, 21)), True), {"n": 20, "p50": 10, "p95": 19, "max": 20})

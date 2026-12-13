@@ -146,7 +146,7 @@ impl ReadonlyDocument {
             path,
             baseline,
             core,
-            parsed,
+            parsed: parsed.into(),
             parsed_identity: identity,
             pending_parse: None,
             editable: true,

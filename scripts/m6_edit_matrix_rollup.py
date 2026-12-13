@@ -17,6 +17,13 @@ def schedule(plan, scope):
     profiles = plan["profiles"]
     if scope == "smoke":
         return [(key, kind, 1) for key, kind in SMOKE]
+    if scope in ("long-doc-smoke", "long-doc"):
+        # 只投影原矩阵；先导和正式开发样本不得混用，不承担发布判定。
+        keys = {"chinese5", "equal4", "plus4"}
+        jobs = [job for job in schedule(plan, "matrix") if job[0] in keys]
+        require(len(jobs) == N * len(keys) and {job[0] for job in jobs} == keys
+                and all(job[1] == "cold" for job in jobs), "长文原矩阵条件变化")
+        return [job for job in jobs if scope == "long-doc" or job[2] == 1]
     if scope == "threshold":
         return [(key, "cold", 1) for key in ("equal1", "plus1")]
     if scope == "boundary":
@@ -93,7 +100,7 @@ def distribution(values, allowed):
 
 def summarize(data, rows, scope):
     """按操作索引而非名字分格；正文与源码查找不可合并。"""
-    eligible = scope == "matrix" and data["performance"]
+    eligible = scope in ("matrix", "long-doc") and data["performance"]
     def stats(values):
         return distribution(values, eligible)
 
@@ -144,7 +151,7 @@ def checkpoint(plan, scope, jobs, rows, failures, build_digest):
     for (key, kind), samples in groups.items():
         data = plan["profiles"][key]
         cells[f"{key}/{kind}"] = {**summarize(data, samples, scope), "target": N
-                                  if scope == "matrix" and data["performance"] else 1}
+                                  if scope in ("matrix", "long-doc") and data["performance"] else 1}
     return {"schema": "aline-m6-edit-checkpoint/v1", "scope": scope, "build_sha256": build_digest,
             "attempted": len(rows) + len(failures), "planned": len(jobs), "accepted": len(rows),
             "failures": failures, "cells": cells, "pending_native": plan["pending_native"],

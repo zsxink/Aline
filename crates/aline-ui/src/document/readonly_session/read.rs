@@ -233,7 +233,7 @@ impl ReadonlyOpenJob {
                 path: self.path.clone().unwrap_or_default(),
                 baseline,
                 core,
-                parsed,
+                parsed: parsed.into(),
                 parsed_identity: identity,
                 pending_parse: None,
                 editable: self.limits.editable,

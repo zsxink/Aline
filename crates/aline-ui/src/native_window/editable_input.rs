@@ -553,9 +553,7 @@ pub(super) fn prepare_input_seal(
     now_millis: u64,
 ) -> Result<Option<NativeInputJob>, DocError> {
     let target = current.selection().range();
-    document
-        .edit_core()?
-        .prepare_native_typing_commit(identity, now_millis, Some(&target))
+    document.prepare_typing_seal(identity, now_millis, &target)
 }
 
 #[derive(Clone)]

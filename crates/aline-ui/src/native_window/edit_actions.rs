@@ -22,6 +22,11 @@ use crate::{
 
 const MAX_READER_ROWS: usize = 1_000_000;
 
+/// 只接收冻结候选及预算，不跨线程持有窗口、列表、恢复请求或可写文档。
+fn prepare_index(parsed: &Parsed, budget: TextBudget) -> Result<ReaderIndex, LayoutError> {
+    ReaderIndex::from_parsed(parsed, MAX_READER_ROWS, budget)
+}
+
 /// 只在 debug 取证中延迟切回源码的后台解析。
 #[cfg(debug_assertions)]
 fn source_resume_delay() -> Option<Duration> {
@@ -431,20 +436,17 @@ impl NativeDocumentWindow {
             if let Some(timer) = timer {
                 timer.await;
             }
-            job.run()
+            job.run_preparing(prepare_index)
         });
         self.parse_task = Some(cx.spawn_in(window, async move |weak, cx| {
-            let completion = work.await;
+            let (completion, index) = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 let generation = this.next_reader_generation.checked_add(1);
                 let (next, prepared) =
                     this.state.refresh_finished(completion, |document, parsed| {
                         let generation = generation.ok_or(LayoutError::GenerationExhausted)?;
-                        let mut index = ReaderIndex::from_parsed(
-                            parsed,
-                            MAX_READER_ROWS,
-                            document.text_budget(),
-                        )?;
+                        let mut index = index.ok_or(LayoutError::StaleInput)??;
+                        index.check(parsed)?;
                         if let Some(restore) = &this.visual_input_restore {
                             restore.prepare_reader(document, parsed, &mut index)?;
                         }
@@ -1971,6 +1973,98 @@ mod tests {
         assert_eq!(core.version(), version);
         assert_eq!(core.current_selection(), selection);
         assert_eq!(core.history_node_count(), depth);
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_prepares_same_reader_off_thread_and_rejects_a_different_projection()
+    -> Result<(), Box<dyn Error>> {
+        let mut state = open(
+            "[toc]\r\n\r\n# 标题\r\n\r\n![图](local.png)\r\n\r\n正文".as_bytes(),
+            true,
+        )?;
+        let job = state.queue_refresh()?.ok_or("缺少任务")?;
+        let (completion, prepared) = std::thread::spawn(move || job.run_preparing(prepare_index))
+            .join()
+            .map_err(|_| "后台构造失败")?;
+        let prepared = prepared.ok_or("无索引")??;
+        let before = state.session().and_then(|s| s.document()).ok_or("无文档")?;
+        assert!(matches!(
+            prepared.check(before.parsed()),
+            Err(LayoutError::StaleInput)
+        ));
+        let (_, applied) = state.refresh_finished(completion, |doc, parsed| {
+            prepared.check(parsed)?;
+            let reference = ReaderIndex::from_parsed(parsed, MAX_READER_ROWS, doc.text_budget())?;
+            for mode in [EditorMode::Source, EditorMode::Visual] {
+                assert_eq!(reference.row_count(mode), prepared.row_count(mode));
+                for row in 0..reference.row_count(mode) {
+                    assert_eq!(
+                        reference.source_range(parsed, mode, row)?,
+                        prepared.source_range(parsed, mode, row)?
+                    );
+                }
+            }
+            Ok(())
+        });
+        assert!(applied.is_some());
+        let job = state.queue_refresh()?.ok_or("缺少任务")?;
+        let old = state
+            .session()
+            .and_then(|s| s.document())
+            .ok_or("无文档")?
+            .parsed()
+            .projection()
+            .id()
+            .clone();
+        let (completion, prepared) =
+            job.run_preparing(|parsed, budget| ReaderIndex::from_parsed(parsed, 0, budget));
+        let (_, applied) = state.refresh_finished(completion, |_, _| {
+            prepared.ok_or(LayoutError::StaleInput)?
+        });
+        assert!(applied.is_none());
+        assert_eq!(
+            state
+                .session()
+                .and_then(|s| s.document())
+                .ok_or("无文档")?
+                .parsed()
+                .projection()
+                .id(),
+            &old
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_refresh_never_prepares_or_publishes_index() -> Result<(), Box<dyn Error>> {
+        let mut state = open(b"before", true)?;
+        let cancelled = state.queue_refresh()?.ok_or("缺少任务")?;
+        assert!(state.queue_refresh()?.is_none());
+        let mut calls = 0;
+        let (completion, index) = cancelled.run_preparing(|_, _| {
+            calls += 1;
+        });
+        assert!(index.is_none());
+        assert_eq!(calls, 0);
+        let (next, _) = state.refresh_finished(completion, |_, _| {
+            calls += 1;
+            Ok(())
+        });
+        assert_eq!(calls, 0);
+        let active = next.ok_or("缺少后续任务")?;
+        let (completion, index) = active.run_preparing(|parsed, budget| {
+            let index = prepare_index(parsed, budget);
+            assert!(state.close_document());
+            index
+        });
+        assert!(index.is_none());
+        let (_, applied) = state.refresh_finished(completion, |_, _| {
+            calls += 1;
+            Ok(())
+        });
+        assert!(applied.is_none());
+        assert_eq!(calls, 0);
         Ok(())
     }
 

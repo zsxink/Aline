@@ -351,7 +351,8 @@ pub struct ReadonlyDocument {
     path: PathBuf,
     baseline: SourceBaseline,
     core: DocCore,
-    parsed: Parsed,
+    // 只共享已采纳的不可变解析；输入任务不能修改它或将草稿当作已提交基线。
+    parsed: Arc<Parsed>,
     parsed_identity: InputIdentity,
     pending_parse: Option<refresh::PendingParse>,
     editable: bool,
@@ -2631,6 +2632,22 @@ impl ReadonlyDocument {
         }
         Ok(outcome)
     }
+    /// 普通封口可借用已解析的已提交基线，不提供绕过编辑计划的发布入口。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn prepare_typing_seal(
+        &mut self,
+        identity: &InputIdentity,
+        now_millis: u64,
+        target: &aline_buffer::SrcRange,
+    ) -> Result<Option<super::NativeInputJob>, DocError> {
+        let job =
+            self.edit_core()?
+                .prepare_native_typing_commit(identity, now_millis, Some(target))?;
+        Ok(job.map(|job| {
+            job.with_source_base(&self.parsed, &self.parsed_identity, self.parse_budget)
+        }))
+    }
+
     /// 返回上一份已采用的解析。命中或编辑前还须复验当前文档身份。
     pub fn parsed(&self) -> &Parsed {
         &self.parsed
