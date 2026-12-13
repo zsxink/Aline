@@ -41,6 +41,7 @@ REVIEWED = {
         [154, '桌面未空闲 20 秒或无有效读数，停止采集', 'd8dce10fc841ea931041ba83b96e72ce235c92cce1dd5de1afc417431621e100', 'e1202dcc55e8612dbfa834c749b08225490c8ee313ea9e12fc7c74f4b7c82824'],
     ], "edit28": [
         [7, 'trace-record-timeout-60s', 'fb46b3d9045f661b15725a340f712e2d1805e91f3d131aa206859b4094a5bb18', '217e2b10665c6944cd33635c4c9d88558a00a73a5e1809d0e8daee4293566ce7'],
+        [48, '桌面未空闲 20 秒或无有效读数，停止采集', '05face84d84d6d7e1616f5409bea3b1ab10ad59ede2677cd755f2c45bfab305f', '38d376c1e21414b5394a660cd7ebd11d8fb782cca28ca2935ae815204cdf2c63'],
     ],
     "focus": [
         [5,"时钟校准漂移过大","cb31b3871f8023f29ce8f57d7fb3d481cbe1e01ee68e0a7126ca6bac7a91d39a","a28ca6470273e3596d052d919d475ce77b5691b01b95cd7f89f57b86b849f626"],
@@ -279,8 +280,14 @@ def recover(base, family, args):
                                 == {"spec.txt", "fixture.md", "memory", "resources"}
                                 and not any((d / "memory").iterdir()), "未启动的资源目录不符")
                     else:
+                        missing_exit = (family in ASSETS and isinstance(error, FileNotFoundError)
+                                        and Path(error.filename) == d / "exit.json")
+                        interrupted_trace = (family == "edit28" and str(error) == "没有原始 Instruments 记录包"
+                                             and (d / "record.trace/Trace1.run").is_dir()
+                                             and not (d / "trace.done.json").exists()
+                                             and not (d / "trace").exists())
                         require(family in FULL and failure["type"] == "ValueError"
-                                and isinstance(error, FileNotFoundError) and Path(error.filename) == d / "exit.json"
+                                and (missing_exit or interrupted_trace) and not (d / "exit.json").exists()
                                 and not (d / "display-after.json").exists()
                                 and not (d / "diagnostic.json").exists()
                                 and not (d.parent / "diagnostic.json").exists()
