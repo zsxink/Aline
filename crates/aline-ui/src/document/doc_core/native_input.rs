@@ -20,7 +20,8 @@
 //! 重复同一校验（`aline-buffer` 的 `StringBuffer::set_selection` 先
 //! `validate_selection`），因此它不可能在绑定成功后失败，不构成额外失败点。
 
-use std::{mem, ops::Range};
+use aline_markdown::Parsed;
+use std::{mem, ops::Range, sync::Arc};
 
 use super::checked_commit::{InputPatch, InputTargetUpdate, PreparedInputPatch};
 #[cfg(any(test, target_os = "macos"))]
@@ -44,6 +45,7 @@ pub(crate) struct NativeInputJob {
     base: BufferEditBase,
     budget: EditBudget,
     intent: FrozenInput,
+    source_base: Option<Arc<Parsed>>,
 }
 
 enum FrozenInput {
@@ -174,6 +176,36 @@ pub(crate) struct PreparedNativeInput {
 }
 
 impl NativeInputJob {
+    /// 只共享同一不可变 Buffer 基线。草稿及请求代次不充当基线键：
+    /// 待提交组必然已推进草稿，而发布仍完整复验当前输入身份和选区。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn with_source_base(
+        mut self,
+        parsed: &Arc<Parsed>,
+        identity: &InputIdentity,
+        budget: aline_markdown::ParseBudget,
+    ) -> Self {
+        let current = &self.binding.identity;
+        let base = self.base.snapshot();
+        if self.binding.mode == EditorMode::Source
+            && matches!(
+                self.intent,
+                FrozenInput::Single(_, InputSettlement::Typing(_))
+            )
+            && identity.document_id() == current.document_id()
+            && identity.parse_config_generation() == current.parse_config_generation()
+            && identity.working_version().revision() == base.revision()
+            && identity.snapshot_id() == base.id()
+            && parsed.snapshot().id() == base.id()
+            && parsed.projection().snapshot_id() == base.id()
+            && parsed.config() == aline_markdown::ParseConfig::m0()
+            && budget == self.budget.parse()
+        {
+            self.source_base = Some(Arc::clone(parsed));
+        }
+        self
+    }
+
     pub(crate) fn run(self) -> Result<PreparedNativeInput, DocError> {
         let mode = match self.binding.mode {
             EditorMode::Source => EditMode::Source,
@@ -185,7 +217,14 @@ impl NativeInputJob {
                 // 原生删除以 Replace 发布，但仍须重绑块范围才能留在块内。
                 let raw_on_replace = settlement.is_delete();
                 (
-                    patch.prepare(self.base, mode, extent, self.budget, raw_on_replace)?,
+                    patch.prepare(
+                        self.base,
+                        mode,
+                        extent,
+                        self.budget,
+                        raw_on_replace,
+                        self.source_base.as_deref(),
+                    )?,
                     settlement,
                 )
             }
@@ -227,7 +266,9 @@ impl NativeInputJob {
             }
             FrozenInput::CloseBlock { patch, settlement } => {
                 let patch = match patch {
-                    Some(patch) => patch.prepare(self.base, mode, extent, self.budget, false)?,
+                    Some(patch) => {
+                        patch.prepare(self.base, mode, extent, self.budget, false, None)?
+                    }
                     None => PreparedInputPatch {
                         buffer: None,
                         target: InputTargetUpdate::Preserve,
@@ -251,6 +292,7 @@ impl DocCore {
             base: self.buffer.edit_base(),
             budget: self.edit_budget(),
             intent,
+            source_base: None,
         }
     }
 

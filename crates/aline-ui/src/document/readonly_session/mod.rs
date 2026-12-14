@@ -351,7 +351,8 @@ pub struct ReadonlyDocument {
     path: PathBuf,
     baseline: SourceBaseline,
     core: DocCore,
-    parsed: Parsed,
+    // 只共享已采纳的不可变解析；输入任务不能修改它或将草稿当作已提交基线。
+    parsed: Arc<Parsed>,
     parsed_identity: InputIdentity,
     pending_parse: Option<refresh::PendingParse>,
     editable: bool,
@@ -2631,9 +2632,31 @@ impl ReadonlyDocument {
         }
         Ok(outcome)
     }
+    /// 普通封口可借用已解析的已提交基线，不提供绕过编辑计划的发布入口。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn prepare_typing_seal(
+        &mut self,
+        identity: &InputIdentity,
+        now_millis: u64,
+        target: &aline_buffer::SrcRange,
+    ) -> Result<Option<super::NativeInputJob>, DocError> {
+        let job =
+            self.edit_core()?
+                .prepare_native_typing_commit(identity, now_millis, Some(target))?;
+        Ok(job.map(|job| {
+            job.with_source_base(&self.parsed, &self.parsed_identity, self.parse_budget)
+        }))
+    }
+
     /// 返回上一份已采用的解析。命中或编辑前还须复验当前文档身份。
     pub fn parsed(&self) -> &Parsed {
         &self.parsed
+    }
+
+    /// 由窗口在刷新采用前临时持有旧的不可变解析，仅用于移交释放。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn retained_parse(&self) -> Arc<Parsed> {
+        Arc::clone(&self.parsed)
     }
 
     fn current_parsed_snapshot(
@@ -2741,6 +2764,8 @@ pub(crate) struct OpenTimings {
     pub(crate) parse_mapping: StageTiming,
     pub(crate) dispatch_wait: StageTiming,
     pub(crate) result_wait: StageTiming,
+    #[cfg(target_os = "macos")]
+    pub(crate) reader_index: Option<StageTiming>,
 }
 
 /// 后台完成候选；只能由只读 job 产生，必须交回所属会话复验后发布。
@@ -2748,6 +2773,13 @@ pub struct ReadonlyOpenCompletion {
     request: OpenRequestId,
     result: Result<ReadonlyDocument, OpenError>,
     pub(crate) timings: OpenTimings,
+}
+
+impl ReadonlyOpenCompletion {
+    /// 仅供受控取证在消费前读取原始失败类别；不改变会话的采纳和反馈判定。
+    pub(crate) fn failure(&self) -> Option<&OpenError> {
+        self.result.as_ref().err()
+    }
 }
 
 /// 候选的最终结算；只有 Applied 表示替换成功。
@@ -3236,6 +3268,53 @@ mod tests {
             OpenDisposition::Applied
         ));
         Ok(session)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_preparation_tracks_candidate_and_cooperative_cancellation() -> Result<(), Box<dyn Error>>
+    {
+        let mut session = editable_session(b"existing")?;
+        let previous = session
+            .document()
+            .ok_or("应有原文档")?
+            .core()
+            .document_id()
+            .clone();
+        let request = session.request_open()?;
+        let job = session.accept_untitled(&request)?;
+        let (completion, prepared) = job.run_preparing(|doc| {
+            assert_ne!(doc.core().document_id(), &previous);
+            assert!(session.cancel_open(&request));
+        });
+        assert!(matches!(completion.failure(), Some(OpenError::Cancelled)));
+        assert!(prepared.is_none());
+        assert!(matches!(
+            session.accept_open(completion),
+            OpenDisposition::Stale
+        ));
+        let request = session.request_open()?;
+        let job = session.accept_untitled(&request)?;
+        let (completion, prepared) = std::thread::spawn(move || {
+            job.run_preparing(|doc| doc.parsed().projection().id().clone())
+        })
+        .join()
+        .map_err(|_| "后台准备失败")?;
+        assert!(completion.timings.reader_index.is_some());
+        let result = session.accept_open_with(completion, |doc| {
+            assert_eq!(prepared.as_ref(), Some(doc.parsed().projection().id()));
+            Err::<(), _>("索引失败")
+        });
+        assert!(matches!(result, Err("索引失败")));
+        assert_eq!(
+            session
+                .document()
+                .ok_or("应保留原文档")?
+                .core()
+                .document_id(),
+            &previous
+        );
+        Ok(())
     }
 
     #[test]

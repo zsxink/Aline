@@ -107,7 +107,7 @@ impl NativeDocumentWindow {
         true
     }
 
-    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in super::super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .find_panel
             .as_ref()
@@ -145,7 +145,7 @@ impl NativeDocumentWindow {
         panel.update(cx, |panel, cx| panel.refresh(snapshot, editable, cx));
     }
 
-    fn navigate_find(
+    pub(in super::super) fn navigate_find(
         &mut self,
         panel: &Entity<FindPanel>,
         direction: FindDirection,

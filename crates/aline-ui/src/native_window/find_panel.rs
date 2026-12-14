@@ -14,6 +14,7 @@ mod host;
 use super::text_field::{ChromeColors, TextField, TextFieldEvent};
 #[cfg(test)]
 pub(super) use host::replace_all_for_test;
+#[cfg(test)]
 pub(super) use host::reveal_in_source;
 
 use crate::{CurrentSnapshot, DocumentId, WorkingVersion};
@@ -312,6 +313,8 @@ pub(super) struct FindPanel {
     has_document: bool,
     editable: bool,
     running: Option<Task<()>>,
+    probe_generation: Option<u64>,
+    probe_receipt: Option<[crate::document::StageTiming; 3]>,
     queued: Option<SearchJob>,
     colors: ChromeColors,
     _subscriptions: [Subscription; 2],
@@ -396,6 +399,8 @@ impl FindPanel {
             has_document: false,
             editable: false,
             running: None,
+            probe_generation: None,
+            probe_receipt: None,
             queued: None,
             colors: ChromeColors::default(),
             _subscriptions: [query_events, replacement_events],
@@ -439,17 +444,85 @@ impl FindPanel {
         let Some(job) = self.queued.take() else {
             return;
         };
-        let background = cx.background_executor().spawn(async move { job.run() });
+        // 只有受测查询启动计时，正常面板不读时钟；结果仍由同一代次、快照和查询键采纳。
+        use crate::document::StageTimer;
+        let queued = self
+            .probe_generation
+            .filter(|g| *g == self.search.generation)
+            .map(|g| (g, std::thread::current().id(), StageTimer::start()));
+        let background = cx.background_executor().spawn(async move {
+            let started = queued
+                .filter(|(_, ui, _)| *ui != std::thread::current().id())
+                .map(|(g, _, q)| (g, q.finish(), StageTimer::start()));
+            let output = job.run();
+            let completed = started.map(|(g, q, t)| (g, q, t.finish(), StageTimer::start()));
+            (output, completed)
+        });
         self.running = Some(cx.spawn(async move |panel, cx| {
-            let (key, result) = background.await;
+            let ((key, result), completed) = background.await;
             let _ = panel.update(cx, |panel, cx| {
                 panel.running = None;
                 if panel.search.complete(&key, result) {
+                    if let Some((g, q, t, delivery)) = completed
+                        && panel.probe_generation == Some(g)
+                        && panel.search.generation == g
+                    {
+                        panel.probe_receipt = Some([q, t, delivery.finish()]);
+                    }
                     cx.notify();
                 }
                 panel.start_next(cx);
             });
         }));
+    }
+
+    pub(super) fn probe_submit(&mut self, query: SharedString, cx: &mut Context<Self>) -> u64 {
+        self.query
+            .update(cx, |field, cx| field.set_value(query, cx));
+        self.case = FindCase::Sensitive;
+        self.query_changed(false, cx);
+        self.probe_receipt = None;
+        self.probe_generation = Some(self.search.generation);
+        self.search.generation
+    }
+
+    pub(super) fn probe_ready(
+        &self,
+        generation: u64,
+        query: &str,
+        cx: &App,
+    ) -> Result<Option<[crate::document::StageTiming; 3]>, String> {
+        if self.query_generation() != generation
+            || self.probe_generation != Some(generation)
+            || self.case != FindCase::Sensitive
+            || self.query.read(cx).committed().as_ref() != query
+            || self.is_composing(cx)
+            || self.search.exhausted
+            || self.search.failed
+            || self.search.current.is_some()
+        {
+            return Err("search-request-changed-or-failed".into());
+        }
+        if self.running.is_some() || self.queued.is_some() || self.search.results.is_none() {
+            return Ok(None);
+        }
+        self.probe_receipt
+            .map(Some)
+            .ok_or_else(|| "search-worker-not-observed".into())
+    }
+
+    pub(super) fn probe_first_hit(
+        &self,
+        generation: u64,
+    ) -> Option<(usize, std::ops::Range<usize>)> {
+        if self.query_generation() != generation || self.search.current != Some(0) {
+            return None;
+        }
+        let results = self.search.results.as_ref()?;
+        Some((
+            results.matches().len(),
+            results.matches().first()?.range().byte_range(),
+        ))
     }
 
     pub(super) fn query_generation(&self) -> u64 {

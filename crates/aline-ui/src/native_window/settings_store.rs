@@ -116,6 +116,11 @@ pub(crate) enum SettingsWrite {
 }
 
 impl SettingsStore {
+    /// 只验证待写目标与采集器声明的测试路径相同，不将设置地址交给窗口。
+    pub(crate) fn targets_path(&self, expected: &Path) -> bool {
+        self.path == expected
+    }
+
     fn new(path: PathBuf, max_bytes: usize) -> Self {
         Self { path, max_bytes }
     }

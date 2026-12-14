@@ -634,6 +634,12 @@ fn default_metrics() -> ContentMetrics {
     content_metrics(1200.0, 1200.0)
 }
 
+/// 只在 M6 帧中记录实际完成预绘制的行，与列表的滚动条估算分离。
+#[derive(Default, Clone)]
+struct ProbeRows(Rc<RefCell<Vec<PaintedBounds>>>);
+
+type PaintedBounds = (usize, Bounds<Pixels>);
+
 struct MeasuredRow {
     row: usize,
     token: LayoutToken,
@@ -793,15 +799,50 @@ pub(super) struct SourceNavigationTarget {
     pub(super) source: SrcOffset,
 }
 
+/// 两个入口共用一次提示。GPUI 按列表实际宽度作废提示；重复应用会重建整棵行树。
+#[derive(Clone, Default)]
+struct HeightHints(Rc<Cell<Option<Pixels>>>);
+
+impl HeightHints {
+    fn invalidate(&self) {
+        self.0.set(None);
+    }
+
+    fn claim(&self, width: Pixels) -> bool {
+        let valid = (width > px(0.0)).then_some(width);
+        let previous = self.0.replace(valid);
+        valid.is_some() && previous != valid
+    }
+
+    /// GPUI 的统一提示会把已测量行也还原成未测量，导致本帧的行边界丢失。
+    /// 短列表只有在全部行都有实际边界时才跳过；不缓存高度，后续可见行仍会重新布局。
+    /// 大列表继续走原路径，避免逐行查找；首项不在视口起点时也保守地沿用原提示。
+    fn needs_uniform_hint(count: usize, measured: impl FnMut(usize) -> bool) -> bool {
+        count > HEIGHT_CACHE_CAPACITY || !(0..count).all(measured)
+    }
+
+    fn apply(&self, list: &ListState, height: f32) {
+        if self.claim(list.viewport_bounds().size.width)
+            && Self::needs_uniform_hint(list.item_count(), |i| list.bounds_for_item(i).is_some())
+        {
+            list.clone().with_uniform_item_height(px(height));
+        }
+    }
+}
+
 pub(super) struct ReaderSurface {
     generation: u64,
-    index: ReaderIndex,
+    index: Arc<ReaderIndex>,
     list: ListState,
     /// 需要用同一个输入区显示的阅读行；列表只保留这组的首行。
     folded_rows: Option<Range<usize>>,
     mode: EditorMode,
     heights: Rc<RefCell<LayoutCache>>,
     rendered: Rc<Cell<usize>>,
+    // 编辑行提前返回，不走只读 render_row。分开记录，保留原 M1 只读计数含义。
+    rendered_input: Cell<usize>,
+    probe_rows: Option<ProbeRows>,
+    layout_notice: Cell<Option<(&'static str, usize, usize)>>,
     rail_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     measured: Rc<RefCell<VecDeque<MeasuredRow>>>,
     restores: Rc<RefCell<RestoreState>>,
@@ -812,17 +853,36 @@ pub(super) struct ReaderSurface {
     /// 只采纳同一解析快照的语法跨度，两种阅读模式共用。
     highlights: HighlightCache,
     alive: Rc<Cell<bool>>,
-    /// 上次补高度提示时的视口宽度；列表宽度变化时 GPUI 会清空高度提示。
-    hint_width: Rc<Cell<Option<f32>>>,
+    hints: HeightHints,
 }
 impl ReaderSurface {
+    pub(super) fn resource_frame(&self, frame: super::resource_evidence::Frame) {
+        self.images.borrow_mut().trace = Some(frame);
+    }
+
     pub(super) fn new(
         document: &ReadonlyDocument,
         generation: u64,
         evidence: Option<super::readonly_evidence::SharedEvidence>,
         media_budget: Option<crate::media::MediaBudget>,
     ) -> Result<Self, LayoutError> {
-        let index = ReaderIndex::new(document, MAX_ROWS)?;
+        let index = Self::prepare_index(document)?;
+        Self::from_open_index(index, document, generation, evidence, media_budget)
+    }
+
+    pub(super) fn prepare_index(document: &ReadonlyDocument) -> Result<ReaderIndex, LayoutError> {
+        ReaderIndex::new(document, MAX_ROWS)
+    }
+
+    /// 不把模式冻结到后台：使用打开协调器完成阈值和降级决策后的当前模式。
+    pub(super) fn from_open_index(
+        index: ReaderIndex,
+        document: &ReadonlyDocument,
+        generation: u64,
+        evidence: Option<super::readonly_evidence::SharedEvidence>,
+        media_budget: Option<crate::media::MediaBudget>,
+    ) -> Result<Self, LayoutError> {
+        index.check(document.parsed())?;
         Ok(Self::from_index(
             index,
             document.core().document_id().clone(),
@@ -831,6 +891,11 @@ impl ReaderSurface {
             evidence,
             media_budget,
         ))
+    }
+
+    /// 先就地销毁 GPUI 状态并取消恢复，只把不可变行数据送往回收槽。
+    pub(super) fn into_retired_index(self) -> Arc<ReaderIndex> {
+        Arc::clone(&self.index)
     }
 
     /// 组装已预检的索引，让宿主可在采用候选解析前完成阅读面准备。
@@ -856,12 +921,15 @@ impl ReaderSurface {
         });
         Self {
             generation,
-            index,
+            index: Arc::new(index),
             list,
             folded_rows: None,
             mode,
             heights: Rc::new(RefCell::new(LayoutCache::new(HEIGHT_CACHE_CAPACITY))),
             rendered: Rc::new(Cell::new(0)),
+            rendered_input: Cell::new(0),
+            probe_rows: None,
+            layout_notice: Cell::new(None),
             rail_bounds: Rc::new(Cell::new(None)),
             measured: Rc::new(RefCell::new(VecDeque::new())),
             restores,
@@ -872,7 +940,7 @@ impl ReaderSurface {
             ))),
             highlights: HighlightCache::default(),
             alive: Rc::new(Cell::new(true)),
-            hint_width: Rc::new(Cell::new(None)),
+            hints: HeightHints::default(),
         }
     }
     /// 准备当前布局键；返回是否重建了列表（调用方需在帧末补未测量行高度提示）。
@@ -919,6 +987,7 @@ impl ReaderSurface {
                 }
                 let count = self.index.row_count(mode);
                 self.list.reset(list_row(self.folded_rows.as_ref(), count));
+                self.hints.invalidate();
             }
             if let Some(anchor) = anchor {
                 let target = self
@@ -940,6 +1009,8 @@ impl ReaderSurface {
             self.mode = mode;
         }
         self.rendered.set(0);
+        self.rendered_input.set(0);
+        self.layout_notice.set(None);
         Ok(reset)
     }
 
@@ -979,11 +1050,12 @@ impl ReaderSurface {
         let list = self.list.clone();
         let alive = self.alive.clone();
         let row_height = self.estimated_row_height();
+        let hints = self.hints.clone();
         let heights = self.heights.clone();
         let token = heights.borrow().token();
         window.defer(cx, move |window, _| {
             if alive.get() && heights.borrow().token() == token {
-                list.with_uniform_item_height(px(row_height));
+                hints.apply(&list, row_height);
                 window.refresh();
             }
         });
@@ -1207,6 +1279,7 @@ impl ReaderSurface {
             self.list.splice(rows.clone(), 1);
         }
         self.folded_rows = next;
+        self.hints.invalidate();
         // 同一次开块或关块可能保持 Parsed 身份。清除旧行的几何，等待当前帧测量。
         self.measured.borrow_mut().clear();
         if let Some(row) = restore {
@@ -1227,6 +1300,8 @@ impl ReaderSurface {
         on_context: Rc<ContextCallback>,
         code: Option<(SharedString, AnyElement)>,
     ) -> AnyElement {
+        self.rendered_input
+            .set(self.rendered_input.get().saturating_add(1));
         let metrics = self.metrics.get();
         let last_row = self.index.row_count(self.mode).saturating_sub(1);
         let outer = div().w_full().flex().justify_center().child(
@@ -1807,10 +1882,11 @@ impl ReaderSurface {
         let source_start = content.source.start;
         let token = self.heights.borrow().token();
         let document_id = document.core().document_id().clone();
-        let projection = self
-            .index
-            .projection(document.parsed(), EditorMode::Visual, row, MAX_ITEM_BYTES)
-            .ok();
+        let projected =
+            self.index
+                .projection(document.parsed(), EditorMode::Visual, row, MAX_ITEM_BYTES);
+        let layout_error = projected.as_ref().err().copied();
+        let projection = projected.ok();
         let (old_top, old_bottom) = block_spacing(content);
         let (top, bottom) = if let Some(level) = content.heading {
             let key = heading_key(level);
@@ -1894,7 +1970,10 @@ impl ReaderSurface {
                 let text = match &projection {
                     Some(projection) => SharedString::from(projection.drawn_text().to_owned()),
                     None if content.drawn.is_none() => SharedString::from(""),
-                    None => failure.clone(),
+                    None => {
+                        self.record_layout_notice(row, &failure, layout_error, false);
+                        failure.clone()
+                    }
                 };
                 let runs = if projection.is_some() {
                     build_runs(&text, base_offset, leaves, &base)
@@ -1955,7 +2034,19 @@ impl ReaderSurface {
                     .child(text_wrap);
                 let images = self.row_images(document, leaves, window, cx);
                 if images.is_empty() {
-                    line.into_any_element()
+                    // 单图行的最后一个子元素是保留下来的替代文字。
+                    let witness = if self.probe_rows.is_some()
+                        && let [leaf] = leaves.as_slice()
+                        && leaf.kind == LeafKind::Image
+                    {
+                        leaf.destination
+                            .as_deref()
+                            .and_then(|target| self.images.borrow().witness(target))
+                    } else {
+                        None
+                    };
+                    line.when_some(witness, |line, witness| witness.observe(line))
+                        .into_any_element()
                 } else {
                     // 行内混排图片无法嵌进单一 `StyledText`：图片显示在文字上方，
                     // 替代文字仍在同一行保留，命中与锚点映射不受影响。
@@ -1974,6 +2065,9 @@ impl ReaderSurface {
                                         body_image_element_id(source_start, index),
                                         destination.clone(),
                                         on_context.clone(),
+                                        self.probe_rows.as_ref().and_then(|_| {
+                                            self.images.borrow().witness(destination)
+                                        }),
                                     )
                                 }),
                         )
@@ -2138,6 +2232,9 @@ impl ReaderSurface {
                 // 超过结构上限或投影失败的表格不逐行渲染：显示受限提示，
                 // 完整源码保留在源码视图中。
                 if *truncated || projection.is_none() {
+                    if *truncated && rows.is_empty() {
+                        self.record_layout_notice(row, &failure, layout_error, true);
+                    }
                     bounded_notice(&self.theme, failure.clone())
                 } else {
                     let last_row = rows.len().saturating_sub(1);
@@ -2469,6 +2566,10 @@ impl ReaderSurface {
                 )
             })
             .child(block)
+            .when_some(
+                preview.as_ref().and_then(|_| assets.witness(row)),
+                |content, witness| witness.observe(content),
+            )
             .children(preview);
         let element_id =
             SharedString::from(format!("reader-row-{}-{source_start}", self.generation));
@@ -2706,6 +2807,7 @@ impl ReaderSurface {
         let restore_cache = self.heights.clone();
         let restore_list_row = list_row(self.folded_rows.as_ref(), row);
         let viewport_bounds = self.rail_bounds.clone();
+        let probe_rows = self.probe_rows.clone();
         outer.on_children_prepainted(move |bounds, window, cx| {
             let Some(item_bounds) = bounds.first().copied() else {
                 return;
@@ -2713,6 +2815,12 @@ impl ReaderSurface {
             let Some(token) = token else {
                 return;
             };
+            if let Some(probe_rows)=&probe_rows {
+                let clipped=item_bounds.intersect(&window.content_mask().bounds);
+                if clipped.size.width>px(0.) && clipped.size.height>px(0.) {
+                    probe_rows.0.borrow_mut().push((row,clipped));
+                }
+            }
             cache
                 .borrow_mut()
                 .record(token, row, f32::from(item_bounds.size.height));
@@ -2813,7 +2921,7 @@ impl ReaderSurface {
     ) -> AnyElement {
         let bounds = self.rail_bounds.clone();
         let rail_list = self.list.clone();
-        let hint_width = self.hint_width.clone();
+        let hints = self.hints.clone();
         let click_list = self.list.clone();
         let click_bounds = self.rail_bounds.clone();
         let move_list = self.list.clone();
@@ -2858,15 +2966,11 @@ impl ReaderSurface {
                                 bounds.set(Some(rail));
                             },
                             move |rail, (), window, _| {
-                                // 窗口宽度变化时 gpui list 会把所有行重建为无高度提示的
+                                // 列表宽度变化时 gpui list 会把所有行重建为无高度提示的
                                 // 未测量行，而布局键可能不变（例如内容列已达 880 上限）。
                                 // 这里按实际视口宽度补一次统一高度；绘制阶段排在同帧列表
                                 // 之后，本轮滚动条与后续翻页直接使用恢复后的总高度。
-                                let width = f32::from(window.viewport_size().width);
-                                if hint_width.get() != Some(width) {
-                                    hint_width.set(Some(width));
-                                    rail_list.clone().with_uniform_item_height(px(height_hint));
-                                }
+                                hints.apply(&rail_list, height_hint);
                                 window.paint_quad(fill(rail, rgb(rail_color)));
                                 let height = f32::from(rail.size.height);
                                 let maximum =
@@ -2902,6 +3006,197 @@ impl ReaderSurface {
     /// 返回本帧已渲染的虚拟项数量；验证探针用它记录虚拟化规模。
     pub(super) fn rendered_item_count(&self) -> usize {
         self.rendered.get()
+    }
+    /// 只记实际选中非空预算文案的分支，不由夹具体量或零位移猜测。
+    fn record_layout_notice(
+        &self,
+        row: usize,
+        message: &str,
+        error: Option<LayoutError>,
+        truncated_table: bool,
+    ) {
+        if row != 0 || self.index.row_count(EditorMode::Visual) != 1 || message.is_empty() {
+            return;
+        }
+        let notice = match (truncated_table, error) {
+            (false, Some(LayoutError::ItemBytes { needed, limit })) => {
+                ("item-bytes", needed, limit)
+            }
+            (false, Some(LayoutError::ItemNodes { needed, limit })) => {
+                ("item-nodes", needed, limit)
+            }
+            (true, Some(LayoutError::ItemBytes { needed, limit })) => {
+                ("truncated-table-bytes", needed, limit)
+            }
+            _ => return,
+        };
+        self.layout_notice.set(Some(notice));
+    }
+
+    pub(super) fn begin_probe_rows(&mut self) {
+        self.probe_rows = Some(ProbeRows::default());
+    }
+
+    pub(super) fn probe_visible_row(&self) -> Option<String> {
+        let viewport = self.list.viewport_bounds();
+        self.probe_rows
+            .as_ref()?
+            .0
+            .borrow()
+            .iter()
+            .find_map(|(row, bounds)| {
+                let intersection = bounds.intersect(&viewport);
+                let w = f32::from(intersection.size.width);
+                let h = f32::from(intersection.size.height);
+                (w > 0. && h > 0.).then(|| format!("{row}:{w}:{h}"))
+            })
+    }
+
+    /// 输入行是当前工作快照的恒等投影，不能拿上次解析的只读行证明草稿可见。
+    pub(super) fn probe_edited_glyphs(
+        &self,
+        document: &ReadonlyDocument,
+        start: usize,
+        len: usize,
+    ) -> Option<String> {
+        let end = start.checked_add(len)?;
+        let selection = document.core().current_selection();
+        if len == 0 || len > 64 || selection.anchor() != end || selection.head() != end {
+            return None;
+        }
+        let token = self.layout_token()?;
+        let viewport = self.list.viewport_bounds();
+        let painted = self.probe_rows.as_ref()?.0.borrow();
+        self.measured.borrow().iter().rev().find_map(|row| {
+            let RowGeometry::Input(input) = &row.geometry else {
+                return None;
+            };
+            if !painted.iter().any(|(index, _)| *index == row.row)
+                || row.token != token
+                || !input.matches_current_input(document)
+                || !row.bounds.intersects(&viewport)
+            {
+                return None;
+            }
+            let projection = &input.projection;
+            let source = projection.source_range().byte_range();
+            if start < source.start || end > source.end {
+                return None;
+            }
+            let a = start - source.start;
+            let b = end - source.start;
+            for (local, global) in [(a, start), (b, end)] {
+                let offset = projection.drawn_offset(local).ok()?;
+                if projection
+                    .source_at(&offset, Affinity::After)
+                    .ok()?
+                    .value()
+                    .byte_offset()
+                    != global
+                {
+                    return None;
+                }
+            }
+            let text = projection.drawn_text().get(a..b)?;
+            let first = input.prepared.position_for_index(a).ok()??;
+            let caret = input.prepared.position_for_index(b).ok()??;
+            if !viewport.contains(&first) || !viewport.contains(&caret) {
+                return None;
+            }
+            let hex = text
+                .as_bytes()
+                .iter()
+                .map(|n| format!("{n:02x}"))
+                .collect::<String>();
+            Some(format!(
+                "{start}:{end}:{hex}:{}:{}:{}:{}",
+                f32::from(first.x),
+                f32::from(first.y),
+                f32::from(caret.x),
+                f32::from(caret.y)
+            ))
+        })
+    }
+
+    /// 用预绘制后与活动版本匹配的正文/源码投影回读命中字形；不凭滚动指令猜测。
+    pub(super) fn probe_find_glyphs(&self, document: &ReadonlyDocument) -> Option<String> {
+        let selection = document.core().current_selection();
+        let (start, end) = (selection.anchor(), selection.head());
+        let snapshot = document.parsed().snapshot();
+        let left = snapshot.src_offset(start).ok()?;
+        let right = snapshot.src_offset(end.checked_sub(1)?).ok()?;
+        let token = self.layout_token()?;
+        let viewport = self.list.viewport_bounds();
+        let painted = self.probe_rows.as_ref()?.0.borrow();
+        self.measured.borrow().iter().rev().find_map(|row| {
+            if !painted.iter().any(|(index, _)| *index == row.row)
+                || row.token != token
+                || !row.geometry.matches_viewport_anchor(document)
+                || !row.bounds.intersects(&viewport)
+            {
+                return None;
+            }
+            let projection = row.geometry.projection();
+            let a = projection
+                .drawn_at(&left, Affinity::After)
+                .ok()?
+                .value()
+                .byte_offset();
+            let b = projection
+                .drawn_at(&right, Affinity::After)
+                .ok()?
+                .value()
+                .byte_offset();
+            // 固定夹具的查找词为 ASCII。明确拒绝把字节中间当作 Unicode 字形。
+            let text = projection.drawn_text().get(a..=b)?;
+            if !text.is_ascii() || text.len() != end.checked_sub(start)? || text.len() > 64 {
+                return None;
+            }
+            let first = row.geometry.prepared().position_for_index(a).ok()??;
+            let last = row.geometry.prepared().position_for_index(b).ok()??;
+            if !viewport.contains(&first) || !viewport.contains(&last) {
+                return None;
+            }
+            let hex = text
+                .as_bytes()
+                .iter()
+                .map(|n| format!("{n:02x}"))
+                .collect::<String>();
+            Some(format!(
+                "{start}:{end}:{hex}:{}:{}:{}:{}",
+                f32::from(first.x),
+                f32::from(first.y),
+                f32::from(last.x),
+                f32::from(last.y)
+            ))
+        })
+    }
+
+    /// 仅操作探针在真实滚动提交回调取样；估算的滚动条长度不代表源码偏移。
+    pub(super) fn probe_scroll_position(&self) -> String {
+        let top = self.list.logical_scroll_top().item_ix;
+        let viewport = self.list.viewport_bounds();
+        let visible = self.list.bounds_for_item(top).map_or(0.0, |row| {
+            let left = f32::from(row.left().max(viewport.left()));
+            let right = f32::from(row.right().min(viewport.right()));
+            if left >= right {
+                return 0.0;
+            }
+            let y = row.top().max(viewport.top());
+            f32::from(row.bottom().min(viewport.bottom()) - y).max(0.0)
+        });
+        let status = self.layout_notice.get().map_or_else(
+            || "content".to_owned(),
+            |(kind, needed, limit)| format!("{kind}-{needed}-{limit}"),
+        );
+        format!(
+            "{top}:{}:{}:{}:{}:{}:{visible}:{status}",
+            self.list.item_count(),
+            -f32::from(self.list.scroll_px_offset_for_scrollbar().y),
+            f32::from(self.list.max_offset_for_scrollbar().y),
+            self.rendered_item_count(),
+            self.rendered_input.get()
+        )
     }
     pub(super) fn page(&self, direction: f32, viewport_height: Pixels) {
         self.cancel_restore();
@@ -3046,6 +3341,7 @@ fn body_image_element(
     element_id: gpui::ElementId,
     destination: SharedString,
     on_context: Rc<ContextCallback>,
+    witness: Option<super::resource_evidence::Witness>,
 ) -> AnyElement {
     use super::body_image_cache::fitted_size;
 
@@ -3056,6 +3352,7 @@ fn body_image_element(
         .flex()
         .justify_center()
         .pb(px(8.0))
+        .when_some(witness, |parent, witness| witness.observe(parent))
         .child(
             img(source)
                 .id(element_id)
@@ -3122,6 +3419,34 @@ mod tests {
 
     use super::super::readonly_content::InlineStyle;
     use super::*;
+
+    #[test]
+    fn retired_reader_drops_window_state_before_worker_releases_immutable_data()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::editable_input::tests::session;
+        use aline_buffer::HistoryBudget;
+        let mut loaded = session(
+            "# 标题\r\n正文",
+            HistoryBudget::new(8, 4096),
+            EditorMode::Source,
+        )?;
+        let document = loaded.document_mut().ok_or("没有文档")?;
+        let reader = ReaderSurface::new(document, 1, None, None)?;
+        let alive = reader.alive.clone();
+        let previous = document.retained_parse();
+        let index = reader.into_retired_index();
+        assert!(!alive.get());
+        let weak_index = Arc::downgrade(&index);
+        let weak_parsed = Arc::downgrade(&previous);
+        drop(loaded);
+        assert_eq!(weak_parsed.strong_count(), 1);
+        assert_eq!(weak_index.strong_count(), 1);
+        std::thread::spawn(move || drop((index, previous)))
+            .join()
+            .map_err(|_| "回收失败")?;
+        assert!(weak_index.upgrade().is_none() && weak_parsed.upgrade().is_none());
+        Ok(())
+    }
 
     #[test]
     fn asset_source_preserves_formula_body_and_mermaid_code()
@@ -3249,6 +3574,116 @@ mod tests {
     }
 
     #[test]
+    fn m6_large_visual_items_keep_their_native_limit_and_source_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use aline_buffer::{TextBudget, TextSnapshot};
+        use aline_markdown::{ParseBudget, ParseConfig};
+
+        let examples = [
+            ("paragraph", "single paragraph word ".repeat(6400)),
+            ("line", "0123456789abcdef".repeat(8192)),
+            (
+                "table",
+                format!(
+                    "| left | right |\n| --- | --- |\n{}",
+                    "| repeated cell value | another repeated value |\n".repeat(2800)
+                ),
+            ),
+            (
+                "entities",
+                "&amp;&lt;&gt;&quot;&#39; &#x1F642; ".repeat(4000),
+            ),
+        ];
+        for (name, mut text) in examples {
+            text.truncate(128 * 1024);
+            let budget = TextBudget::new(text.len());
+            let snapshot = TextSnapshot::new(text, budget)?;
+            let parsed = aline_markdown::parse(&snapshot, ParseConfig::m0(), ParseBudget::m0())?;
+            let index = ReaderIndex::from_parsed(&parsed, MAX_ROWS, budget)?;
+            let visual = index.projection(&parsed, EditorMode::Visual, 0, MAX_ITEM_BYTES);
+            let expected = match name {
+                "table" => {
+                    assert!(matches!(&index.content_row(0).ok_or("table row")?.block,
+                        Block::Table { rows, truncated: true, .. } if rows.is_empty()));
+                    LayoutError::ItemBytes {
+                        needed: 115_007,
+                        limit: 65_536,
+                    }
+                }
+                "entities" => LayoutError::ItemNodes {
+                    needed: 29_958,
+                    limit: 4_096,
+                },
+                _ => LayoutError::ItemBytes {
+                    needed: 131_072,
+                    limit: 65_536,
+                },
+            };
+            assert_eq!(index.row_count(EditorMode::Visual), 1);
+            assert_eq!(visual.err(), Some(expected));
+            let source_rows = index.row_count(EditorMode::Source);
+            assert_eq!(source_rows, if name == "table" { 2677 } else { 32 });
+            for row in [0, source_rows - 1] {
+                let projection =
+                    index.projection(&parsed, EditorMode::Source, row, MAX_ITEM_BYTES)?;
+                assert!(!projection.drawn_text().is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn height_hint_preserves_complete_short_lists_but_not_missing_rows() {
+        assert!(!HeightHints::needs_uniform_hint(0, |_| false));
+        assert!(!HeightHints::needs_uniform_hint(1, |_| true));
+        assert!(!HeightHints::needs_uniform_hint(4, |_| true));
+        assert!(HeightHints::needs_uniform_hint(4, |_| false));
+        for missing in 0..4 {
+            assert!(HeightHints::needs_uniform_hint(4, |row| row != missing));
+        }
+        // 已完整测量后再插入一条新行，不可复用旧的判断。
+        assert!(HeightHints::needs_uniform_hint(5, |row| row < 4));
+        assert!(!HeightHints::needs_uniform_hint(5, |_| true));
+    }
+
+    #[test]
+    fn height_hint_does_not_scan_long_lists_or_continue_after_first_unknown() {
+        let mut visits = 0;
+        let mut measured = |_| {
+            visits += 1;
+            false
+        };
+        assert!(HeightHints::needs_uniform_hint(
+            super::HEIGHT_CACHE_CAPACITY + 1,
+            &mut measured
+        ));
+        assert!(HeightHints::needs_uniform_hint(
+            super::HEIGHT_CACHE_CAPACITY,
+            &mut measured
+        ));
+        assert_eq!(visits, 1);
+    }
+
+    #[test]
+    fn height_hint_is_shared_by_paint_and_deferred_update_until_width_or_rows_change() {
+        let hints = HeightHints::default();
+        let deferred = hints.clone();
+        // 首次 prepaint 前没有真实宽度，不能提前消耗提示。
+        assert!(!deferred.claim(px(0.0)));
+        assert!(hints.claim(px(800.0)));
+        assert!(!deferred.claim(px(800.0)));
+        // 列表压到零宽后恢复到同一宽度也需要重新补提示。
+        assert!(!hints.claim(px(0.0)));
+        assert!(deferred.claim(px(800.0)));
+        // 主窗尺寸未变，侧栏也能改变列表宽度。
+        assert!(deferred.claim(px(740.0)));
+        assert!(!hints.claim(px(740.0)));
+        hints.invalidate();
+        assert!(deferred.claim(px(740.0)));
+        assert!(!hints.claim(px(740.0)));
+    }
+
+    #[test]
     fn opening_a_loose_quoted_list_replaces_its_rows_and_leaves_neighbors_visible()
     -> Result<(), Box<dyn std::error::Error>> {
         use super::super::editable_input::tests::session;
@@ -3259,11 +3694,13 @@ mod tests {
         let document = state.document_mut().ok_or("没有文档")?;
         let mut reader = ReaderSurface::new(document, 1, None, None)?;
         let initial_count = reader.list.item_count();
+        assert!(reader.hints.claim(px(600.0)));
         let input = reader
             .prepare_container_input(document, None)
             .ok_or("没有引用列表输入区")?;
         assert_eq!(input.rows, 0..2);
         assert_eq!(reader.list.item_count(), initial_count - 1);
+        assert!(reader.hints.claim(px(600.0)));
         assert_eq!(content_row(reader.folded_rows.as_ref(), 0), 0);
         assert_eq!(content_row(reader.folded_rows.as_ref(), 1), 2);
         assert_eq!(list_row(reader.folded_rows.as_ref(), 1), 0);
@@ -3278,6 +3715,7 @@ mod tests {
         assert!(document.open_visual_at(&identity, &selection)?);
         assert!(reader.prepare_container_input(document, None).is_none());
         assert_eq!(reader.list.item_count(), initial_count);
+        assert!(reader.hints.claim(px(600.0)));
         assert_eq!(content_row(reader.folded_rows.as_ref(), 1), 1);
         assert_eq!(document.core().buffer_text()?, SOURCE);
         assert_eq!(document.core().history_node_count(), 0);

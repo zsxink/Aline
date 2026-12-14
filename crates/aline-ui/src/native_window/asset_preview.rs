@@ -139,6 +139,8 @@ impl PreviewKey {
 }
 
 pub(super) struct AssetPreview {
+    pub(super) trace: Option<super::resource_evidence::Frame>,
+    traces: BTreeMap<PreviewKey, super::resource_evidence::Ticket>,
     executable: Option<PathBuf>,
     limits: RenderLimits,
     pub(super) context: Option<PreviewContext>,
@@ -237,6 +239,8 @@ impl AssetPreview {
         #[cfg(not(debug_assertions))]
         let limits = RENDER_LIMITS;
         Self {
+            trace: None,
+            traces: BTreeMap::new(),
             executable: std::env::current_exe().ok(),
             limits,
             context: None,
@@ -273,6 +277,13 @@ impl AssetPreview {
     pub(super) fn synchronize(&mut self, context: Option<PreviewContext>, cx: &mut App) {
         if self.context != context {
             self.context = context;
+            if let Some((key, cancel)) = &self.pending
+                && !cancel.is_cancelled()
+                && let Some(t) = self.traces.get(key)
+            {
+                t.mark("cancel");
+            }
+            self.traces.clear();
             let images: Vec<_> = std::mem::take(&mut self.entries)
                 .into_values()
                 .flatten()
@@ -315,6 +326,7 @@ impl AssetPreview {
             return None;
         }
         let victim = self.evict_for(key, top)?;
+        self.traces.remove(&victim);
         self.entries.remove(&victim).flatten()
     }
 
@@ -328,6 +340,14 @@ impl AssetPreview {
         cx: &mut Context<NativeDocumentWindow>,
     ) {
         let retired = self.reserve(key, top);
+        if let Some(frame) = &self.trace {
+            let kind = if matches!(renderer, AssetRenderer::Mermaid(_)) {
+                "mermaid"
+            } else {
+                "formula"
+            };
+            self.traces.insert(key, frame.request(kind));
+        }
 
         let entity = cx.entity().downgrade();
         cx.defer(move |cx| {
@@ -342,6 +362,9 @@ impl AssetPreview {
                 {
                     this.asset_preview.queued = None;
                     this.asset_preview.entries.insert(key, None);
+                    if let Some(t) = this.asset_preview.traces.get(&key) {
+                        t.mark("diagnose");
+                    }
                     cx.notify();
                 }
             });
@@ -389,12 +412,53 @@ impl AssetPreview {
         })
     }
 
+    pub(super) fn render_started(&self) -> bool {
+        self.traces
+            .values()
+            .any(|ticket| ticket.rendering_started())
+    }
+
+    pub(super) fn witness(&self, row: usize) -> Option<super::resource_evidence::Witness> {
+        let frame = self.trace.as_ref()?;
+        let key = PreviewKey::block(row);
+        let ticket = self.traces.get(&key)?;
+        let stage = match self.entries.get(&key) {
+            Some(Some(_)) => "visible-ready",
+            Some(None) => "visible-fallback",
+            None => "visible-pending",
+        };
+        Some(super::resource_evidence::Witness(
+            frame.clone(),
+            ticket.clone(),
+            stage,
+        ))
+    }
+
     pub(super) fn element(
         &self,
         key: PreviewKey,
         pending: SharedString,
         failed: SharedString,
     ) -> Option<AnyElement> {
+        if let Some(frame) = &self.trace
+            && let Some(ticket) = self.traces.get(&key)
+        {
+            let stage = match self.entries.get(&key) {
+                Some(Some(_)) => Some("ready"),
+                Some(None) => Some("fallback"),
+                None if self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(index, token)| *index == key && !token.is_cancelled()) =>
+                {
+                    Some("pending")
+                }
+                _ => None,
+            };
+            if let Some(stage) = stage {
+                frame.show(ticket, stage);
+            }
+        }
         match self.entries.get(&key) {
             Some(Some(asset)) => {
                 let width = asset.size.width() as f32;
@@ -466,6 +530,11 @@ impl NativeDocumentWindow {
         let limits = self.asset_preview.limits;
         let cancel = Cancellation::new();
         self.asset_preview.pending = Some((key, cancel.clone()));
+        let trace = self.asset_preview.traces.get(&key).cloned();
+        let mut adoption = super::resource_evidence::Adoption(trace.clone());
+        if let Some(t) = &trace {
+            t.mark("debounce");
+        }
         let timer = cx.background_executor().timer(DEBOUNCE);
         let svg_renderer = cx.svg_renderer();
         let lifetime = self.asset_preview.lifetime.clone();
@@ -494,6 +563,9 @@ impl NativeDocumentWindow {
                 }
                 _ => renderer,
             };
+            if let Some(t) = &trace {
+                t.mark("render-start");
+            }
             let result = match (renderer, custom, formula_color) {
                 (AssetRenderer::Formula, _, Some(color)) => {
                     execute_formula_color(&executable, color, &source, limits, &cancel)
@@ -504,19 +576,30 @@ impl NativeDocumentWindow {
                 _ => execute(&executable, renderer, &source, limits, &cancel),
             };
             drop(running);
+            if let Some(t) = &trace {
+                t.mark(if result.is_ok() {
+                    "render-ok"
+                } else {
+                    "render-failed"
+                });
+            }
             let bytes = result.ok()?;
             let diagram_svg =
                 matches!(renderer, AssetRenderer::Mermaid(_)).then(|| Arc::from(bytes.as_slice()));
             let budget = MediaBudget::new(limits.svg_bytes, limits.pixels, limits.pixels * 4, 1);
             let size = probe_image(&bytes, budget).ok()?.dimensions;
-            Some(PreviewImage {
+            let preview = PreviewImage {
                 size,
                 background,
                 diagram_svg,
                 image: Image::from_bytes(ImageFormat::Svg, bytes)
                     .to_image_data(svg_renderer)
                     .ok()?,
-            })
+            };
+            if let Some(t) = &trace {
+                t.mark("raster-ok");
+            }
+            Some(preview)
         });
         cx.spawn(async move |weak, cx| {
             let result = work.await;
@@ -527,7 +610,15 @@ impl NativeDocumentWindow {
                     .take()
                     .is_some_and(|(index, token)| index == key && !token.is_cancelled());
                 if active && this.accept_asset_ticket(&expected, &ticket) {
+                    let stage = if result.is_some() {
+                        "adopt"
+                    } else {
+                        "diagnose"
+                    };
                     this.asset_preview.entries.insert(key, result);
+                    adoption.finish(stage);
+                } else {
+                    adoption.finish("reject");
                 }
                 cx.notify();
             });

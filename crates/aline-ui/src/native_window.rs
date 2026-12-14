@@ -24,6 +24,8 @@ mod insert_dialog;
 mod m2_evidence;
 mod markdown_commands;
 pub(crate) mod media_assets;
+#[cfg(any(target_os = "macos", test))]
+mod menu_snapshot;
 pub(super) mod preferences;
 mod presentation_evidence;
 mod probe;
@@ -35,6 +37,7 @@ mod readonly_reader;
 mod recovery_panel;
 mod recovery_runtime;
 mod recovery_slot;
+mod resource_evidence;
 pub(super) mod settings_store;
 mod shell;
 mod tab_bar;
@@ -3743,13 +3746,20 @@ impl NativeWindowCopy {
                 MenuItem::action(self.sidebar.outline_view.clone(), ShowOutlineView),
             ]),
         ];
-        cx.set_menus(
-            application
-                .into_iter()
-                .chain(menus)
-                .chain(additional_menus.into_iter().flatten())
-                .chain([preferences::help_menu(&self.translator)]),
-        );
+        let requested = application
+            .into_iter()
+            .chain(menus)
+            .chain(additional_menus.into_iter().flatten())
+            .chain([preferences::help_menu(&self.translator)])
+            .collect::<Vec<_>>();
+        #[cfg(target_os = "macos")]
+        if cx
+            .get_menus()
+            .is_some_and(|old| menu_snapshot::same_bar(&requested, &old))
+        {
+            return;
+        }
+        cx.set_menus(requested);
     }
 }
 
@@ -3977,6 +3987,9 @@ struct ImageLoad {
 }
 
 struct NativeDocumentWindow {
+    /// macOS 菜单是整个应用共用的。这里只保存 GPUI 窗口身份，不另存菜单快照。
+    #[cfg(target_os = "macos")]
+    menu_window: gpui::WindowId,
     copy: NativeWindowCopy,
     preferences: preferences::Preferences,
     /// 设置目录派生的主题根；新建窗口沿用它。
@@ -4010,6 +4023,8 @@ struct NativeDocumentWindow {
     activation_subscription: Option<Subscription>,
     appearance_subscription: Option<Subscription>,
     parse_task: Option<Task<()>>,
+    /// 每窗最多一个只析构不可变值的回收任务；不回调窗口，也不排队。
+    reader_retirement: Option<Task<()>>,
     find_panel: Option<(Entity<FindPanel>, Subscription)>,
     find_return_focus: Option<FocusHandle>,
     find_replace_task: Option<Task<()>>,
@@ -4163,6 +4178,8 @@ impl NativeDocumentWindow {
         let mut formula_settings = formula_settings::FormulaSettings::default();
         formula_settings.apply_preferences(initial.formula);
         let mut state = Self {
+            #[cfg(target_os = "macos")]
+            menu_window: window.window_handle().window_id(),
             copy,
             preferences,
             theme_root: theme_root.clone(),
@@ -4189,6 +4206,7 @@ impl NativeDocumentWindow {
             activation_subscription: None,
             appearance_subscription: None,
             parse_task: None,
+            reader_retirement: None,
             find_panel: None,
             find_return_focus: None,
             find_replace_task: None,
@@ -4328,6 +4346,9 @@ impl NativeDocumentWindow {
         // 且不做初始检查（Ruling W4-30）。
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                // 另一窗口可能安装了不同的命令或启用状态，即使本窗本身没有编辑。
+                #[cfg(target_os = "macos")]
+                this.update_menu(cx);
                 this.check_external(ExternalCheckIntent::Focus, window, cx);
             }
         });
@@ -5034,15 +5055,18 @@ impl NativeDocumentWindow {
         let dispatch_started = StageTimer::start();
         let work = cx.background_executor().spawn(async move {
             let dispatch_wait = dispatch_started.finish();
-            let mut completion = job.run();
+            let (mut completion, index) = job.run_preparing(ReaderSurface::prepare_index);
             completion.timings.dispatch_wait = dispatch_wait;
-            (completion, StageTimer::start())
+            (completion, index, StageTimer::start())
         });
         self.read_task = Some(cx.spawn_in(window, async move |weak, cx| {
-            let (mut completion, result_wait) = work.await;
+            let (mut completion, index, result_wait) = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 completion.timings.result_wait = result_wait.finish();
                 let background = completion.timings;
+                if let Some(probe) = this.probe.as_mut() {
+                    probe.observe_candidate_error(completion.failure());
+                }
                 let generation = this.next_reader_generation.checked_add(1);
                 let mut layout_timing = StageTiming::default();
                 let mut adopt_started = None;
@@ -5053,16 +5077,21 @@ impl NativeDocumentWindow {
                         .read_finished(completion, unsettled_input, |document| {
                             let generation = generation.ok_or(LayoutError::GenerationExhausted)?;
                             let layout_started = StageTimer::start();
-                            let result = ReaderSurface::new(
-                                document,
-                                generation,
-                                this.evidence.clone(),
-                                this.media_budget,
-                            )
-                            .and_then(|mut reader| {
-                                reader.prepare(document, window, metrics, &this.appearance)?;
-                                Ok((reader, generation))
-                            });
+                            let result = index
+                                .ok_or(LayoutError::StaleInput)
+                                .and_then(|candidate| {
+                                    ReaderSurface::from_open_index(
+                                        candidate?,
+                                        document,
+                                        generation,
+                                        this.evidence.clone(),
+                                        this.media_budget,
+                                    )
+                                })
+                                .and_then(|mut reader| {
+                                    reader.prepare(document, window, metrics, &this.appearance)?;
+                                    Ok((reader, generation))
+                                });
                             layout_timing = layout_started.finish();
                             adopt_started = Some(StageTimer::start());
                             result
@@ -5377,6 +5406,19 @@ impl NativeDocumentWindow {
             f32::from(viewport.width),
             f32::from(viewport.height),
         );
+        if let Some(trace) = evidence.resource_frame(frame_id) {
+            self.asset_preview.trace = Some(trace.clone());
+            if let Some(reader) = &self.reader {
+                reader.resource_frame(trace);
+            }
+        }
+        if mode == "none"
+            && let Some(probe) = &mut self.probe
+        {
+            probe.observe_close(frame_id, || {
+                self.state.tab_count() == 0 && self.state.session().is_none()
+            });
+        }
         window.set_diagnostic_frame_id(frame_id);
         Some(frame_id)
     }
@@ -5386,6 +5428,9 @@ impl NativeDocumentWindow {
         let Some(evidence) = self.presentation_evidence.as_mut() else {
             return;
         };
+        if let Err(error) = evidence.finish_resources() {
+            eprintln!("m6-resource-evidence: {error}");
+        }
         while let Some(batch) = evidence.take_pending() {
             if batch.write().is_err() {
                 eprintln!("m6-presentation-evidence final write failed");
@@ -5819,7 +5864,9 @@ impl NativeDocumentWindow {
                     let format = image.format();
                     let animated = image.frames() > 1;
                     let task = cx
-                        .update(|_, app| spawn_decode(image.into_bytes(), format, animated, app))
+                        .update(|_, app| {
+                            spawn_decode(image.into_bytes(), format, animated, None, app)
+                        })
                         .ok()
                         .flatten();
                     match (task, size) {
@@ -7981,6 +8028,11 @@ impl NativeDocumentWindow {
     }
 
     fn update_menu(&mut self, cx: &App) {
+        #[cfg(target_os = "macos")]
+        if !menu_snapshot::is_publisher(self.menu_window, cx.active_window().map(|w| w.window_id()))
+        {
+            return;
+        }
         let editable = self
             .state
             .session()
@@ -8384,6 +8436,9 @@ impl Render for NativeDocumentWindow {
             &mut self.reader,
             self.state.session().and_then(|session| session.document()),
         ) {
+            if self.probe.is_some() && presentation_frame.is_some() {
+                reader.begin_probe_rows();
+            }
             match reader.prepare(document, window, metrics, &self.appearance) {
                 Ok(reset) => reader_reset = reset,
                 Err(error) => self.state.feedback = Some(layout_error_key(error)),
@@ -8428,16 +8483,20 @@ impl Render for NativeDocumentWindow {
             })
         });
         let mut notices: Vec<SharedString> = Vec::new();
+        let mut probe_notice = None;
         if let Some(phase) = phase {
             notices.push(phase);
         }
         if let Some(key) = self.state.feedback_key()
             && let Some(message) = self.copy.errors.get(key)
         {
-            notices.push(
-                self.export_feedback(key, message)
-                    .unwrap_or_else(|| message.clone()),
-            );
+            let text = self
+                .export_feedback(key, message)
+                .unwrap_or_else(|| message.clone());
+            if self.probe.is_some() {
+                probe_notice = Some((notices.len(), text.clone()));
+            }
+            notices.push(text);
         }
         notices.extend(self.detached_export_feedback());
         let downgrade_notices = self
@@ -8469,6 +8528,9 @@ impl Render for NativeDocumentWindow {
                         .and_then(|session| session.document())
                         .is_some_and(|document| target.matches(document))
                 });
+        let watch = self.probe.as_ref().and_then(|probe| {
+            probe.observe_visible_frame(presentation_frame, probe_notice, window, cx)
+        });
         let notice =
             (!notices.is_empty() || !downgrade_notices.is_empty() || cancel_pending).then(|| {
                 div()
@@ -8484,6 +8546,11 @@ impl Render for NativeDocumentWindow {
                     .border_color(rgb(tokens::BORDER))
                     .text_xs()
                     .text_color(rgb(tokens::SECONDARY))
+                    .when_some(watch, |banner, watch| {
+                        banner.on_children_prepainted(move |children, window, _| {
+                            watch(&children, window);
+                        })
+                    })
                     .children(notices)
                     .children(downgrade_notices.into_iter().map(|(key, message)| {
                         div()

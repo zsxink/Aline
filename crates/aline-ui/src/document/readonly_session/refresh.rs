@@ -1,6 +1,6 @@
 //! 编辑后刷新阅读解析。会话持有采纳资格，后台任务只读取冻结输入。
 
-use aline_buffer::TextSnapshot;
+use aline_buffer::{TextBudget, TextSnapshot};
 use aline_markdown::{
     CancelToken, ParseBudget, ParseConfig, ParseError, Parsed, parse_with_cancel,
 };
@@ -18,6 +18,7 @@ pub struct ParseRefreshJob {
     snapshot: TextSnapshot,
     config: ParseConfig,
     budget: ParseBudget,
+    text_budget: TextBudget,
     cancel: CancelToken,
 }
 
@@ -29,11 +30,33 @@ impl ParseRefreshJob {
 
     /// 对冻结输入执行可合作取消的解析。宿主应将此工作安排到后台。
     pub fn run(self) -> ParseRefreshCompletion {
+        self.run_preparing(|_, _| ()).0
+    }
+
+    /// 同一后台任务内从成功的候选预建不可变派生数据。没有第二条队列；
+    /// 取消时在后台丢弃，不让耗时构造后的旧结果进入窗口发布。
+    pub(crate) fn run_preparing<T>(
+        self,
+        prepare: impl FnOnce(&Parsed, TextBudget) -> T,
+    ) -> (ParseRefreshCompletion, Option<T>) {
         let result = parse_with_cancel(&self.snapshot, self.config, self.budget, &self.cancel);
-        ParseRefreshCompletion {
-            identity: self.identity,
-            result,
-        }
+        let prepared = result
+            .as_ref()
+            .ok()
+            .filter(|_| !self.cancel.is_cancelled())
+            .map(|parsed| prepare(parsed, self.text_budget));
+        let (result, prepared) = if self.cancel.is_cancelled() {
+            (Err(ParseError::Cancelled), None)
+        } else {
+            (result, prepared)
+        };
+        (
+            ParseRefreshCompletion {
+                identity: self.identity,
+                result,
+            },
+            prepared,
+        )
     }
 }
 
@@ -74,6 +97,7 @@ impl ReadonlySession {
             snapshot: snapshot.text().clone(),
             config: self.limits.config,
             budget: self.limits.parse,
+            text_budget: document.limits.text(),
             cancel,
         })
     }
@@ -134,7 +158,7 @@ impl ReadonlySession {
             return Ok((Stale, None));
         }
         let prepared = prepare(document, &parsed)?;
-        document.parsed = parsed;
+        document.parsed = parsed.into();
         document.parsed_identity = identity;
         self.publish_parse_downgrades();
         Ok((Applied, Some(prepared)))

@@ -439,7 +439,7 @@ impl NativeDocumentWindow {
         cx.notify();
     }
 
-    fn close_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_pdf_margins(window, cx);
         self.dismiss_formula_color(window, cx);
         if self.preferences.page.take().is_some() {
@@ -1047,6 +1047,24 @@ impl NativeDocumentWindow {
                 )
             })
             .into_any_element()
+    }
+
+    /// 只在探针已核对隔离设置路径后使用真实字段及提交链。
+    pub(super) fn probe_submit_threshold(
+        &mut self,
+        bytes: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.open_preferences(&OpenPreferences, window, cx);
+        let Some(page) = &self.preferences.page else {
+            return false;
+        };
+        page.threshold.update(cx, |field, cx| {
+            field.set_value(bytes.to_string().into(), cx)
+        });
+        self.submit_source_threshold(window, cx);
+        self.preferences.writing()
     }
 
     fn submit_source_threshold(&mut self, window: &mut Window, cx: &mut Context<Self>) {

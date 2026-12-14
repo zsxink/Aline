@@ -27,6 +27,7 @@ const DIRECTORY_ENV: &str = "ALINE_M6_PRESENTATION_EVIDENCE_DIR";
 /// 窗口层持有的呈现证据采集器；写盘由后台任务串行追加。
 pub(super) struct PresentationEvidence {
     directory: PathBuf,
+    resources: Option<super::resource_evidence::Capture>,
     started: Instant,
     records: Vec<FrameRecord>,
     next_frame_id: u64,
@@ -126,6 +127,21 @@ impl PresentationWriter {
 }
 
 impl PresentationEvidence {
+    pub(super) fn last_frame_id(&self) -> u64 {
+        self.next_frame_id.saturating_sub(1)
+    }
+
+    pub(super) fn resource_frame(&self, id: u64) -> Option<super::resource_evidence::Frame> {
+        self.resources.as_ref().map(|capture| capture.frame(id))
+    }
+
+    pub(super) fn finish_resources(&mut self) -> io::Result<()> {
+        if let Some(capture) = self.resources.take() {
+            capture.finish(&self.directory)?;
+        }
+        Ok(())
+    }
+
     /// 仅当显式设置证据目录且目录位于当前仓库 `logs/validation` 内时启用。
     pub(super) fn from_env() -> Option<Self> {
         let directory = std::env::var_os(DIRECTORY_ENV).map(PathBuf::from);
@@ -142,6 +158,7 @@ impl PresentationEvidence {
         }
         Some(Self {
             directory,
+            resources: super::resource_evidence::Capture::from_env(),
             started: Instant::now(),
             records: Vec::new(),
             next_frame_id: 1,

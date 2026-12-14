@@ -132,6 +132,29 @@ impl ReadonlyOpenJob {
         self.read_with(&LocalReadonlyFiles)
     }
 
+    /// 打开与索引共用读取槽。后台只借用同一候选；不处理窗口、模式或发布资格。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn run_preparing<T>(
+        self,
+        prepare: impl FnOnce(&ReadonlyDocument) -> T,
+    ) -> (ReadonlyOpenCompletion, Option<T>) {
+        let cancel = self.cancel.clone();
+        let mut completion = self.run();
+        let Ok(document) = &completion.result else {
+            return (completion, None);
+        };
+        if !cancel.is_cancelled() {
+            let started = StageTimer::start();
+            let index = prepare(document);
+            completion.timings.reader_index = Some(started.finish());
+            if !cancel.is_cancelled() {
+                return (completion, Some(index));
+            }
+        }
+        completion.result = Err(OpenError::Cancelled);
+        (completion, None)
+    }
+
     /// 经指定只读适配器执行同一流程；取消/错误均不返回部分文档。
     pub fn read_with(self, files: &impl ReadonlyFileAccess) -> ReadonlyOpenCompletion {
         let (result, timings) = match self.build_candidate(files) {
@@ -233,7 +256,7 @@ impl ReadonlyOpenJob {
                 path: self.path.clone().unwrap_or_default(),
                 baseline,
                 core,
-                parsed,
+                parsed: parsed.into(),
                 parsed_identity: identity,
                 pending_parse: None,
                 editable: self.limits.editable,

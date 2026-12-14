@@ -107,6 +107,13 @@ impl SettingsOwner {
         self.generation
     }
 
+    /// 原生采集前核对应用实际使用的设置存储，不能只信任窗口环境变量。
+    pub(crate) fn targets_path(&self, expected: &std::path::Path) -> bool {
+        self.store
+            .as_ref()
+            .is_some_and(|store| store.targets_path(expected))
+    }
+
     /// 是否有写入在途。
     pub(crate) fn writing(&self) -> bool {
         self.writing
