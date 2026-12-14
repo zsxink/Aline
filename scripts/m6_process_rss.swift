@@ -1,6 +1,8 @@
 // 采样一个 Aline 进程及同一可执行文件的直接子进程的常驻字节。
 // swiftc -O scripts/m6_process_rss.swift -o <tmp>/m6-process-rss
 // <tmp>/m6-process-rss <pid> <seconds> > <evidence>/rss.json
+// 可选第三个参数为停机文件：被测应用正常退出时允许在固定时长前结束采样，
+// 不把“应用已退出”记成采样失败；否则仍必须保留失败。
 import Darwin
 import Foundation
 
@@ -72,9 +74,14 @@ private func readProcess(_ pid: pid_t) -> Observation? {
 }
 
 private func collect(_ args: [String]) throws -> Report {
-    guard args.count == 3, let pid = pid_t(args[1]), pid > 0,
+    guard (3...4).contains(args.count), let pid = pid_t(args[1]), pid > 0,
           let seconds = UInt64(args[2]), (1...60).contains(seconds) else {
         throw ProbeError.arguments
+    }
+    let stopPath = args.count == 4 ? args[3] : nil
+    func stopRequested() -> Bool {
+        guard let stopPath else { return false }
+        return FileManager.default.fileExists(atPath: stopPath)
     }
     guard let executable = executablePath(pid), URL(fileURLWithPath: executable).lastPathComponent == "aline",
           let initial = readProcess(pid) else { throw ProbeError.target }
@@ -86,6 +93,7 @@ private func collect(_ args: [String]) throws -> Report {
     while clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < stop {
         let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         guard let app = readProcess(pid), app.process == initial.process else {
+            if stopRequested() { break }
             failures.append("采样结束前应用进程消失或身份改变")
             break
         }

@@ -14,11 +14,16 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui::{Context, Window};
+use aline_app_core::LARGE_SOURCE_REASON_KEY;
+use aline_buffer::SrcSelection;
+use aline_edit::FindCase;
+use gpui::{Context, SharedString, Window};
 
 use crate::EditorMode;
 use crate::document::{OpenTimings, StageTimer, StageTiming};
 
+use super::find_panel::{FindDirection, SearchState};
+use super::geometry::content_metrics;
 use super::{CloseDocument, NativeDocumentWindow, ReaderSurface};
 
 /// 探针循环让出主线程的最小间隔；真实帧仍由 GPUI 事件循环驱动。
@@ -101,6 +106,8 @@ struct ProbeCase {
     sample_id: u64,
     path: PathBuf,
     suite: Suite,
+    ops: Vec<M6Op>,
+    expect: M6Expect,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -108,6 +115,101 @@ enum Suite {
     Performance,
     Bytes,
     Warmup,
+}
+
+/// M6 操作脚本中的单步；文本按 UTF-8 原样传入，不参与转义。
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum M6Op {
+    Open,
+    Input { at: usize, text: String },
+    Replace { at: usize, len: usize, text: String },
+    Commit,
+    Find { query: String },
+    Switch(EditorMode),
+    Scroll(usize),
+    ScrollStart,
+    ScrollEnd,
+    Stale { at: usize, text: String },
+    UndoAll,
+}
+
+impl M6Op {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Input { .. } => "input",
+            Self::Replace { .. } => "replace",
+            Self::Commit => "commit",
+            Self::Find { .. } => "find",
+            Self::Switch(EditorMode::Visual) => "switch-visual",
+            Self::Switch(EditorMode::Source) => "switch-source",
+            Self::Scroll(_) => "scroll",
+            Self::ScrollStart => "scroll-start",
+            Self::ScrollEnd => "scroll-end",
+            Self::Stale { .. } => "stale-result",
+            Self::UndoAll => "undo-all",
+        }
+    }
+}
+
+/// 打开操作期望；行为矩阵只在打开用例上使用。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum M6Expect {
+    Visual,
+    Source,
+    SourceReason,
+    OpenOrReject,
+    RejectOpen,
+    Any,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum M6Phase {
+    Start,
+    WaitingOpen,
+    Ready,
+    WaitingFrame,
+    WaitingParse,
+}
+
+/// 打开前已存在文档的只读身份，用于拒绝打开时证明旧文档未被替换。
+#[derive(Clone)]
+struct PriorDocument {
+    revision: u64,
+    bytes: usize,
+    path: PathBuf,
+}
+
+struct M6Active {
+    op_index: usize,
+    op: M6Op,
+    trigger: StageTimer,
+    queue_wait: Option<StageTimer>,
+    stages: Vec<(&'static str, StageTiming)>,
+    frames: Vec<u64>,
+    frame_serial: u64,
+    frame_done: bool,
+    frame_armed: bool,
+    pending_presentation_frame: Option<u64>,
+    scroll_remaining: usize,
+    awaiting_parse: bool,
+    behavior: String,
+    failure: bool,
+    deadline: Instant,
+}
+
+struct M6Run {
+    phase: M6Phase,
+    index: usize,
+    active: Option<M6Active>,
+    opened: bool,
+    open_done: bool,
+    open_applied: bool,
+    open_feedback: Option<&'static str>,
+    open_behavior: String,
+    open_mode: EditorMode,
+    prior: Option<PriorDocument>,
+    final_captured: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -152,6 +254,8 @@ pub(super) struct ProbeState {
     gate_ready_written: bool,
     gate_passed: bool,
     gate_epoch_ns: u128,
+    /// M6 操作矩阵状态；仅八字段规格启用，六字段 M1 规格保持原路径。
+    m6: Option<M6Run>,
 }
 
 #[cfg(test)]
@@ -169,8 +273,8 @@ fn parse_spec(text: &str) -> Result<Vec<ProbeCase>, String> {
             continue;
         }
         let fields: Vec<&str> = line.split('|').collect();
-        if fields.len() != 6 {
-            return Err(format!("spec 第 {} 行字段数不为 6", number + 1));
+        if fields.len() != 6 && fields.len() != 8 {
+            return Err(format!("spec 第 {} 行字段数不为 6 或 8", number + 1));
         }
         let suite = match fields[5] {
             "perf" => Suite::Performance,
@@ -193,6 +297,21 @@ fn parse_spec(text: &str) -> Result<Vec<ProbeCase>, String> {
                 number + 1
             ));
         }
+        let (ops, expect) = if fields.len() == 8 {
+            let ops = parse_ops(fields[6])
+                .map_err(|error| format!("spec 第 {} 行操作无效: {error}", number + 1))?;
+            let expect = parse_expect(fields[7])
+                .map_err(|error| format!("spec 第 {} 行期望无效: {error}", number + 1))?;
+            if ops.first() != Some(&M6Op::Open) {
+                return Err(format!("spec 第 {} 行 M6 操作必须以 open 开始", number + 1));
+            }
+            if ops.iter().skip(1).any(|op| *op == M6Op::Open) {
+                return Err(format!("spec 第 {} 行 M6 操作只能打开一次", number + 1));
+            }
+            (ops, expect)
+        } else {
+            (Vec::new(), M6Expect::Any)
+        };
         cases.push(ProbeCase {
             name: fields[0].to_owned(),
             condition: fields[1].to_owned(),
@@ -200,12 +319,92 @@ fn parse_spec(text: &str) -> Result<Vec<ProbeCase>, String> {
             sample_id,
             path: PathBuf::from(fields[4]),
             suite,
+            ops,
+            expect,
         });
     }
     if cases.is_empty() {
         return Err("spec 没有用例".to_owned());
     }
     Ok(cases)
+}
+
+/// `;` 分隔操作，操作内用 `:` 分隔前两个整数或模式，剩余全部属于文本。
+fn parse_ops(text: &str) -> Result<Vec<M6Op>, String> {
+    let mut ops = Vec::new();
+    for token in text
+        .split(';')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        let (kind, rest) = token
+            .split_once(':')
+            .map_or((token, ""), |(kind, rest)| (kind, rest));
+        let op = match kind {
+            "open" if rest.is_empty() => M6Op::Open,
+            "commit" if rest.is_empty() => M6Op::Commit,
+            "scroll-start" if rest.is_empty() => M6Op::ScrollStart,
+            "scroll-end" if rest.is_empty() => M6Op::ScrollEnd,
+            "undo-all" if rest.is_empty() => M6Op::UndoAll,
+            "input" => {
+                let (at, text) = rest.split_once(':').ok_or("input 缺少文本")?;
+                M6Op::Input {
+                    at: parse_usize(Some(at), "input 偏移")?,
+                    text: text.to_owned(),
+                }
+            }
+            "replace" => {
+                let (at, rest) = rest.split_once(':').ok_or("replace 缺少长度")?;
+                let (len, text) = rest.split_once(':').ok_or("replace 缺少文本")?;
+                M6Op::Replace {
+                    at: parse_usize(Some(at), "replace 偏移")?,
+                    len: parse_usize(Some(len), "replace 长度")?,
+                    text: text.to_owned(),
+                }
+            }
+            "find" => M6Op::Find {
+                query: rest.to_owned(),
+            },
+            "switch" => match rest {
+                "visual" => M6Op::Switch(EditorMode::Visual),
+                "source" => M6Op::Switch(EditorMode::Source),
+                _ => return Err(format!("switch 目标未知: {token}")),
+            },
+            "scroll" => M6Op::Scroll(parse_usize(Some(rest), "scroll 页数")?),
+            "stale" => {
+                let (at, text) = rest.split_once(':').ok_or("stale 缺少文本")?;
+                M6Op::Stale {
+                    at: parse_usize(Some(at), "stale 偏移")?,
+                    text: text.to_owned(),
+                }
+            }
+            other => return Err(format!("未知操作: {other}")),
+        };
+        ops.push(op);
+    }
+    if ops.is_empty() {
+        return Err("操作列表为空".to_owned());
+    }
+    Ok(ops)
+}
+
+fn parse_usize(value: Option<&str>, label: &str) -> Result<usize, String> {
+    value
+        .ok_or_else(|| format!("{label}缺失"))?
+        .parse::<usize>()
+        .map_err(|_| format!("{label}不是整数"))
+}
+
+fn parse_expect(text: &str) -> Result<M6Expect, String> {
+    match text.trim() {
+        "" | "any" => Ok(M6Expect::Any),
+        "visual" => Ok(M6Expect::Visual),
+        "source" => Ok(M6Expect::Source),
+        "source-reason" => Ok(M6Expect::SourceReason),
+        "open-or-reject" => Ok(M6Expect::OpenOrReject),
+        "reject-open" => Ok(M6Expect::RejectOpen),
+        other => Err(format!("期望未知: {other}")),
+    }
 }
 
 impl ProbeState {
@@ -263,6 +462,7 @@ impl ProbeState {
             gate_ready_written: false,
             gate_passed: false,
             gate_epoch_ns: 0,
+            m6: None,
         })
     }
 
@@ -277,6 +477,18 @@ impl ProbeState {
         self.frame_timing = started.finish();
         self.frame_rendered = rendered;
         self.frame_done = true;
+        if let Some(active) = self.m6.as_mut().and_then(|run| run.active.as_mut()) {
+            if active.frame_serial != serial {
+                return;
+            }
+            active.frame_done = true;
+            if let Some(frame_id) = active.pending_presentation_frame.take() {
+                active.frames.push(frame_id);
+            } else {
+                active.failure = true;
+                active.behavior.push_str(" missing-presentation-frame");
+            }
+        }
     }
 
     /// 记录后台读取三段、主线程 layout/adopt 的真实耗时与采纳结果。
@@ -303,12 +515,16 @@ impl ProbeState {
     }
 
     /// 第一份待测元素树开始构造；后续重绘不覆盖同一动作的开始时间。
-    pub(super) fn begin_render(&mut self) -> Option<u64> {
+    pub(super) fn begin_render(&mut self, presentation_frame: Option<u64>) -> Option<u64> {
         if self.frame_started.is_none() || self.frame_done || self.frame_scheduled {
             return None;
         }
         self.frame_scheduled = true;
         self.render_started = Some(StageTimer::start());
+        if let Some(active) = self.m6.as_mut().and_then(|run| run.active.as_mut()) {
+            active.pending_presentation_frame = presentation_frame;
+            active.frame_armed = true;
+        }
         Some(self.frame_serial)
     }
 
@@ -416,6 +632,115 @@ impl ProbeState {
         }
     }
 
+    fn m6_begin(&mut self) {
+        self.m6 = Some(M6Run {
+            phase: M6Phase::Start,
+            index: 0,
+            active: None,
+            opened: false,
+            open_done: false,
+            open_applied: false,
+            open_feedback: None,
+            open_behavior: String::new(),
+            open_mode: EditorMode::Visual,
+            prior: None,
+            final_captured: false,
+        });
+    }
+
+    fn m6_arm_frame(&mut self) {
+        self.frame_serial = self.frame_serial.saturating_add(1);
+        self.frame_scheduled = false;
+        self.frame_started = Some(StageTimer::start());
+        self.frame_done = false;
+        let serial = self.frame_serial;
+        if let Some(active) = self.m6.as_mut().and_then(|run| run.active.as_mut()) {
+            active.frame_serial = serial;
+            active.frame_done = false;
+            active.pending_presentation_frame = None;
+        }
+    }
+
+    fn m6_push_stage(&mut self, name: &'static str, timing: StageTiming) {
+        if let Some(active) = self.m6.as_mut().and_then(|run| run.active.as_mut()) {
+            active.stages.push((name, timing));
+        }
+    }
+
+    fn m6_finish_queue_wait(&mut self) {
+        if let Some(active) = self.m6.as_mut().and_then(|run| run.active.as_mut())
+            && let Some(timer) = active.queue_wait.take()
+        {
+            active.stages.push(("queue_wait", timer.finish()));
+        }
+    }
+
+    fn m6_on_read_finished(
+        &mut self,
+        applied: bool,
+        mode: EditorMode,
+        feedback: Option<&'static str>,
+    ) {
+        self.m6_finish_queue_wait();
+        if let Some(run) = self.m6.as_mut() {
+            run.open_done = true;
+            run.open_applied = applied;
+            run.open_mode = mode;
+            run.open_feedback = feedback;
+        }
+        if applied {
+            self.m6_arm_frame();
+        }
+    }
+
+    fn m6_emit_active(
+        &mut self,
+        case: &ProbeCase,
+        status: &'static str,
+        behavior: &str,
+        revision: u64,
+        window_id: u64,
+    ) {
+        let Some(active) = self.m6.as_mut().and_then(|run| run.active.take()) else {
+            return;
+        };
+        let trigger = active.trigger.finish();
+        let frames = active
+            .frames
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut stage_fields = String::new();
+        for (name, timing) in &active.stages {
+            stage_fields.push_str(&format!(
+                "\tstage_{name}_started_epoch_ns={}\tstage_{name}_finished_epoch_ns={}\tstage_{name}_duration_ns={}",
+                timing.started_epoch_ns, timing.finished_epoch_ns, timing.duration_ns
+            ));
+        }
+        let behavior = behavior.replace(['\t', '\n'], " ");
+        if case.suite != Suite::Warmup && active.op != M6Op::UndoAll {
+            self.lines.push(format!(
+                "kind=op\trun_id={}\tcase={}\tcondition={}\ttemperature={}\tsample_id={}\top_index={}\top={}\tstatus={}\tbehavior={}\twindow_id={}\ttrigger_epoch_ns={}\taction_end_epoch_ns={}\trevision={}\tframes={}{}",
+                self.run_id,
+                case.name,
+                case.condition,
+                case.temperature,
+                case.sample_id,
+                active.op_index,
+                active.op.name(),
+                status,
+                behavior,
+                window_id,
+                trigger.started_epoch_ns,
+                trigger.finished_epoch_ns,
+                revision,
+                frames,
+                stage_fields,
+            ));
+        }
+    }
+
     fn write_output(&mut self) {
         for reason in &self.errors {
             self.lines
@@ -465,6 +790,7 @@ impl NativeDocumentWindow {
         let finished = self.probe_tick_with(&mut probe, window, cx);
         self.probe = Some(probe);
         if finished {
+            self.flush_presentation_evidence_blocking();
             cx.quit();
         }
         finished
@@ -513,6 +839,14 @@ impl NativeDocumentWindow {
                 probe.gate_epoch_ns,
             ));
         }
+        if probe
+            .cases
+            .get(probe.index)
+            .is_some_and(|case| !case.ops.is_empty())
+        {
+            return self.m6_probe_tick(probe, window, cx);
+        }
+        probe.m6 = None;
         match probe.phase {
             Phase::Done => true,
             Phase::Start => {
@@ -625,6 +959,844 @@ impl NativeDocumentWindow {
         cx.notify();
     }
 
+    /// M6 操作矩阵推进：每步使用真实文档核心与真实窗口帧。
+    fn m6_probe_tick(
+        &mut self,
+        probe: &mut ProbeState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if probe.m6.is_none() {
+            probe.m6_begin();
+        }
+        let Some(case) = probe.cases.get(probe.index).cloned() else {
+            probe.phase = Phase::Done;
+            probe.write_output();
+            return true;
+        };
+        let phase = probe.m6.as_ref().map_or(M6Phase::Start, |run| run.phase);
+        match phase {
+            M6Phase::Start => {
+                if let Some(run) = probe.m6.as_mut() {
+                    run.phase = M6Phase::Ready;
+                    run.index = 0;
+                    run.opened = false;
+                    run.open_done = false;
+                    run.active = None;
+                    run.final_captured = false;
+                }
+                self.m6_execute_next(probe, &case, window, cx);
+                false
+            }
+            M6Phase::WaitingOpen => {
+                let open_done = probe.m6.as_ref().is_some_and(|run| run.open_done);
+                if !open_done {
+                    self.m6_check_timeout(probe, &case, window, cx);
+                    return false;
+                }
+                self.m6_settle_open(probe, &case);
+                let applied = probe.m6.as_ref().is_some_and(|run| run.open_applied);
+                if applied {
+                    if let Some(run) = probe.m6.as_mut() {
+                        run.phase = M6Phase::WaitingFrame;
+                    }
+                    if let Some(active) = probe.m6.as_mut().and_then(|run| run.active.as_mut()) {
+                        active.awaiting_parse = true;
+                    }
+                    false
+                } else {
+                    self.m6_finish_active(probe, &case, window, cx, None);
+                    false
+                }
+            }
+            M6Phase::Ready => {
+                self.m6_execute_next(probe, &case, window, cx);
+                false
+            }
+            M6Phase::WaitingFrame => {
+                let frame_done = probe
+                    .m6
+                    .as_ref()
+                    .and_then(|run| run.active.as_ref())
+                    .is_some_and(|active| active.frame_done);
+                if !frame_done {
+                    self.m6_check_timeout(probe, &case, window, cx);
+                    return false;
+                }
+                let scroll_remaining = probe
+                    .m6
+                    .as_ref()
+                    .and_then(|run| run.active.as_ref())
+                    .map_or(0, |active| active.scroll_remaining);
+                if scroll_remaining > 0 {
+                    let height = window.viewport_size().height;
+                    if let Some(reader) = &self.reader {
+                        reader.page(1.0, height);
+                    }
+                    if let Some(active) = probe.m6.as_mut().and_then(|run| run.active.as_mut()) {
+                        active.scroll_remaining -= 1;
+                    }
+                    probe.m6_arm_frame();
+                    cx.notify();
+                    return false;
+                }
+                let awaiting_parse = probe
+                    .m6
+                    .as_ref()
+                    .and_then(|run| run.active.as_ref())
+                    .is_some_and(|active| active.awaiting_parse);
+                if awaiting_parse {
+                    if let Some(run) = probe.m6.as_mut() {
+                        run.phase = M6Phase::WaitingParse;
+                    }
+                    false
+                } else {
+                    self.m6_finish_active(probe, &case, window, cx, None);
+                    false
+                }
+            }
+            M6Phase::WaitingParse => {
+                let parse_ready = self.parse_task.is_none()
+                    && self
+                        .state
+                        .session()
+                        .and_then(|session| session.document())
+                        .is_none_or(|document| document.is_parse_current());
+                if !parse_ready {
+                    self.m6_check_timeout(probe, &case, window, cx);
+                    return false;
+                }
+                self.m6_finish_active(probe, &case, window, cx, None);
+                false
+            }
+        }
+    }
+
+    fn m6_check_timeout(
+        &mut self,
+        probe: &mut ProbeState,
+        case: &ProbeCase,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let timed_out = probe
+            .m6
+            .as_ref()
+            .and_then(|run| run.active.as_ref())
+            .is_some_and(|active| Instant::now() >= active.deadline);
+        if !timed_out {
+            return;
+        }
+        if let Some(active) = probe.m6.as_mut().and_then(|run| run.active.as_mut()) {
+            active.failure = true;
+            active.behavior.push_str(" timeout");
+        }
+        self.m6_finish_active(probe, case, window, cx, Some("timeout"));
+        probe.error(format!("{}: 操作超时", case.name));
+        self.m6_abort_case(probe, window, cx);
+    }
+
+    fn m6_abort_case(
+        &mut self,
+        probe: &mut ProbeState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let last = probe.index + 1 >= probe.cases.len();
+        if last {
+            self.close_document(&CloseDocument, window, cx);
+        }
+        probe.m6 = None;
+        probe.next_case();
+    }
+
+    fn m6_execute_next(
+        &mut self,
+        probe: &mut ProbeState,
+        case: &ProbeCase,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(run) = probe.m6.as_ref() else {
+            return;
+        };
+        let op_index = run.index;
+        let Some(op) = case.ops.get(op_index).cloned() else {
+            self.m6_finish_case(probe, case, window, cx);
+            return;
+        };
+        let mut active = M6Active {
+            op_index,
+            op: op.clone(),
+            trigger: StageTimer::start(),
+            queue_wait: None,
+            stages: Vec::new(),
+            frames: Vec::new(),
+            frame_serial: 0,
+            frame_done: false,
+            frame_armed: false,
+            pending_presentation_frame: None,
+            scroll_remaining: 0,
+            awaiting_parse: false,
+            behavior: String::new(),
+            failure: false,
+            deadline: Instant::now() + Duration::from_secs(if op == M6Op::Open { 90 } else { 20 }),
+        };
+        if op == M6Op::Open {
+            let prior = self
+                .state
+                .session()
+                .and_then(|session| session.document())
+                .map(|document| PriorDocument {
+                    revision: document.core().version().revision().value(),
+                    bytes: document.baseline().storage().bytes().len(),
+                    path: document.path().to_path_buf(),
+                });
+            if let Some(run) = probe.m6.as_mut() {
+                run.prior = prior;
+                active.queue_wait = Some(StageTimer::start());
+                run.active = Some(active);
+                run.phase = M6Phase::WaitingOpen;
+                run.open_done = false;
+            }
+            match self.state.request_open() {
+                Ok(request) => match self
+                    .state
+                    .accept_dialog(&request, Ok(Some(vec![case.path.clone()])))
+                {
+                    Some(job) => self.start_read(job, window, cx),
+                    None => {
+                        probe.m6_finish_queue_wait();
+                        if let Some(run) = probe.m6.as_mut() {
+                            run.open_done = true;
+                            run.open_applied = false;
+                            run.open_feedback = self.state.feedback;
+                        }
+                    }
+                },
+                Err(error) => {
+                    probe.m6_finish_queue_wait();
+                    if let Some(run) = probe.m6.as_mut() {
+                        run.open_done = true;
+                        run.open_applied = false;
+                        run.open_feedback = self.state.feedback;
+                        run.open_behavior = format!("request-error={error:?}");
+                    }
+                }
+            }
+            return;
+        }
+        if !probe.m6.as_ref().is_some_and(|run| run.opened) {
+            active.failure = true;
+            active.behavior = "prior-open-not-applied".to_owned();
+            if let Some(run) = probe.m6.as_mut() {
+                run.active = Some(active);
+            }
+            self.m6_finish_active(probe, case, window, cx, Some("behavior-failure"));
+            return;
+        }
+        let result = match &op {
+            M6Op::Open => return,
+            M6Op::Input { at, text } => self.m6_edit(window, cx, *at, None, text, false),
+            M6Op::Replace { at, len, text } => {
+                self.m6_edit(window, cx, *at, Some(*len), text, false)
+            }
+            M6Op::Stale { at, text } => self.m6_edit(window, cx, *at, None, text, true),
+            M6Op::Commit => self.m6_commit(probe, window, cx),
+            M6Op::Find { query } => self.m6_find(probe, window, cx, query),
+            M6Op::Switch(mode) => self.m6_switch(probe, cx, *mode),
+            M6Op::Scroll(pages) => {
+                active.scroll_remaining = pages.saturating_sub(1);
+                if let Some(run) = probe.m6.as_mut() {
+                    run.active = Some(active);
+                    run.phase = M6Phase::WaitingFrame;
+                }
+                if let Some(reader) = &self.reader {
+                    reader.page(1.0, window.viewport_size().height);
+                }
+                probe.m6_arm_frame();
+                cx.notify();
+                return;
+            }
+            M6Op::ScrollStart => {
+                if let Some(reader) = &self.reader {
+                    reader.start();
+                }
+                if let Some(run) = probe.m6.as_mut() {
+                    run.active = Some(active);
+                    run.phase = M6Phase::WaitingFrame;
+                }
+                probe.m6_arm_frame();
+                cx.notify();
+                return;
+            }
+            M6Op::ScrollEnd => {
+                if let Some(reader) = &self.reader {
+                    reader.end();
+                }
+                if let Some(run) = probe.m6.as_mut() {
+                    run.active = Some(active);
+                    run.phase = M6Phase::WaitingFrame;
+                }
+                probe.m6_arm_frame();
+                cx.notify();
+                return;
+            }
+            M6Op::UndoAll => self.m6_undo_all(probe, case, window, cx),
+        };
+        match result {
+            Ok((stage_name, timing, behavior)) => {
+                if let Some(run) = probe.m6.as_mut() {
+                    run.active = Some(active);
+                }
+                if let Some(name) = stage_name {
+                    probe.m6_push_stage(name, timing);
+                }
+                let no_frame = probe
+                    .m6
+                    .as_ref()
+                    .and_then(|run| run.active.as_ref())
+                    .is_some_and(|active| active.op == M6Op::Commit || active.op == M6Op::UndoAll);
+                if let Some(active) = probe.m6.as_mut().and_then(|run| run.active.as_mut()) {
+                    active.behavior = behavior;
+                    active.awaiting_parse = true;
+                }
+                if no_frame {
+                    if let Some(run) = probe.m6.as_mut() {
+                        run.phase = M6Phase::WaitingParse;
+                        if run
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| active.op == M6Op::UndoAll)
+                        {
+                            run.final_captured = true;
+                        }
+                    }
+                    cx.notify();
+                } else {
+                    probe.m6_arm_frame();
+                    if let Some(run) = probe.m6.as_mut() {
+                        run.phase = M6Phase::WaitingFrame;
+                    }
+                    cx.notify();
+                }
+            }
+            Err(error) => {
+                if let Some(run) = probe.m6.as_mut() {
+                    run.active = Some(active);
+                }
+                if let Some(active) = probe.m6.as_mut().and_then(|run| run.active.as_mut()) {
+                    active.failure = true;
+                    active.behavior = format!("error={error}");
+                }
+                self.m6_finish_active(probe, case, window, cx, Some("behavior-failure"));
+            }
+        }
+    }
+
+    fn m6_settle_open(&mut self, probe: &mut ProbeState, case: &ProbeCase) {
+        let Some(run) = probe.m6.as_ref() else {
+            return;
+        };
+        let applied = run.open_applied;
+        let feedback = run.open_feedback;
+        let prior = run.prior.clone();
+        let mode = self
+            .state
+            .session()
+            .and_then(|session| session.document())
+            .map_or(EditorMode::Visual, |document| document.core().mode());
+        let mut failure = false;
+        let mut behavior = if applied {
+            let feedback_name = match feedback {
+                Some(LARGE_SOURCE_REASON_KEY) => "large-source".to_owned(),
+                Some(value) => format!("feedback={value}"),
+                None => "feedback=none".to_owned(),
+            };
+            format!(
+                "applied mode={} {feedback_name}",
+                if mode == EditorMode::Source {
+                    "source"
+                } else {
+                    "visual"
+                }
+            )
+        } else {
+            "rejected".to_owned()
+        };
+        match case.expect {
+            M6Expect::Visual => {
+                if !applied || mode != EditorMode::Visual {
+                    failure = true;
+                }
+            }
+            M6Expect::Source | M6Expect::SourceReason => {
+                if !applied || mode != EditorMode::Source {
+                    failure = true;
+                }
+                if case.expect == M6Expect::SourceReason
+                    && feedback != Some(LARGE_SOURCE_REASON_KEY)
+                {
+                    failure = true;
+                }
+            }
+            M6Expect::RejectOpen => {
+                if applied {
+                    failure = true;
+                } else {
+                    let unchanged = prior.as_ref().is_none_or(|prior| {
+                        self.state
+                            .session()
+                            .and_then(|session| session.document())
+                            .is_some_and(|document| {
+                                document.core().version().revision().value() == prior.revision
+                                    && document.baseline().storage().bytes().len() == prior.bytes
+                                    && document.path() == prior.path
+                            })
+                    });
+                    if !unchanged {
+                        failure = true;
+                        behavior.push_str(" prior-document-changed");
+                    }
+                }
+            }
+            M6Expect::OpenOrReject => {
+                if applied {
+                    behavior = format!(
+                        "applied mode={}",
+                        if mode == EditorMode::Source {
+                            "source"
+                        } else {
+                            "visual"
+                        }
+                    );
+                }
+            }
+            M6Expect::Any => {
+                if !applied {
+                    failure = true;
+                }
+            }
+        }
+        if failure {
+            behavior.push_str(" behavior-mismatch");
+        }
+        if applied && let Some(run) = probe.m6.as_mut() {
+            run.opened = true;
+            run.open_mode = mode;
+            run.open_behavior = behavior.clone();
+        }
+        if let Some(active) = probe.m6.as_mut().and_then(|run| run.active.as_mut()) {
+            active.behavior = behavior;
+            active.failure = failure;
+        }
+    }
+
+    fn m6_finish_active(
+        &mut self,
+        probe: &mut ProbeState,
+        case: &ProbeCase,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+        status_override: Option<&'static str>,
+    ) {
+        let (status, behavior, revision, window_id) = {
+            let Some(run) = probe.m6.as_mut() else {
+                return;
+            };
+            let Some(active) = run.active.as_mut() else {
+                return;
+            };
+            let revision = self
+                .state
+                .session()
+                .and_then(|session| session.document())
+                .map_or(0, |document| document.core().version().revision().value());
+            let status = status_override.unwrap_or(if active.failure {
+                "behavior-failure"
+            } else {
+                "ok"
+            });
+            let behavior = active.behavior.clone();
+            (
+                status,
+                behavior,
+                revision,
+                window.window_handle().window_id().as_u64(),
+            )
+        };
+        probe.m6_emit_active(case, status, &behavior, revision, window_id);
+        if let Some(run) = probe.m6.as_mut() {
+            run.active = None;
+            run.phase = M6Phase::Ready;
+            run.index += 1;
+        }
+    }
+
+    fn m6_finish_case(
+        &mut self,
+        probe: &mut ProbeState,
+        case: &ProbeCase,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(run) = probe.m6.as_ref()
+            && case.suite != Suite::Warmup
+        {
+            let final_file = format!("{}.final.bin", case.name);
+            let mode = self
+                .state
+                .session()
+                .and_then(|session| session.document())
+                .map_or(EditorMode::Visual, |document| document.core().mode());
+            let revision = self
+                .state
+                .session()
+                .and_then(|session| session.document())
+                .map_or(0, |document| document.core().version().revision().value());
+            probe.lines.push(format!(
+                "kind=case\trun_id={}\tcase={}\tcondition={}\ttemperature={}\tsample_id={}\texpect={:?}\topen_mode={:?}\topen_behavior={}\tfinal_file={}\tfinal_revision={}\tfinal_mode={:?}\tfinal_captured={}",
+                probe.run_id,
+                case.name,
+                case.condition,
+                case.temperature,
+                case.sample_id,
+                case.expect,
+                run.open_mode,
+                run.open_behavior.replace(['\t', '\n'], " "),
+                final_file,
+                revision,
+                mode,
+                run.final_captured,
+            ));
+        }
+        let last = probe.index + 1 >= probe.cases.len();
+        if last {
+            self.close_document(&CloseDocument, window, cx);
+        }
+        probe.m6 = None;
+        probe.next_case();
+    }
+
+    fn m6_edit(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        at: usize,
+        replace_len: Option<usize>,
+        text: &str,
+        stale: bool,
+    ) -> Result<(Option<&'static str>, StageTiming, String), String> {
+        let now = self.now_millis();
+        let document = self
+            .state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+            .ok_or_else(|| "no-document".to_owned())?;
+        if !document.is_parse_current() {
+            return Err("parse-not-current".to_owned());
+        }
+        let identity = document
+            .input_identity()
+            .map_err(|error| format!("{error:?}"))?;
+        let snapshot = document.parsed().snapshot();
+        let start = snapshot
+            .src_offset(at)
+            .map_err(|error| format!("{error:?}"))?
+            .clone();
+        let end = match replace_len {
+            Some(len) => snapshot
+                .src_offset(at.checked_add(len).ok_or("offset-overflow")?)
+                .map_err(|error| format!("{error:?}"))?
+                .clone(),
+            None => start.clone(),
+        };
+        let selection = SrcSelection::new(start, end).map_err(|error| format!("{error:?}"))?;
+        let mode = document.core().mode();
+        if mode == EditorMode::Visual {
+            document
+                .open_visual_at(&identity, &selection)
+                .map_err(|error| format!("{error:?}"))?;
+        } else {
+            document
+                .navigate(&identity, &selection)
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        let identity = document
+            .input_identity()
+            .map_err(|error| format!("{error:?}"))?;
+        let timer = StageTimer::start();
+        document
+            .edit_core()
+            .map_err(|error| format!("{error:?}"))?
+            .type_selection(&identity, text, now)
+            .map_err(|error| format!("{error:?}"))?;
+        if stale {
+            let old_identity = identity.clone();
+            let stale_rejected = matches!(
+                document
+                    .edit_core()
+                    .map_err(|error| format!("{error:?}"))?
+                    .accept_derived_result(&old_identity),
+                Err(crate::DocError::StaleResult)
+            );
+            if !stale_rejected {
+                return Err("stale-result-accepted".to_owned());
+            }
+            let identity = document
+                .input_identity()
+                .map_err(|error| format!("{error:?}"))?;
+            document
+                .edit_core()
+                .map_err(|error| format!("{error:?}"))?
+                .type_selection(&identity, text, now)
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        let timing = timer.finish();
+        let revision = document.core().version().revision().value();
+        let behavior = if stale {
+            format!("stale-rejected revision={revision}")
+        } else {
+            format!(
+                "mode={} revision={}",
+                if mode == EditorMode::Source {
+                    "source"
+                } else {
+                    "visual"
+                },
+                revision
+            )
+        };
+        self.refresh_after_edit(window, cx);
+        Ok((Some("text_processing"), timing, behavior))
+    }
+
+    fn m6_commit(
+        &mut self,
+        probe: &mut ProbeState,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(Option<&'static str>, StageTiming, String), String> {
+        let _ = probe;
+        let now = self.now_millis();
+        let document = self
+            .state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+            .ok_or_else(|| "no-document".to_owned())?;
+        let timer = StageTimer::start();
+        let outcome = document
+            .edit_core()
+            .map_err(|error| format!("{error:?}"))?
+            .commit_open_block(now)
+            .map_err(|error| format!("{error:?}"))?;
+        let timing = timer.finish();
+        let revision = document.core().version().revision().value();
+        let behavior = format!("outcome={outcome:?} revision={revision}");
+        self.refresh_after_edit(window, cx);
+        Ok((Some("block_commit"), timing, behavior))
+    }
+
+    fn m6_find(
+        &mut self,
+        probe: &mut ProbeState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        query: &str,
+    ) -> Result<(Option<&'static str>, StageTiming, String), String> {
+        let _ = probe;
+        let reader = self.reader.as_mut().ok_or_else(|| "no-reader".to_owned())?;
+        let document = self
+            .state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+            .ok_or_else(|| "no-document".to_owned())?;
+        if document.core().composition().is_some() {
+            return Err("composition-active".to_owned());
+        }
+        if !document.is_parse_current() {
+            return Err("parse-not-current".to_owned());
+        }
+        let current = document
+            .current_snapshot()
+            .map_err(|error| format!("{error:?}"))?;
+        let mut search = SearchState::default();
+        let query_shared: SharedString = query.to_owned().into();
+        let case = FindCase::Sensitive;
+        let timer = StageTimer::start();
+        let job = search
+            .submit(Some(current), query_shared.clone(), case)
+            .ok_or_else(|| "search-not-started".to_owned())?;
+        let (key, result) = job.run();
+        if !search.complete(&key, result) {
+            return Err("search-complete-rejected".to_owned());
+        }
+        let match_count = search.match_count();
+        if match_count == 0 {
+            return Err("find-no-match".to_owned());
+        }
+        let current = document
+            .current_snapshot()
+            .map_err(|error| format!("{error:?}"))?;
+        let target = search
+            .target(&current, query_shared, case, FindDirection::Next)
+            .map_err(|error| format!("{error:?}"))?;
+        let source_bytes = current
+            .text()
+            .validate_range(target.range())
+            .map_err(|error| format!("{error:?}"))?;
+        let selection = SrcSelection::new(
+            current
+                .text()
+                .src_offset(source_bytes.start)
+                .map_err(|error| format!("{error:?}"))?,
+            current
+                .text()
+                .src_offset(source_bytes.end)
+                .map_err(|error| format!("{error:?}"))?,
+        )
+        .map_err(|error| format!("{error:?}"))?;
+        let before = document.core().mode();
+        if before == EditorMode::Visual
+            && super::find_panel::reveal_in_source(document.parsed(), target.range())
+        {
+            if document.core().open_block_draft().is_some() {
+                return Err("pending-input".to_owned());
+            }
+            match document.switch_mode(EditorMode::Source) {
+                Ok(crate::ModeSwitchOutcome::Ready) => {}
+                Ok(crate::ModeSwitchOutcome::Deferred) => {
+                    return Err("composition-pending".to_owned());
+                }
+                Err(error) => return Err(format!("{error:?}")),
+            }
+        }
+        let identity = document
+            .input_identity()
+            .map_err(|error| format!("{error:?}"))?;
+        document
+            .navigate(&identity, &selection)
+            .map_err(|error| format!("{error:?}"))?;
+        let viewport_width = f32::from(window.viewport_size().width);
+        let metrics = content_metrics(viewport_width, viewport_width);
+        match reader.prepare(document, window, metrics, &self.appearance) {
+            Ok(true) => reader.schedule_height_hint(window, cx),
+            Ok(false) => {}
+            Err(error) => {
+                self.state.feedback = Some(super::layout_error_key(error));
+                return Err("reader-prepare-failed".to_owned());
+            }
+        }
+        reader
+            .scroll_to_source(document, selection.anchor().byte_offset())
+            .map_err(|error| format!("{error:?}"))?;
+        let timing = timer.finish();
+        let after = document.core().mode();
+        let behavior = format!(
+            "matches={match_count} mode={}",
+            if after == EditorMode::Source {
+                "source"
+            } else {
+                "visual"
+            }
+        );
+        cx.notify();
+        Ok((Some("find_processing"), timing, behavior))
+    }
+
+    fn m6_switch(
+        &mut self,
+        probe: &mut ProbeState,
+        cx: &mut Context<Self>,
+        target: EditorMode,
+    ) -> Result<(Option<&'static str>, StageTiming, String), String> {
+        let _ = probe;
+        let timer = StageTimer::start();
+        self.switch_view(target, cx);
+        let timing = timer.finish();
+        let actual = self
+            .state
+            .session()
+            .and_then(|session| session.document())
+            .map_or(EditorMode::Visual, |document| document.core().mode());
+        if actual != target {
+            return Err("mode-switch-not-applied".to_owned());
+        }
+        Ok((
+            Some("mode_switch"),
+            timing,
+            format!(
+                "mode={}",
+                if actual == EditorMode::Source {
+                    "source"
+                } else {
+                    "visual"
+                }
+            ),
+        ))
+    }
+
+    fn m6_undo_all(
+        &mut self,
+        probe: &mut ProbeState,
+        case: &ProbeCase,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(Option<&'static str>, StageTiming, String), String> {
+        let now = self.now_millis();
+        let document = self
+            .state
+            .session_mut()
+            .and_then(|session| session.document_mut())
+            .ok_or_else(|| "no-document".to_owned())?;
+        let timer = StageTimer::start();
+        let revision = document.core().version().revision().value();
+        let bytes = document
+            .core()
+            .buffer_text()
+            .map_err(|error| format!("{error:?}"))?;
+        if case.suite != Suite::Warmup {
+            write_evidence(
+                &probe.memory_dir.join(format!("{}.final.bin", case.name)),
+                bytes.as_bytes(),
+            )
+            .map_err(|error| format!("final-write:{error}"))?;
+        }
+        let _ = document
+            .edit_core()
+            .map_err(|error| format!("{error:?}"))?
+            .leave_block(now);
+        for _ in 0..100_000 {
+            if document.core().undo_depth() == 0 {
+                break;
+            }
+            document
+                .edit_core()
+                .map_err(|error| format!("{error:?}"))?
+                .undo()
+                .map_err(|error| format!("undo:{error:?}"))?;
+        }
+        if document.core().undo_depth() != 0 {
+            return Err("undo-depth-not-cleared".to_owned());
+        }
+        let restored = document
+            .core()
+            .buffer_text()
+            .map_err(|error| format!("{error:?}"))?
+            .as_bytes()
+            == document.baseline().storage().bytes();
+        if !restored {
+            return Err("baseline-not-restored".to_owned());
+        }
+        let timing = timer.finish();
+        self.refresh_after_edit(window, cx);
+        Ok((
+            Some("undo_all"),
+            timing,
+            format!("revision_before={revision} baseline-restored=true"),
+        ))
+    }
+
     /// 由 `start_read` 的真实完成回调调用，记录打开分段耗时与采纳结果。
     pub(super) fn probe_read_finished(
         &mut self,
@@ -632,19 +1804,28 @@ impl NativeDocumentWindow {
         reader_index: StageTiming,
         adopt: StageTiming,
         applied: bool,
+        cx: &mut Context<Self>,
     ) {
         if let Some(probe) = &mut self.probe {
-            probe.initial_mode = self
+            let mode = self
                 .state
                 .session()
                 .and_then(|session| session.document())
                 .map_or(EditorMode::Visual, |document| document.core().mode());
-            probe.revision_before = self
+            let revision = self
                 .state
                 .session()
                 .and_then(|session| session.document())
                 .map(|document| document.core().version().revision().value())
                 .unwrap_or(0);
+            if probe.m6.is_some() {
+                let feedback = self.state.feedback;
+                probe.m6_on_read_finished(applied, mode, feedback);
+                cx.notify();
+                return;
+            }
+            probe.initial_mode = mode;
+            probe.revision_before = revision;
             probe.on_read_finished(background, reader_index, adopt, applied);
         }
     }
@@ -752,6 +1933,45 @@ mod tests {
         assert!(parse_spec("a|32KiB|cold|1|sample.md|perf").is_ok());
     }
 
+    #[test]
+    fn m6_ops_preserve_colons_in_text_and_validate_open_prefix() -> Result<(), String> {
+        let ops = parse_ops(
+            "open;input:12:你好:世界;find:a:b;replace:3:2:x:y;stale:5:新:文;scroll:3;switch:source;commit;undo-all",
+        )?;
+        assert_eq!(
+            ops,
+            vec![
+                M6Op::Open,
+                M6Op::Input {
+                    at: 12,
+                    text: "你好:世界".to_owned()
+                },
+                M6Op::Find {
+                    query: "a:b".to_owned()
+                },
+                M6Op::Replace {
+                    at: 3,
+                    len: 2,
+                    text: "x:y".to_owned()
+                },
+                M6Op::Stale {
+                    at: 5,
+                    text: "新:文".to_owned()
+                },
+                M6Op::Scroll(3),
+                M6Op::Switch(EditorMode::Source),
+                M6Op::Commit,
+                M6Op::UndoAll,
+            ]
+        );
+        let cases = parse_spec("edit-cold|c|1|1|sample.md|perf|open;input:0:x|visual")?;
+        assert_eq!(cases[0].ops.len(), 2);
+        assert_eq!(cases[0].expect, M6Expect::Visual);
+        assert!(parse_spec("bad|c|1|1|sample.md|perf|input:0:x|visual").is_err());
+        assert!(parse_spec("bad|c|1|1|sample.md|perf|open;open|visual").is_err());
+        Ok(())
+    }
+
     fn probe() -> ProbeState {
         ProbeState {
             cases: vec![ProbeCase {
@@ -761,6 +1981,8 @@ mod tests {
                 sample_id: 1,
                 path: PathBuf::from("sample.md"),
                 suite: Suite::Performance,
+                ops: Vec::new(),
+                expect: M6Expect::Any,
             }],
             index: 0,
             phase: Phase::WaitingRead,
@@ -792,6 +2014,7 @@ mod tests {
             gate_ready_written: false,
             gate_passed: true,
             gate_epoch_ns: 0,
+            m6: None,
         }
     }
 
@@ -812,8 +2035,8 @@ mod tests {
         );
         assert_eq!(probe.phase, Phase::WaitingFrame);
         assert!(probe.frame_started.is_some());
-        let serial = probe.begin_render().ok_or("frame was not armed")?;
-        assert!(probe.begin_render().is_none());
+        let serial = probe.begin_render(None).ok_or("frame was not armed")?;
+        assert!(probe.begin_render(None).is_none());
         probe.on_layout(serial + 1, 99);
         assert!(
             !probe

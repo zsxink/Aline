@@ -5115,7 +5115,7 @@ impl NativeDocumentWindow {
                 }
                 this.read_task = None;
                 this.state.read_target = None;
-                this.probe_read_finished(background, layout_timing, adopt_timing, applied);
+                this.probe_read_finished(background, layout_timing, adopt_timing, applied, cx);
                 match next {
                     Some(job) => this.start_read(job, window, cx),
                     None => {
@@ -5358,10 +5358,8 @@ impl NativeDocumentWindow {
     }
 
     /// 在渲染边界记录当帧身份；未启用时不分配记录，也不修改 Metal 标签。
-    fn record_presentation_frame(&mut self, window: &mut Window) {
-        let Some(evidence) = self.presentation_evidence.as_mut() else {
-            return;
-        };
+    fn record_presentation_frame(&mut self, window: &mut Window) -> Option<u64> {
+        let evidence = self.presentation_evidence.as_mut()?;
         let document = self.state.session().and_then(ReadonlySession::document);
         let document_id = document.map(|document| document.core().document_id());
         let revision = document.map_or(0, |document| document.core().version().revision().value());
@@ -5380,6 +5378,19 @@ impl NativeDocumentWindow {
             f32::from(viewport.height),
         );
         window.set_diagnostic_frame_id(frame_id);
+        Some(frame_id)
+    }
+
+    /// 探针退出前同步落盘，避免后台批次尚未写完就销毁窗口证据。
+    fn flush_presentation_evidence_blocking(&mut self) {
+        let Some(evidence) = self.presentation_evidence.as_mut() else {
+            return;
+        };
+        while let Some(batch) = evidence.take_pending() {
+            if batch.write().is_err() {
+                eprintln!("m6-presentation-evidence final write failed");
+            }
+        }
     }
 
     /// 把当前缓冲交给后台追加；绘制线程不做文件 I/O。
@@ -7218,6 +7229,7 @@ impl NativeDocumentWindow {
                     layout_timing,
                     adopt_timing,
                     true,
+                    cx,
                 );
                 self.refresh_statistics(window, cx);
                 // 采纳恢复文档等同一次文档打开：焦点落在窗口根，保证按键
@@ -8322,7 +8334,7 @@ impl NativeDocumentWindow {
 
 impl Render for NativeDocumentWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.record_presentation_frame(window);
+        let presentation_frame = self.record_presentation_frame(window);
         // 其它窗口发布设置后由应用级代次唤醒；在布局前应用，首帧即用新文案。
         self.adopt_published_settings(window, cx);
         self.synchronize_appearance(window, cx);
@@ -8344,7 +8356,7 @@ impl Render for NativeDocumentWindow {
         let probe_ticket = self
             .probe
             .as_mut()
-            .and_then(probe::ProbeState::begin_render);
+            .and_then(|probe| probe.begin_render(presentation_frame));
         let phase = self
             .state
             .session()
