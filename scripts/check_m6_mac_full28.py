@@ -23,8 +23,8 @@ UNLAUNCHED = {
 }
 
 
-def lifecycle(base, native=False):
-    for name, digest in UNLAUNCHED.items():
+def lifecycle(base, native=False, *, unlaunched=UNLAUNCHED):
+    for name, digest in unlaunched.items():
         root = base / name
         require(root.is_dir() and not root.is_symlink() and m.evidence_digest(root) == digest
                 and not (root / "cold/launch.json").exists(), "未启动的原始目录变化")
@@ -37,7 +37,7 @@ def lifecycle(base, native=False):
         for phase in ("replace", "close"):
             for capture in (False, True):
                 label = f"life-{sample}-{phase}-" + ("snapshot" if capture else "direct")
-                if label in UNLAUNCHED:
+                if label in unlaunched:
                     label += "-b"
                 root = base / label
                 d = root / "cold"
@@ -58,7 +58,7 @@ def lifecycle(base, native=False):
                 result = json_object(evidence_file(d, "lifecycle.json"))
                 checks[label] = result["events_sha256"]
     require(len(checks) == 12 and set(base.glob("life-*/cold")) ==
-            {base / name / "cold" for name in [*checks, *UNLAUNCHED]}, "存在额外或缺少的生命周期尝试")
+            {base / name / "cold" for name in [*checks, *unlaunched]}, "存在额外或缺少的生命周期尝试")
     return checks
 
 

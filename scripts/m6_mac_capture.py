@@ -2,6 +2,7 @@
 版本、计划、预算不随重试改变。每段无损保留；未复核拒收一律阻塞。
 """
 from m6_resource_candidate import candidate, one
+from m6_mac_lean import LEAN, select
 
 import argparse
 import hashlib
@@ -65,8 +66,9 @@ def hash_value(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+REVIEWED.update({family: [] for family in LEAN})
 FULL = ("controls28", "smoke28", "pilot28", "asset28", "edit28")
-ASSETS = ("asset", "focus", "smoke28", "controls28", "asset28")
+ASSETS = ("lean-asset28", "asset", "focus", "smoke28", "controls28", "asset28")
 HOST28 = "1efcf46a708a7098aacee377b3538800311c75acf525b213c1ce15453e32f774"
 FULL_BUILD = "0a8ddd72bb0041aa4db998874b360d3c29df852038b7855ae4463a20e1164ee1"
 
@@ -79,9 +81,15 @@ def focus_jobs():
 
 
 def batch(base, family):
-    bp, build = candidate(base, 28 if family in FULL else 27 if family == "focus" else 24)
+    if family in LEAN:
+        original = LEAN[family]
+        bp, build, host, paths, plan, jobs = batch(base, original)
+        jobs = select(original, jobs)
+        plan = dict(plan, scope="lean", jobs=[list(j) for j in jobs])
+        return bp, build, host, paths, plan, jobs
+    bp, build = candidate(base, 28 if family in FULL or family in LEAN else 27 if family == "focus" else 24)
     snapshot = evidence_file(base, "frozen-host.json")
-    require(sha256(snapshot) == (HOST28 if family in FULL else
+    require(sha256(snapshot) == (HOST28 if family in FULL or family in LEAN else
             "05cfea4ad62d9b5edc0eda4f7466ee04754d982827bf4642063bc723d30f3061"),
             "本次登记的实机或显示条件变化")
     host = json_object(snapshot)
@@ -178,14 +186,19 @@ def directory(root, family, job, index):
 def checkpoint(family, plan, jobs, rows, errors):
     if family in ASSETS:
         return asset.checkpoint(plan, rows, errors)
-    return edit.checkpoint(plan, plan["scope"], jobs, dict(zip(jobs, rows)), errors, plan["build_sha256"])
+    data = edit.checkpoint(plan, plan["scope"], jobs, dict(zip(jobs, rows)), errors, plan["build_sha256"])
+    if family in LEAN:
+        from collections import Counter
+        for cell, count in Counter("/".join(j[:2]) for j in jobs).items():
+            data["cells"][cell]["target"] = count
+    return data
 
 
 def measure(base, family, args, d, job, native=False, deadline=None):
     bp, build, host, paths, plan, _ = args
     tools = base / "tools"
     if family in ASSETS:
-        row = one(base, d.parent, 28 if family in FULL else 27 if family == "focus" else 24, *job[:3],
+        row = one(base, d.parent, 28 if family in FULL or family in LEAN else 27 if family == "focus" else 24, *job[:3],
                   tools=tools if native else None, deadline=deadline)
         screen, width, height, display = row["env"]
         env = dict(display=screen, viewport=[width, height], metal=display)
@@ -324,16 +337,16 @@ def run(base, family, native=False, launches=0, seconds=0):
         save_checkpoint(root, checkpoint(family, plan, jobs, rows, []))
     deadline = time.monotonic() + seconds
     def stop_if_decisive():
-        if family in ("asset28", "edit28"):
+        if family in ("asset28", "edit28") or family in LEAN:
             from m6_mac_stop import decisive
             require(sha256(base / "m6_m5_local_budget.json") == BUDGET, "预算变化")
-            outside = decisive(json_object(base / "m6_m5_local_budget.json"), family, jobs, rows)
+            outside = decisive(json_object(base / "m6_m5_local_budget.json"), LEAN.get(family, family), jobs, rows)
             require(not outside, f"有效样本已确定超预算，保持检查点：{outside}")
     stop_if_decisive()
     for i in range(len(rows), min(len(rows) + launches, len(jobs))):
         job = jobs[i]
         guard = wait_ready(base, host["display"]["displays"], deadline, i % 3 == 0,
-                           every_load=family in FULL)
+                           every_load=family in FULL or family in LEAN)
         guard.update(index=i, job=job, part=root.name)
         with (base / "batch-admission.jsonl").open("a") as f:
             f.write(json.dumps(guard) + "\n")
@@ -361,8 +374,11 @@ if __name__ == "__main__":
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--family", choices=("edit", "asset", "focus", *FULL), required=True)
     parser.add_argument("--native-idle", action="store_true")
+    parser.add_argument("--manual-full", action="store_true", help="仅显式手动全量基线/发布采集")
     parser.add_argument("--max-launches", type=int, default=0)
     parser.add_argument("--seconds", type=int, default=0)
     cmd = parser.parse_args()
+    if cmd.native_idle and cmd.family in ("asset", "edit", "asset28", "edit28") and not cmd.manual_full:
+        parser.error("全量采集需 --manual-full；开发默认使用 check_m6_mac_lean.py")
     result = run(require_validation_path(cmd.base), cmd.family, cmd.native_idle, cmd.max_launches, cmd.seconds)
     print(cmd.family, len(result), "独立样本；这里只做证据验证，不作达标判定")
