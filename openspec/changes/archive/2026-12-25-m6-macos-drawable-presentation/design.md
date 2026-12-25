@@ -2,7 +2,7 @@
 
 ## Context
 
-当前 `Window::present` 将 `rendered_frame.scene` 交给 macOS `PlatformWindow::draw`，后者以同一 `Scene` 调用已 vendor 的 `gpui-pre-apple@0.3.9`。锁定 Metal 的 command buffer 可设置标签，既有 `metal-application-command-buffer-submissions` 追踪表暴露进程、command buffer ID 和提交标签。现行取证边界见 [M6 design §2](../m6-v05-performance-release-gate/design.md) 与 [V-05](../../../docs/v1-validation-plan.md#v-05--性能设备测量和发布门禁)。
+当前 `Window::present` 将 `rendered_frame.scene` 交给 macOS `PlatformWindow::draw`，后者以同一 `Scene` 调用已 vendor 的 `gpui-pre-apple@0.3.9`。锁定 Metal 的 command buffer 可设置标签，既有 `metal-application-command-buffer-submissions` 追踪表暴露进程、command buffer ID 和提交标签。现行取证边界见 [M6 design §2](../2026-12-25-m6-v05-performance-release-gate/design.md) 与 [V-05](../../../../docs/v1-validation-plan.md#v-05--性能设备测量和发布门禁)。
 
 ## Goals / Non-Goals
 

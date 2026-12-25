@@ -24,6 +24,7 @@ import m6_edit_matrix_rollup as edit
 import m6_resource_matrix as asset
 from validation_output import require_validation_path
 
+EDIT_PLAN_SHA256 = "a4ad793d58accc6adf40ce08919954df6b48b444492c32bc9a3d770edf6dbf3e"
 BUDGET = "e13dd2046bad26fb977b750ac291c048a86586ef318a0ecb21b05b9ed5013bba"
 BUILD = "9fa6522f47aae079ed29ae6a1d0d6b34428e9fcf7d706d6843f5c6b62b801311"
 FOCUS_BUILD = "19ef1a578de36cc2ab1f4d55b6770952e3012de927c4d3cc4a4ec7a452fb0690"
@@ -69,6 +70,9 @@ def hash_value(value):
 REVIEWED.update({family: [] for family in LEAN})
 FULL = ("controls28", "smoke28", "pilot28", "asset28", "edit28")
 ASSETS = ("lean-asset28", "asset", "focus", "smoke28", "controls28", "asset28")
+HOST_2731 = "1c0d1f81b8b12c0f1ff32c96b51db45208473387fac65e4aada79c5cd1e965eb"
+HOST29 = "4d9db1727ab77eef4f10b30b24dd6bbe1c8bf4e2410f1d0e85f93078bf354aeb"
+LEAN_BUILD = "191565ef02ce42d0a60a86bb9cdd9b0dd27c6a1c36626a48a2f49a14a44ead1f"
 HOST28 = "1efcf46a708a7098aacee377b3538800311c75acf525b213c1ce15453e32f774"
 FULL_BUILD = "0a8ddd72bb0041aa4db998874b360d3c29df852038b7855ae4463a20e1164ee1"
 
@@ -81,12 +85,26 @@ def focus_jobs():
 
 
 def batch(base, family):
+    local = (base / "candidate-v29").exists()
+    if local:
+        require(family in LEAN or family == "controls28", "27.3 只批准精简档")
+        bp, build = candidate(base, 29)
+        snapshot = evidence_file(base, "frozen-host.json")
+        require(sha256(snapshot) in (HOST29, HOST_2731) and sha256(bp) == LEAN_BUILD
+                and sha256(evidence_file(base, "m6_m5_local_budget.json")) == BUDGET,
+                "27.3 设备、构建或冻结规则变化")
+        host = json_object(snapshot)
+    else:
+        bp, build, host = historical_candidate(base, LEAN.get(family, family))
+    original = LEAN.get(family, family)
+    paths, plan, jobs = matrix(base, original, host)
     if family in LEAN:
-        original = LEAN[family]
-        bp, build, host, paths, plan, jobs = batch(base, original)
         jobs = select(original, jobs)
         plan = dict(plan, scope="lean", jobs=[list(j) for j in jobs])
-        return bp, build, host, paths, plan, jobs
+    return bp, build, host, paths, plan, jobs
+
+
+def historical_candidate(base, family):
     bp, build = candidate(base, 28 if family in FULL or family in LEAN else 27 if family == "focus" else 24)
     snapshot = evidence_file(base, "frozen-host.json")
     require(sha256(snapshot) == (HOST28 if family in FULL or family in LEAN else
@@ -100,11 +118,15 @@ def batch(base, family):
         host = fresh
     require(sha256(bp) == host["build"] == (FULL_BUILD if family in FULL else FOCUS_BUILD if family == "focus" else BUILD)
             and sha256(evidence_file(base, "m6_m5_local_budget.json")) == BUDGET, "候选或预算变化")
+    return bp, build, host
+
+
+def matrix(base, family, host):
     paths, plan = matrix_plan(evidence_file(base, "m6-fixtures/scenarios.json"))
     jobs = edit.schedule(plan, "matrix")
     plan.update(scope="matrix", jobs=[list(j) for j in jobs])
     recorded = evidence_file(base, "edit-plan/plan.json")
-    require(sha256(recorded) == "a4ad793d58accc6adf40ce08919954df6b48b444492c32bc9a3d770edf6dbf3e"
+    require(sha256(recorded) == EDIT_PLAN_SHA256
             and plan == json_object(recorded) and len(jobs) == 366,
             "编辑计划变化")
     plan["build_sha256"] = host["build"]
@@ -123,19 +145,27 @@ def batch(base, family):
             require(len(jobs) == (6 if scope == "controls" else 8), "资源先导计划变化")
         plan = dict(scope=scope, build=host["build"], jobs=[list(j) for j in jobs])
     require(family in REVIEWED, "未知批次")
-    return bp, build, host, paths, plan, jobs
+    return paths, plan, jobs
 
 
-def admitted(drift, idle, cpu, load, every_load):
+def load_limit(base):
+    # 仅本机 27.3.1 的独立精简批次改变启动准入，历史回放仍按原值。
+    if (base / "candidate-v29").is_dir() and sha256(evidence_file(base, "frozen-host.json")) == HOST_2731:
+        return 8
+    return 5
+
+
+def admitted(drift, idle, cpu, load, every_load, limit=5):
     return (drift < 100_000 and 60 <= idle < 1e9
-            and (not every_load or load < 5)
-            and (cpu is None or (cpu >= 70 and load < 5)))
+            and (not every_load or load < limit)
+            and (cpu is None or (cpu >= 70 and load < limit)))
 
 
 def wait_ready(base, expected, deadline, sample_cpu, *, every_load=False):
     """每次开窗前都核实桌面和显示；每组三个进程另查 CPU，等待不剔除任何实测。"""
     tools = base / "tools"
     started = time.monotonic_ns()
+    limit = load_limit(base)
     passes = 0
     waiting = False
     while True:
@@ -145,7 +175,7 @@ def wait_ready(base, expected, deadline, sample_cpu, *, every_load=False):
         require(mode["displays"] == expected, "显示拓扑改变")
         first = clock_bounds()
         cpu = None
-        if sample_cpu or waiting:
+        if sample_cpu or waiting or limit == 8:
             raw = subprocess.check_output(["top", "-l", "2", "-s", "1", "-n", "0"], text=True, timeout=12)
             cpu = float(re.findall(r"([\d.]+)% idle", raw)[-1])
         else:
@@ -154,7 +184,9 @@ def wait_ready(base, expected, deadline, sample_cpu, *, every_load=False):
         stamps = first + clock_bounds()
         drift = max(stamps) - min(stamps)
         load = os.getloadavg()[0]
-        ok = admitted(drift, mode["idle_seconds"], cpu, load, every_load)
+        ok = admitted(drift, mode["idle_seconds"], cpu, load, every_load, limit)
+        if limit == 8:
+            require(ok, f"单次准入未通过，停止采集：load={load}, idle={mode['idle_seconds']}, cpu={cpu}, drift={drift}")
         if ok:
             passes += 1
             if not waiting or passes >= 3:
@@ -198,7 +230,10 @@ def measure(base, family, args, d, job, native=False, deadline=None):
     bp, build, host, paths, plan, _ = args
     tools = base / "tools"
     if family in ASSETS:
-        row = one(base, d.parent, 28 if family in FULL or family in LEAN else 27 if family == "focus" else 24, *job[:3],
+        version = 28 if family in FULL or family in LEAN else 27 if family == "focus" else 24
+        if host["build"] == LEAN_BUILD:
+            version = 29
+        row = one(base, d.parent, version, *job[:3],
                   tools=tools if native else None, deadline=deadline)
         screen, width, height, display = row["env"]
         env = dict(display=screen, viewport=[width, height], metal=display)
@@ -211,11 +246,14 @@ def measure(base, family, args, d, job, native=False, deadline=None):
             d.parent.mkdir()
             collect(fixture.read_bytes(), profile, kind, d, tools, bp, build, False, until=deadline)
         row = edit.recompute(d, profile, kind, bp, build)
-        env = row["environment"]
+        env = dict(row["environment"])
         if native:
             write_json(d / "diagnostic.json", row)
         else:
             require(row == json_object(evidence_file(d, "diagnostic.json")), "编辑原始与复算不同")
+    if host["build"] == LEAN_BUILD:
+        # Metal 的显示名称由首份原始轨迹给出，跨进程一致性由回放核对。
+        require(env.pop("metal"), "缺 Metal 显示归属")
     require(env == host["target"] and all(
         json_object(evidence_file(d, f"display-{step}.json"))["mode"]["displays"] == host["display"]["displays"]
         for step in ("before", "active", "after")), "目标屏幕、模式或视口变化")

@@ -443,6 +443,7 @@ impl NativeDocumentWindow {
         self.dismiss_pdf_margins(window, cx);
         self.dismiss_formula_color(window, cx);
         if self.preferences.page.take().is_some() {
+            self.themes.clear_theme_cards(cx);
             // 设置页渲染期间编辑器整棵树不参与布局，随元素状态创建的自建
             // 焦点句柄会在首帧释放；把它当作返回目标，恢复后引用归零会被
             // 窗口立刻清除，菜单与键盘都失去分派路径。返回原编辑上下文以
@@ -538,6 +539,7 @@ impl NativeDocumentWindow {
     }
 
     pub(super) fn render_preferences(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.prepare_theme_cards(cx);
         if let Some(preview) = self.render_theme_preview(cx) {
             return preview;
         }

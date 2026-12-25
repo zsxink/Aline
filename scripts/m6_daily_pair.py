@@ -31,14 +31,15 @@ from sample_m1_performance import (
 from validation_output import ROOT, require_validation_path
 
 
-def check_display(tools, pid=None):
+def check_display(tools, pid=None, *, require_idle=True):
     session = _display_check(tools / "state")
     _require_display_ready(session)
     argv = [str(tools / "mode")] + ([str(pid)] if pid else [])
     mode = json.loads(subprocess.check_output(argv, timeout=3))
     require(mode["schema"] == "aline-m6-display-mode/v1" and mode["displays"],
             "无法取得显示器状态")
-    require(20 <= mode["idle_seconds"] < 1e9, "桌面未空闲 20 秒或无有效读数，停止采集")
+    if require_idle:
+        require(20 <= mode["idle_seconds"] < 1e9, "桌面未空闲 20 秒或无有效读数，停止采集")
     if pid:
         require(mode["pid"] == session["frontmost_pid"] == pid, "目标文档窗口未在前台")
         require(mode.get("window_display_id", 0) > 0, "目标窗口无法归属到唯一显示器")
@@ -56,9 +57,10 @@ def trace_command(directory, pid):
 def launch_probe(app, env, directory, launch, tools, smoke, *, until=None):
     """gate 就绪后只激活本次新进程；失败时仅清理自建进程，不注入键鼠。"""
     trace = None
-    before = check_display(tools)
+    require_idle = not (smoke and launch.get("core_smoke"))
+    before = check_display(tools, require_idle=require_idle)
     time.sleep(0.3)
-    require(check_display(tools)["mode"]["displays"] == before["mode"]["displays"],
+    require(check_display(tools, require_idle=require_idle)["mode"]["displays"] == before["mode"]["displays"],
             "启动前显示模式不稳定")
     write_json(directory / "display-before.json", before)
     with (directory / "native.stdout").open("xb") as stdout, (directory / "native.stderr").open("xb") as stderr:
@@ -79,12 +81,12 @@ def launch_probe(app, env, directory, launch, tools, smoke, *, until=None):
                            "spawn_to_probe_ready_ns": time.monotonic_ns() - spawn_clock})
             write_json(directory / "launch.json", launch)
             require(int(ready.group(1)) == pid and process.poll() is None, "gate 准备记录 PID 不符")
-            check_display(tools)
+            check_display(tools, require_idle=require_idle)
             activation = _window_activation(tools / "state", pid, 1200 if smoke else 5000)
             _require_activation(activation)
             require(activation["pid"] == pid and activation["layer0_windows"] == 1, "非单个测试窗口")
             write_json(directory / "window-activation.json", activation)
-            active = check_display(tools, pid)
+            active = check_display(tools, pid, require_idle=require_idle)
             require(before["mode"]["displays"] == active["mode"]["displays"], "显示模式变化")
             write_json(directory / "display-active.json", active)
             if smoke:
@@ -97,7 +99,7 @@ def launch_probe(app, env, directory, launch, tools, smoke, *, until=None):
             else:
                 app_rss = wait_native(process, 20)
             require(process.returncode == 0, "原生探针进程失败")
-            write_json(directory / "display-after.json", check_display(tools))
+            write_json(directory / "display-after.json", check_display(tools, require_idle=require_idle))
             write_json(directory / "exit.json", {"pid": pid, "exit_code": process.returncode,
                        "binary_sha256": sha256(app), "smoke": smoke, "app_rss": app_rss})
             if trace is not None:
@@ -110,7 +112,7 @@ def launch_probe(app, env, directory, launch, tools, smoke, *, until=None):
             _kill_process_group(trace)
 
 
-def collect(fixture, data, kind, directory, tools, build_path, build, smoke, *, until=None, resources=None, resource_events=False):
+def collect(fixture, data, kind, directory, tools, build_path, build, smoke, *, until=None, resources=None, resource_events=False, core_smoke=False):
     directory.mkdir()
     (directory / "memory").mkdir()
     (directory / "fixture.md").write_bytes(fixture)
@@ -129,6 +131,9 @@ def collect(fixture, data, kind, directory, tools, build_path, build, smoke, *, 
     launch = {"temperature": kind, "run_id": run_id, "binary_sha256": digest,
               "spec_sha256": sha256(spec_path), "fixture_sha256": data["fixture_sha256"],
               "build_sha256": sha256(build_path)}
+    if core_smoke:
+        require(smoke, "仅核心行为冒烟可跳过空闲检查")
+        launch["core_smoke"] = True
     if "prior_sha256" in data:
         from sample_m1_performance import fixed_utf8
         prior = directory / "prior.md"

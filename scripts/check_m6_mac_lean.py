@@ -26,25 +26,26 @@ ARCHIVE = {
 
 
 def guards(base, name):
+    limit = m.load_limit(base)
     result = {}
     for line in evidence_file(base, name + "-admission.jsonl").read_text().splitlines():
         g = json.loads(line)
         key = g["label"] if name == "life" else (g["part"], g["index"])
         require(key not in result and g["every_load"] and g["admission_ns"] > 0 and
-                0 <= g["clock_guard_ns"] < 100_000 and g["load"] < 5 and
+                0 <= g["clock_guard_ns"] < 100_000 and g["load"] < limit and
                 60 <= g["idle_seconds"] < 1e9, "准入重复或未通过")
-        if name == "life" or g["waited"] or g["index"] % 3 == 0:
+        if limit == 8 or name == "life" or g["waited"] or g["index"] % 3 == 0:
             require(g["cpu_idle_percent"] >= 70, "CPU 准入不符")
         result[key] = g
     return result
 
 
-def witness(directory, group, guard, digest):
+def witness(directory, group, guard, digest, build=m.FULL_BUILD):
     app = json_object(evidence_file(directory, "launch.json"))
     start = app["spawn_epoch_ns"]
     with evidence_file(directory, "presentation.tsv").open() as stream:
         end = max(int(row["utc_ns"]) for row in csv.DictReader(stream, delimiter="\t"))
-    require(app["build_sha256"] == m.FULL_BUILD and guard["clock_ns"] < start < end,
+    require(app["build_sha256"] == build and guard["clock_ns"] < start < end,
             "构建或执行时间不符")
     return dict(group=group, spawn=start, end=end, identity=digest, run=app["run_id"])
 
@@ -63,7 +64,11 @@ def native_ready(base):
         require(subprocess.check_output(cmd, text=True, timeout=10).strip() == host[key],
                 "设备或采集工具变化：" + key)
     require("AC Power" in power and mode["displays"] == host["display"]["displays"]
-            and mode["idle_seconds"] >= 300 and os.getloadavg()[0] < 5, "电源、原双屏或空闲未满足")
+            and mode["idle_seconds"] >= 300 and os.getloadavg()[0] < m.load_limit(base), "电源、原双屏或空闲未满足")
+
+
+def identity(base):
+    return (m.LEAN_BUILD, 29) if (base / "candidate-v29").exists() else (m.FULL_BUILD, 28)
 
 
 def collect(base):
@@ -72,7 +77,7 @@ def collect(base):
             and not any(base.glob("*-admission.jsonl")), "采集需要独立空目录，不得重测或混用")
     bp, build, *_ = m.batch(base, "controls28")
     require(m.current_build(bp) == build, "候选源码变化")
-    headless(base, m.FULL_BUILD, 28)
+    headless(base, *identity(base))
     cells = Counter("/".join(job[:-1]) for family in LEAN for job in m.batch(base, family)[-1])
     require(cells == plan()["cells"], "拒绝启动错误的开发计划")
     native_ready(base)
@@ -119,7 +124,9 @@ def read_family(base, key, archive, admissions, chain):
         require(guard["job"] == list(job), "准入和任务不符")
         row = m.measure(base, source, args, d, job)
         digest = row["trace_digest" if actual == "edit28" else "trace"]
-        proof = witness(d, "/".join(job[:-1]), guard, digest)
+        proof = witness(d, "/".join(job[:-1]), guard, digest, identity(base)[0])
+        if identity(base)[1] == 29:
+            proof["metal"] = row["environment"]["metal"] if actual == "edit28" else row["env"][3]
         if archive and key in LEAN:
             if actual == "asset28":
                 require(saved["rows"][index] == row, "资源记录偏离原检查点")
@@ -150,22 +157,26 @@ def audit_chain(chain):
 
 def replay(base):
     archive = (base / "verify-asset28-01").exists()
+    build, version = identity(base)
     if archive:
+        require(version == 28, "禁止混用归档与 27.3 新采样")
         require(all(sha256(evidence_file(base, k)) == v for k, v in ARCHIVE.items()), "不是锁定的 280 检查点")
-    raw = headless(base, m.FULL_BUILD, 28)
+    raw = headless(base, *identity(base))
     lives = lifecycle(base, unlaunched=UNLAUNCHED if archive else {})
     lg, ag = guards(base, "life"), guards(base, "batch")
     if not archive:
         require(len(lg) == 12 and len(ag) == NATIVE_LIMIT - 12, "启动数超过上限或有缺项")
-    chain = [witness(base / label / "cold", "lifecycle", lg[label], digest) for label, digest in lives.items()]
+    chain = [witness(base / label / "cold", "lifecycle", lg[label], digest, build) for label, digest in lives.items()]
     read_family(base, "controls28", archive, ag, chain)
     groups = {name: read_family(base, key, archive, ag, chain) for key, name in LEAN.items()}
+    if version == 29:
+        require(len({w["metal"] for w in chain if "metal" in w}) == 1, "跨进程 Metal 显示不符")
     budget = evidence_file(base, "m6_m5_local_budget.json")
     require(sha256(budget) == m.BUDGET, "预算变化")
     heights = [w["height"] for w in chain if "height" in w]
     require(len(heights) == 40, "短列表首帧检查不完整")
-    return dict(short_list_first_heights=dict(Counter(heights)), profile="mac-v28-lean", source="archive-280" if archive else "fresh-lean",
-                build=m.FULL_BUILD, budget=m.BUDGET, release_accepted=False,
+    return dict(short_list_first_heights=dict(Counter(heights)), profile="mac-v29-lean-2731" if m.load_limit(base) == 8 else f"mac-v{version}-lean", source="archive-280" if archive else "fresh-lean",
+                build=build, budget=m.BUDGET, release_accepted=False,
                 headless=raw, lifecycle=len(lives), **audit_chain(chain),
                 **evaluate(json_object(budget)["rules"], groups))
 
@@ -183,6 +194,14 @@ def main(argv=None):
     try:
         base = require_validation_path(cmd.base)
         if cmd.native_lean:
+            from preflight_m6_mac import assess, host
+            check = assess(host())
+            if check["mismatches"]:
+                print(json.dumps(check, ensure_ascii=False, indent=2))
+                return 1
+            require(bool(check["lean_extension"]) == (identity(base)[1] == 29), "系统与精简候选不匹配")
+            require((check["observed"]["system"] == "26C91") == (m.load_limit(base) == 8),
+                    "系统与本机准入规则不匹配")
             collect(base)
         result = replay(base)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as exc:

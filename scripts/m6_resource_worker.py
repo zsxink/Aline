@@ -61,6 +61,10 @@ def run(base, output, *, version=19):
         check_build(bp.parent, build, {})
         require(build["commit"] == COMMIT and build["binary"] == {"path": "aline", "sha256": BINARY},
                 "非 3.1 的登记候选")
+    check_worker(bp, build, output)
+
+
+def check_worker(bp, build, output):
     output.mkdir()
     binary = evidence_file(bp.parent, "aline")
     def check(*args):

@@ -42,7 +42,8 @@ def lifecycle(base, native=False, *, unlaunched=UNLAUNCHED):
                 root = base / label
                 d = root / "cold"
                 args = argparse.Namespace(base=base, sample=sample, phase=phase, name=label,
-                                          capture_original=capture, version=28, native_idle=False)
+                                          capture_original=capture, version=29 if host["build"] == m.LEAN_BUILD else 28,
+                                          native_idle=False)
                 require(not root.is_symlink() and not d.is_symlink(), "生命周期目录不得为链接")
                 if native and not root.exists():
                     guard = m.wait_ready(base, host["display"]["displays"], deadline, True, every_load=True)

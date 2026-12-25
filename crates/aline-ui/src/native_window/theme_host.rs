@@ -1,5 +1,7 @@
 //! 原生窗口的主题扫描任务和唯一注册表。
 
+mod cards;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::ErrorKind,
@@ -51,6 +53,7 @@ pub(super) struct ThemeHost {
     lost_content: Option<String>,
     lost_code: Option<String>,
     persist_reselections: bool,
+    cards: cards::CardPreviews,
     preview_task: Option<Task<()>>,
     preview_cancel: Option<Cancellation>,
     preview_request: Option<PreviewRequest>,
@@ -123,6 +126,7 @@ impl ThemeHost {
             lost_content: None,
             lost_code: None,
             persist_reselections: false,
+            cards: cards::CardPreviews::default(),
             preview_task: None,
             preview_cancel: None,
             preview_request: None,

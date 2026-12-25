@@ -151,7 +151,8 @@ def observe_short(d, tools, fast):
 
 def run(args):
     base = require_validation_path(args.base)
-    if args.version in (21, 24, 27, 28):
+    modern = args.version in (21, 24, 27, 28, 29)
+    if modern:
         from m6_resource_candidate import candidate, inputs
         bp, build = candidate(base, args.version)
         raw, assets = inputs(base / "fixtures", args.sample)
@@ -164,7 +165,7 @@ def run(args):
     require(re.fullmatch("[a-z0-9-]{1,64}", args.name), "无效运行名")
     d = require_validation_path(base / args.name / "cold")
     profile, other = prepared(raw, args.sample, args.phase, args.capture_original)
-    if args.version == 28:
+    if args.version in (28, 29):
         profile["lifecycle_close_frame"] = True
     if args.native_idle:
         d.parent.mkdir()
@@ -173,17 +174,17 @@ def run(args):
             for tool, source in (("state", "m1_display_state"), ("mode", "m6_display_mode"), ("rss", "m6_process_rss")):
                 subprocess.run(["swiftc", "-O", ROOT / "scripts" / (source + ".swift"), "-o", tools / tool],
                                check=True, timeout=45)
-            if args.version in (21, 24, 27, 28):
+            if modern:
                 # 对新编译的观察器做无 PID 的参数自检，移出首次启动成本。
                 ready = subprocess.run([tools / "rss"], capture_output=True, timeout=5)
                 require(ready.returncode == 1 and "需要 Aline PID" in ready.stderr.decode(),
                         "采样器参数检查不符")
-            observer = pool.submit(observe_short if args.version in (21, 24, 27, 28) else observe, d, tools, True)
-            collect(raw, profile, "cold", d, tools, bp, build, True, resources=assets, resource_events=args.version in (21, 24, 27, 28))
+            observer = pool.submit(observe_short if modern else observe, d, tools, True)
+            collect(raw, profile, "cold", d, tools, bp, build, True, resources=assets, resource_events=modern)
             observer.result()
     result = check(d, profile, raw, other, assets, args.phase, args.capture_original, build["binary"]["sha256"])
     result.update(id=args.name, sample=args.sample, phase=args.phase)
-    if args.version in (21, 24, 27, 28):
+    if modern:
         audit(d, result, args.capture_original, args.native_idle)
     if args.native_idle:
         write_json(d / "lifecycle.json", result)

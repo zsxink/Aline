@@ -63,10 +63,14 @@ def main():
         check_build(bp.parent, build, {})
         require(build["commit"] == COMMIT and build["binary"] == {"path": "aline", "sha256": BINARY},
                 "非 3.1 的登记候选")
+    print(check_contract(base / "fixtures", output, build))
+
+
+def check_contract(fixtures, output, build):
     output.mkdir()
     samples = output / "samples"
     samples.mkdir()
-    prepare(base / "fixtures", samples)
+    prepare(fixtures, samples)
     hashes = {f.name: sha256(f) for f in samples.iterdir()}
     write_json(output / "inputs.json", hashes)
     program, receipt = compile_engine(output, build, resource=True)
@@ -76,7 +80,7 @@ def main():
     write_text(output / "stderr.log", result.stderr)
     require(result.returncode == 0 and {f.name: sha256(f) for f in samples.iterdir()} == hashes,
             "资源或拒绝契约未通过，读取原始 stdout/stderr")
-    print(result.stdout)
+    return result.stdout
 
 
 if __name__ == "__main__":

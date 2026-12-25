@@ -41,7 +41,7 @@
         },
         "license": "Apache-2.0",
         "group": "gpui-macos-backend",
-        "basis": "2026-12-03 用户批准 M4 字体替换登记：crates.io 发布包 gpui-pre-apple@0.3.9（registry checksum b52f58893fe1a0836464428dfad2b5eaf42c9c303a9638f4c2aced5a69072a15）整包转为 vendor 本地来源；src/text_system.rs 相对发布包新增 replace_memory_fonts（先建新 MemSource、成功后才换入，字体表只追加），src/metal_renderer.rs 依 openspec/changes/m6-macos-drawable-presentation 增加诊断帧标签（仅显式取证时生效）；不新增依赖、不含 unsafe。"
+        "basis": "2026-12-03 用户批准 M4 字体替换登记：crates.io 发布包 gpui-pre-apple@0.3.9（registry checksum b52f58893fe1a0836464428dfad2b5eaf42c9c303a9638f4c2aced5a69072a15）整包转为 vendor 本地来源；src/text_system.rs 相对发布包新增 replace_memory_fonts（先建新 MemSource、成功后才换入，字体表只追加），src/metal_renderer.rs 依 openspec/changes/archive/2026-12-25-m6-macos-drawable-presentation 增加诊断帧标签（仅显式取证时生效）；不新增依赖、不含 unsafe。"
       },
       {
         "package": "gpui-pre@0.3.9",
@@ -63,7 +63,7 @@
         },
         "license": "Apache-2.0",
         "group": "gpui",
-        "basis": "2026-11-12 用户裁决：按完整生产准入链落地。发布包 .crate 的 sha256 与 registry checksum 34f61c1cfd36fc9c436af09308c963822ae27a45a84feb21a77ba5c9e051f1c0 一致；改动为已复审的 8 文件身份（相对发布包：改 5、增 1、未变 2），不新增依赖、不含 unsafe、不含平台诊断钩子。 2026-12-03 用户批准 M4 字体替换登记：新增 src/platform.rs 改动并更新 src/text_system.rs，现为 9 文件身份（相对发布包：改 6、增 1、未变 2）。2026-12-12 依 openspec/changes/m6-macos-drawable-presentation 登记 src/scene.rs 与 src/window.rs 诊断帧身份交接，现为 11 文件身份（相对发布包：改 8、增 1、未变 2），仍不新增依赖、不含 unsafe。"
+        "basis": "2026-11-12 用户裁决：按完整生产准入链落地。发布包 .crate 的 sha256 与 registry checksum 34f61c1cfd36fc9c436af09308c963822ae27a45a84feb21a77ba5c9e051f1c0 一致；改动为已复审的 8 文件身份（相对发布包：改 5、增 1、未变 2），不新增依赖、不含 unsafe、不含平台诊断钩子。 2026-12-03 用户批准 M4 字体替换登记：新增 src/platform.rs 改动并更新 src/text_system.rs，现为 9 文件身份（相对发布包：改 6、增 1、未变 2）。2026-12-12 依 openspec/changes/archive/2026-12-25-m6-macos-drawable-presentation 登记 src/scene.rs 与 src/window.rs 诊断帧身份交接，现为 11 文件身份（相对发布包：改 8、增 1、未变 2），仍不新增依赖、不含 unsafe。"
       }
     ],
     "conclusion": "只准入宽松许可证；SPDX 表达式在允许集合下可满足即视为满足准入策略（OR 选允许分支，AND 全部需允许）。LGPL/GPL/AGPL/MPL 不作为允许原子；r-efi 等以 OR 列出 LGPL 时按 MIT/Apache-2.0 分支选择，不选 LGPL。2026-11-02 用户精确批准 cbindgen@0.28.0、option-ext@0.2.0 与 dwrote@0.11.5 的 MPL-2.0 metadata 闭包例外，以及 libloading@0.8.9 的 ISC 互斥条件 metadata-only 路径例外；不扩展全局 MPL 或 ISC 允许集合。",

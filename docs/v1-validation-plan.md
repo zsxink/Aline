@@ -110,6 +110,17 @@
 
 ## V-01 · 三平台兼容与发布矩阵
 
+**2026-12-25 · M6 本机开发预览。** macOS 27.3.1（26C91）arm64 生成 `target/Aline-0.1.0-arm64-preview.dmg`。只读挂载核对本地临时签名、程序字节、包标识与版本、图标、Markdown Editor / Alternate 声明、Applications 链接和 Finder 布局记录（含背景别名）。错误清单与已占用目标的拒绝测试 2/2 通过。未实际拖装、注册或改默认程序，未做 Finder 目视验收、开发者签名、公证和正式安装验证。当前系统提示 hdiutil 命令已弃用，本次仍可用。发行格式待定。
+
+复跑时在仓库根目录执行下列命令。两个 Python 包仅用于在隔离环境中写入和核对 Finder 元数据。目标已存在时用 `--out <新路径.dmg>` 指定空闲路径。
+
+```sh
+cargo build --release -p aline --locked --offline
+python3 -m venv target/dmg-tools
+target/dmg-tools/bin/python -m pip install ds-store==1.3.1 mac-alias==2.2.2
+target/dmg-tools/bin/python scripts/package_macos_dmg.py
+```
+
 2026-10-31 M0 组 9 分项：当前 macOS arm64 的正式 workspace 统一门禁为 19/19 exit 0、312 passed，见[9.1 原始记录（历史）](https://github.com/zsxink/Aline/blob/59d601242775db5e08f53d03a5d2b5c46154eaf0/docs/validation/m0-engine-foundation/group-9/step-9.1/report.md)。它只覆盖无窗口工程与纯状态基础；`--all-targets` 和目标依赖图解析不代表其他 OS/架构构建。**2026-11-11 现状更正：** M1 原生 macOS 冒烟已执行（真实单窗显示/退出、文件打开/取消/关闭、14 项主窗窗口矩阵，见 V-09 段），后续 Windows/Linux、Intel Mac/低系统版本与安装/真实输入仍未执行，**V-01 仍未整项通过**；完整交接见[E6（历史）](https://github.com/zsxink/Aline/blob/59d601242775db5e08f53d03a5d2b5c46154eaf0/docs/validation/m0-engine-foundation/group-9/step-9.5/report.md)。
 
 2026-11-03 增补：已在 `aline-ui` 源码中装配锁定 GPUI macOS 后端与单个初始空状态窗口，但 `cargo check -p aline --locked --offline`、workspace Clippy 和 workspace test 均在 `gpui-pre-apple` 的 Metal shader build 失败，错误为 `xcrun` 找不到 `metal`。这只证明宿主实现待平台编译，不是原生应用构建或窗口冒烟；macOS 真机打开/关闭及失败退出码仍待实际取证。
@@ -300,6 +311,8 @@ Mermaid 护眼模式使用亮色映射；固定主题不跟随应用，主题是
 
 ## V-04 · 主题包与原生字体能力
 
+**2026-12-25 · M6 导入主题卡片。** 已导入主题按注册表代次、当前模式与主题 ID 串行读取，保留最多 512 张 192 × 108 以内的缩略图。大图槽独立，失败本轮不重试，换模式、刷新或关闭拒收迟到结果。macOS arm64 定向测试 `cargo test -p aline-ui --lib native_window::theme_host::cards` 对应的 3 项通过，覆盖多卡片隔离、失败、取消、过期和缓存边界。未新增窗口样本。
+
 先验证锁定环境的动态静态字体加载、中文回退、主题切换后缓存/布局刷新，以及三平台背景透明度。透明背景不支持可回退到同色不透明；字体无法激活不能静默忽略，须解决能力阻塞或记录新的产品决定。
 
 产物：对照[主题包规范](./theme-package-spec.md)制作有效与恶意/损坏包样本，验证正式 schema 1、原型 schema 2/3 拒绝、封闭字段及唯一色源、GitHub 同职责同模式 → common → modes 深合并（数组替换、null 拒绝）、静态 PNG 预览、字体角色回退、ZIP 路径校验及授权。验证字体/透明能力与缓存刷新。验证包体/解压/字体限额，但限额数值须由实验确定，不得在本计划中臆造。验证同 ID 冲突拒绝、无应用内覆盖升级/删除、手工备份替换/删除并刷新、成功安装不自动应用、活动主题失效保留选择身份并回退说明、修复/重装/刷新/重启后显式重选、旧身份不得盖回失效期间新选择、固定代码模式保留及有效默认配色；受保护应用内 GitHub 根作为继承及最终安全回退，磁盘副本用户修改升级保留。主题导入失败不得破坏原主题。
@@ -393,6 +406,52 @@ Mermaid 护眼模式使用亮色映射；固定主题不跟随应用，主题是
 **2026-12-03 自带字体激活的可发布性判定与依赖门禁修复（任务 5.2/5.3，不增加 V/AC 通过结论）：** 按 `docs/theme-package-spec.md:125`（宿主须把逻辑引用绑定到隔离 face，通用角色名保留）、`:127`（不同包同家族名的隔离与引用能力须由 V-04 证明，不得用后注册覆盖前注册冒充按包选择）、:261`（注册失败保留原主题并返回明确失败）、`:265`（动态注册、失败副作用隔离、同名族隔离、中文回退、face 释放与缓存失效属 V-04 未整项通过，证明前不能发布自带字体导入）与 `:293-304`（安装顺序含「字体激活能力准备/可用性确认」，且目录原子发布与字体激活不是一项跨资源原子事务），本轮维持自带字体包在发布前明确失败，不发布该能力。宿主当前字体激活后端为本地 vendored 的 `replace_memory_fonts`（整组替换，失败保留原字体集），只有整组替换而没有按包绑定/撤回/验真的入口，故发布该能力需要后端改动与 V-04 取证，属待用户裁决事项。同轮修复两处出口门禁缺陷：M4 新增 `formula_settings.rs` 的 `0xFFFFFF` 字面量违反 ui-tokens 门禁，改为 `tokens::INK_ON_DARK`/`tokens::INK_ON_LIGHT`（数值不变）；依赖门禁自测因 M4 准入策略新增 `theme-path-unicode` 闭包分组而 16 条失败，最小夹具缺分组根补 `optional: true`，冻结 M0 图的历史反例改读与图同代的准入策略快照 `scripts/fixtures/engineering/live-graphs/admission-policy-baseline.json`（与 2026-11-12 工程策略同一处置）。修复后依赖门禁自测 117/117 通过、正式图门禁 exit 0；本条只记录门禁与判定，不改变 V-04/V-09 的未整项通过状态。
 
 ## V-05 · 性能设备、测量和发布门禁
+
+**2026-12-25 · 4.2 开发收尾与 4.3 本机审查。** 用户接受以六场景单次验证结束本机开发阶段。5 项完整通过，Mermaid 保留验证缺口。六个进程的原始收据与 v29 构建、夹具、操作和退出记录一致。按顺序回读 7、8、6、15、27、27 项操作。汇总保留 Mermaid 的 `passed=false`，整批 `measurement=false`、`release_accepted=false`。预算文件及输入副本指纹一致，187 条硬比较与 4 条观察规则未改，未产出预算达标结论。原始记录和临时工作树均在 Git 忽略范围。审查不新增窗口或样本。
+
+**Mermaid 缺口及关闭条件。** 本轮资源核对失败时旧版汇总仅保留错误信息。后续已修复汇总脚本，合成测试确认失败时保留已核验的 PID、操作数和应用帧数，未重跑或追改原始记录。进程身份见本轮证据根下的 `mermaid/cold/launch.json`（PID 22331），操作与资源阶段见同目录 `raw.tsv` 和 `resources.tsv`。正常图表可见，错误请求 2 已触发诊断并生成回退元素。现有帧无法证明该元素进入可见区域，也不足以判定产品未显示。正式复验时将错误块置于视口内或明确滚动到该块，核对同一请求、窗口、文档版本的 `visible-fallback` 与原生呈现，复查源码、磁盘及后续输入保全。不得用正常图表的可见帧代替。
+
+**发布边界。** [M6 开发记录](../openspec/changes/archive/2026-12-25-m6-v05-performance-release-gate/tasks.md)已归档。[V1 发布验证](../openspec/changes/v1-performance-release-verification/tasks.md) 3.3 保留其他设备原生证据，5.1 和 5.2 分别承接正式候选独立复验、逐平台发布审查。工程门禁主规格已同步发布测量、冻结与独立复验、资源压力保全要求。V-05、AC-16、M6 正式出口仍未通过。以下为历次记录。
+
+**2026-12-25 18:15 · 4.2 六场景开发验证。** 用户指定本轮只做六项，各运行一次，不等负载和键鼠空闲。macOS 27.3.1（26C91），v29 同一锁定 Release，6 个独立原生进程串行结束，无重试。5 项完整通过，1 项部分验证。全部通过原生操作、模式、版本、提交内存和未写盘夹具核对。仅检查应用帧和资源事件，不取 Metal 显示时延，不修改性能预算，不合并原精简档，不判正式发布。
+
+| 场景 | 本轮结果 |
+|---|---|
+| 128 KiB 日常编辑 | 通过。输入、跨块提交、查找、切换模式与撤销 |
+| 1 MiB 长文 | 通过。首尾滚动、编辑、过期结果丢弃与查找 |
+| 5 MiB 中文 | 通过。默认源码模式、原因提示、输入和滚动 |
+| 多图 | 通过。解码期间发生输入，旧任务丢弃，新版本有可见图片 |
+| 公式 | 通过。同文档正常渲染和错误回退均有可见帧 |
+| Mermaid | 部分验证。正常图表可见。请求 2 记录 render-failed、diagnose 和第 21、22 帧 fallback，缺 visible-fallback，无法确认回退内容在视口内 |
+
+本轮证据在 `logs/validation/m6-v05-performance-release-gate/task-4.2-core-six/` 的 `summary.json` 与 `mermaid/cold/resources.tsv`。使用 `python3 scripts/m6_core_smoke.py --base <同级的 task-4.2-core-six-input> --output-dir <新证据目录>`，实际输入复制自隔离工作树的 27.3.1 批次，仅复用候选、工具、预算、固定夹具及清单。拒绝覆盖已存在的输出目录。正式 4.2 保持未完成。
+
+**2026-12-25 18:10 · 4.2 单次开发诊断，完成 2/115。** 当前 Mac 已升级到 macOS 27.3.1（26C91），外屏编号从 2 变为 3，几何、缩放和刷新率不变。沿用 v29，独立快照 SHA-256 `1c0d1f81b8b12c0f1ff32c96b51db45208473387fac65e4aada79c5cd1e965eb`。按用户要求仅放宽本批启动负载，1 分钟负载 <8，每次启动均要求 CPU 空闲率 ≥70%。冻结的 191 项规则不变。首次键鼠空闲满 300 秒后启动一次，多图压力下切换文档的直接与快照对照均通过并回读。第三项（多图关闭直接对照）启动前负载 2.13、CPU 空闲率 88.4%，时钟校准跨度 163792 ns 未满足 <100000 ns，随即停止。另 113 项未启动，未补跑。没有性能样本，不能判定性能预算、完整 4.2 或发布达标。
+
+本地隔离工作树 `tmp/m6-273-source/` 内见 `logs/validation/m6-v05-performance-release-gate/task-4.2-2731/` 的 `one-run.log`、`life-admission.jsonl` 和两份 `life-*/cold/lifecycle.json`。沿用下文驱动入口及独立证据目录，已运行的根不得重复采集。
+
+**2026-12-25 · 4.2 本机精简档已接入 27.3，等待空闲桌面。** 用户批准当前 M5 在 macOS 27.3（26C62）沿用 `mac-m5-draft-1`。原预算文件 SHA-256 仍为 `e13dd2046bad26fb977b750ac291c048a86586ef318a0ecb21b05b9ed5013bba`。仅扩展本机精简验证。单独登记 v29（下述 617dd405 Release，构建收据 SHA-256 `191565ef02ce42d0a60a86bb9cdd9b0dd27c6a1c36626a48a2f49a14a44ead1f`，双屏快照 SHA-256 `4d9db1727ab77eef4f10b30b24dd6bbe1c8bf4e2410f1d0e85f93078bf354aeb`）。预检无差异，独立干净工作树的源码与收据匹配，复用前日同构建 17 项编辑、15 项 IPC 和资源契约。已核对 12 项生命周期、6 项错误和边界、54 项资源、43 项编辑的精简计划。脚本回归 `python3 -m unittest discover -s scripts -p 'test_m6*.py'` 27/27。
+
+本轮首次开窗前最多等 6 分钟。间隔约 15 秒读取 6 次，75.36 秒时剩余时间不足以满足连续空闲 300 秒的条件，停止等待。空闲 0.55～2.23 秒，1 分钟负载 11.48～20.59（要求 <5）。实窗 **0/115**，无拒收样本，无新性能数据，不判超标或达标。下述 12 月 24 日的系统适用性问题已解决。3.3、完整 4.2、正式 4.3 仍未完成。
+
+本地隔离工作树 `tmp/m6-273-source/` 的证据根为 `logs/validation/m6-v05-performance-release-gate/task-4.2-273/`，保留 `approved-host.json`、`startup-readiness.json`、候选和无窗口收据。新脚本置于证据根的 `driver/`，原工作树保持 617dd405。准备好的根可在空闲时显式启动一次，已有启动记录后禁止补跑。以下命令在该工作树执行，去掉 `--native-lean` 仅供完整批次回放。
+
+```sh
+R=logs/validation/m6-v05-performance-release-gate/task-4.2-273
+PYTHONPATH=scripts python3 -c 'import sys,collect_m1_readonly; sys.path.insert(0,sys.argv.pop(1)); import check_m6_mac_lean as lean; sys.exit(lean.main())' "$R/driver" --base "$R" --native-lean
+```
+
+**2026-12-24 · 4.2 本机预检，原生复验阻塞。** Apple M5、32 GiB、arm64、简中、主屏 1512×982 点、2×、120 Hz，xctrace 27.2。当前 macOS 27.3（26C62）与冻结预算 `mac-m5-draft-1` 的 26B131 不同。预检报告 `blocked`（退出 1，差异项 `system`）。未调整预算，未启动实窗，未采集时延或内存。须先确认新系统上的预算适用性并独立登记原生候选。3.3 本轮按范围跳过，正式 4.2、4.3、V-05 和 AC-16 保持未通过。
+
+本次以干净源码 `617dd405` 构建并在忽略目录加载本轮检查脚本。Release 二进制 SHA-256 为 `118a0993fff7e21eee8d1c61714c90a3deec62cf5df8e9d75420f6ffb55e96ed`。从头生成 40 个样本、19 个场景，编辑计划与原矩阵指纹相同。无窗口编辑 17/17、worker 协议 15/15 通过。图片像素、源文件大小、帧数和解码上限，以及公式、图表、图片的过期结果拒绝和补丁、磁盘保全符合既有契约。证据根为 `logs/validation/m6-v05-performance-release-gate/task-4.2-local-20261224-221624/`，见 `current/build-identity.json`、`checks/preflight.json` 和 `checks/contract/stdout.log`。旧 v28 数据仍已清理。
+
+仅查环境运行 `python3 scripts/preflight_m6_mac.py`。重新核对新构建时，在包含本轮脚本的干净工作树中使用新的证据目录执行以下命令。预检即使返回环境不符也会保留成功的无窗口结果。原生轻量档仍要求独立的 v28 资产，不能直接使用该输出。
+
+```sh
+F=$(mktemp -d logs/validation/m6-local.XXXXXX)
+python3 scripts/build_m6_release.py --output-dir "$F/current" &&
+python3 scripts/preflight_m6_mac.py --build "$F/current/build-identity.json" --output-dir "$F/checks"
+```
 
 **本机开发默认档 `mac-v28-lean`（2026-12-14）。** 按用户要求停止自动全量续跑。开发档把 526 个独立窗口进程缩到 **115 个（少 411，减 78.14%）**。其中直接保留原 366 个编辑进程中的 43 个、160 个资源进程中的 54 个，另把原分母外的 18 个行为对照也算进 115。裁掉的是重复轮次，未把同一进程内的预热、操作、帧、子进程拆作多个独立试次。保留各格最早的有效序号（按原交错顺序），不按耗时挑选。原全量仅用于手动基线或发布，不再默认开窗或追加先导，拒收即停。
 
@@ -1139,6 +1198,8 @@ M0 编码基础证据（2026-10-31）：行尾边界金样已固定 CR-X-LF 删�
 **2026-12-05 M5 6.6 生产图片资源分项（AC-10 当前环境、V-08 仍未整项通过）。** macOS 27.2.1（26B131）arm64、简体中文、2×、960×672 点窗口，以隔离 HOME 运行 `python3 scripts/drive_m5_image_resources.py`，17 项断言通过。后台 B 与未命名 A 经系统剪贴板分别插入一张和两张 PNG，资产逐字节匹配独立夹具。A 的两条临时引用生成完整恢复代，实窗收起编辑块后显示两图。取消首次保存位置选择保留材料。占用全部 Markdown staging 候选时，两图正常复制，但文档未发布，已有 staging、临时图、恢复内容及 B 均保全。解除阻断后重试首存成功，引用更新为 `./assets/`。另存为时占用排序靠后的目标图，复制失败只撤回本次生成的资产，原文、原图和占用文件不受影响。解除占用后跨目录另存得到物理独立的资产。经文件树重命名后，原生标题与活动标签同新路径，磁盘文件身份与字节保留。撤销引用改写重新显示两张临时图，并写出关联新路径、含原图字节的新恢复代。重做后恢复相对引用，关闭 B 后 A 的历史图片、双方文档和资源均可读。证据 `logs/validation/m5-application-shell/run-2_6aoir8/`。早期实窗发现移动后标题仍保留旧名，已修复活动文档和活动图片的标题同步。活动图片旁证核对了重命名后的原生标题、标签路径、文件身份及字节，2 项通过，见 `logs/validation/m5-application-shell/run-jcekb1t4/`。文档层 315 项通过、2 项忽略，路径更新 3 项通过。未测其他平台、缩放、卷及断电故障，本次结论限定为 AC-10 的 M5 样例。
 
 ## V-09 · 视觉尺寸、默认值与平台状态
+
+**2026-12-25 · M6 外观设置。** 排版覆盖控件已移到主题配置之前，已导入主题的预览按钮保留固定高度，无需先打开大图。状态测试见 V-04，本轮未在原生窗口复核排版、图像和键盘焦点。
 
 **2026-12-06 M5 8.2 中文实窗键盘分项（V-09 仍未整项通过）。** macOS 27.2.1（26B131）arm64，原生截图实测 2×，常用窗口 960×672 点、窄窗口 420×580 点。隔离 HOME 执行 `python3 scripts/drive_m5_keyboard.py`，13 项断言全部通过。四标签在窄窗两向回绕时揭示首项及长名末项，且右侧新建及列表按钮仍在窗内。文件树由 Shift-Tab 定位树头，Enter 收起目录。Shift-F10、方向键和 Enter 从树菜单进入“移动到…”，Escape 取消不改源文件或目标目录，回到原树行后可直接重新打开菜单。原生文件菜单名称、顺序与门控另见 M5 3.5 的 `logs/validation/m5-application-shell/run-wrxic0dm/`，键盘移动成功与磁盘结果见 M5 6.4 的 `logs/validation/m5-application-shell/run-ru5ioi6e/`。
 

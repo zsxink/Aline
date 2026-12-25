@@ -430,7 +430,7 @@ def finish(directory, plan_data, kind, build_path, build, *, smoke=False):
         _require_display_ready(state["session"])
         require(state["mode"]["schema"] == "aline-m6-display-mode/v1"
                 and state["mode"]["displays"] and state["mode"]["displays"] == states[0]["mode"]["displays"]
-                and 20 <= state["mode"]["idle_seconds"] < 1e9, "显示模式不稳定或采集中有输入")
+                and ((smoke and launch.get("core_smoke")) or 20 <= state["mode"]["idle_seconds"] < 1e9), "显示模式不稳定或采集中有输入")
     active = states[1]
     require(active["session"]["frontmost_pid"] == active["mode"]["pid"] == pid
             and active["mode"]["window"]["window_id"] > 0

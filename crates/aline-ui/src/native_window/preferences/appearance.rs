@@ -128,7 +128,7 @@ impl AppearanceControls {
 }
 
 impl NativeDocumentWindow {
-    pub(super) fn resolved_theme_mode(&self) -> ThemeMode {
+    pub(in crate::native_window) fn resolved_theme_mode(&self) -> ThemeMode {
         match self.content_plugins.app_mode {
             AppearanceMode::FollowSystem | AppearanceMode::Light => ThemeMode::Light,
             AppearanceMode::Dark => ThemeMode::Dark,
@@ -223,6 +223,7 @@ impl NativeDocumentWindow {
                     .child(label(translator, "settings.appearance")),
             )
             .child(div().mt_2().child(self.render_mode_options(cx)))
+            .child(self.render_typography_overrides(cx))
             .child(div().mt_3().child(label(translator, "theme.menu")))
             .child(
                 div()
@@ -303,11 +304,11 @@ impl NativeDocumentWindow {
                         let selected = installed == Some(id.as_str());
                         let image = self
                             .themes
-                            .installed_preview(&id, mode)
+                            .installed_card(&id, mode)
                             .cloned()
                             .map(ImageSource::Render);
                         div()
-                            .id(SharedString::from(id.clone()))
+                            .id(SharedString::from(format!("installed-theme-{id}")))
                             .flex()
                             .flex_col()
                             .w(px(194.))
@@ -352,10 +353,11 @@ impl NativeDocumentWindow {
                                     |button, focus| button.track_focus(focus),
                                 )
                                 .aria_label(theme_preview_label(translator, &title))
+                                .h(px(98.))
                                 .when_some(
                                     image,
                                     |button, image| {
-                                        button.h(px(98.)).p_0().child(
+                                        button.p_0().child(
                                             img(image).size_full().object_fit(ObjectFit::Contain),
                                         )
                                     },
@@ -374,7 +376,6 @@ impl NativeDocumentWindow {
             .child(self.render_theme_tools(cx))
             .children(self.theme_notice())
             .children(self.render_theme_diagnostics())
-            .child(self.render_typography_overrides(cx))
             .child(self.reset_button(Section::Appearance, cx))
             .into_any_element()
     }

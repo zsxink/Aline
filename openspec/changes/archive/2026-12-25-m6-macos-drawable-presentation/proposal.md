@@ -15,5 +15,5 @@ M6 的 V-05 采集已经核对窗口内容与系统事件。独立窗口流及�
 
 ## Impact
 
-- 影响锁定 `gpui-pre` 的场景帧交接、已 vendor 的 `gpui-pre-apple` Metal 绘制边界、`aline-ui` 的诊断采样与 `scripts/` 证据处理。以 [M6 design §2](../m6-v05-performance-release-gate/design.md)、[PRD §7.2](../../../docs/v1-prd.md#72-性能目标)、[架构规范 R-11](../../../docs/architecture-guide.md#11-性能规则与反面实证) 和 [工程执行规范](../../CODE_STANDARDS.md) 为准。
+- 影响锁定 `gpui-pre` 的场景帧交接、已 vendor 的 `gpui-pre-apple` Metal 绘制边界、`aline-ui` 的诊断采样与 `scripts/` 证据处理。以 [M6 design §2](../2026-12-25-m6-v05-performance-release-gate/design.md)、[PRD §7.2](../../../../docs/v1-prd.md#72-性能目标)、[架构规范 R-11](../../../../docs/architecture-guide.md#11-性能规则与反面实证) 和 [工程执行规范](../../../CODE_STANDARDS.md) 为准。
 - 本轮只验当前 macOS arm64、简体中文、2× 和单测试窗口。其他平台、性能基线及阈值复验保留在原 M6 矩阵。

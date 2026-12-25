@@ -60,6 +60,26 @@ def crate_version():
     return match.group(1)
 
 
+def validate_manifest(manifest):
+    """先固定包内路径和候选关联，避免从清单拼接任意目标。"""
+    expected = {
+        "CFBundleExecutable": "aline", "CFBundleIconFile": "aline.icns",
+        "CFBundleIdentifier": "com.aline.editor", "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": crate_version(),
+    }
+    if not isinstance(manifest, dict) or any(manifest.get(k) != v for k, v in expected.items()):
+        fail("应用身份、文件名或版本不符")
+    types = manifest.get("CFBundleDocumentTypes")
+    if not isinstance(types, list) or len(types) != 1 or not isinstance(types[0], dict):
+        fail("缺少唯一 Markdown 候选声明")
+    document = types[0]
+    if (document.get("CFBundleTypeRole") != "Editor"
+            or document.get("LSHandlerRank") != "Alternate"
+            or document.get("CFBundleTypeExtensions") != ["md", "markdown"]
+            or document.get("LSItemContentTypes") != ["net.daringfireball.markdown"]):
+        fail("Markdown 候选关联不符")
+
+
 def package(binary, manifest_path, icon, out):
     for path, label in (
         (binary, "二进制"),
@@ -68,21 +88,19 @@ def package(binary, manifest_path, icon, out):
     ):
         if not path.is_file():
             fail(f"缺少{label}：{path}")
-    if out.exists():
+    if out.exists() or out.is_symlink():
         fail(f"目标已存在，拒绝覆盖：{out}")
 
-    manifest = plistlib.loads(manifest_path.read_bytes())
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = plistlib.loads(manifest_bytes)
+    validate_manifest(manifest)
     executable = manifest.get("CFBundleExecutable")
     icon_name = manifest.get("CFBundleIconFile")
     bundle_id = manifest.get("CFBundleIdentifier")
     version = manifest.get("CFBundleShortVersionString")
-    if not executable or not icon_name or not bundle_id or not version:
-        fail("清单缺少 CFBundleExecutable/IconFile/Identifier/ShortVersionString")
     if icon.name != icon_name:
         fail(f"清单图标名 {icon_name!r} 与源文件 {icon.name!r} 不一致")
-    expected = crate_version()
-    if version != expected:
-        fail(f"清单版本 {version!r} 与应用 crate 版本 {expected!r} 不一致")
+    out.mkdir(parents=True)
 
     contents = out / "Contents"
     macos = contents / "MacOS"
@@ -92,7 +110,7 @@ def package(binary, manifest_path, icon, out):
     staged = macos / executable
     shutil.copyfile(binary, staged)
     staged.chmod(0o755)
-    shutil.copyfile(manifest_path, contents / "Info.plist")
+    (contents / "Info.plist").write_bytes(manifest_bytes)
     shutil.copyfile(icon, resources / icon_name)
     (contents / "PkgInfo").write_bytes(b"APPL????")
 

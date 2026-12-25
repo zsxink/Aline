@@ -99,13 +99,17 @@ def independent(base, assets, edits):
 
 def headless(base, build, version):
     from m6_resource_candidate import IDENTITIES
+    return check_headless(base, build, IDENTITIES[version])
+
+
+def check_headless(base, build, identity):
     engine = json_object(evidence_file(base, "engine/summary.json"))
     require(engine["build_sha256"] == build and len(engine["rows"]) == 17
             and all(row["exit_code"] == 0 for row in engine["rows"])
             and sha256(evidence_file(base, "engine/engine")) == engine["compiler"]["sha256"],
             "编辑行为或构建不符")
     worker = json_object(evidence_file(base, "worker/result.json"))
-    require(worker["checks"] == 15 and (worker["commit"], worker["sha256"]) == IDENTITIES[version],
+    require(worker["checks"] == 15 and (worker["commit"], worker["sha256"]) == identity,
             "IPC 对照异常")
     contract = json_object(evidence_file(base, "contract/compile.json"))
     require(sha256(evidence_file(base, "contract/engine")) == contract["sha256"], "资源对照程序变化")
