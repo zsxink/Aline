@@ -11,7 +11,7 @@ use aline_app_core::{ThemeFamily, theme::ThemeOrigin};
 use gpui::SvgRenderer;
 use rustix::{
     fd::OwnedFd,
-    fs::{AtFlags, Mode, OFlags, fstat, fsync, openat, renameat, statat, unlinkat},
+    fs::{AtFlags, Mode, OFlags, Stat, fstat, fsync, openat, renameat, statat, unlinkat},
     io::Errno,
 };
 
@@ -80,7 +80,7 @@ fn record_identity(
     directory: &OwnedFd,
     family: ThemeFamily,
 ) -> Result<(), ThemeInstallError> {
-    let identity = identity_text(directory)?;
+    let identity = identity_text(&fstat(directory).map_err(io_error)?);
     let temporary = stage_name()?;
     let fd = openat(
         parent,
@@ -114,7 +114,13 @@ fn identity_matches(
     directory: &OwnedFd,
     family: ThemeFamily,
 ) -> Result<bool, ThemeInstallError> {
-    let identity = identity_text(directory)?;
+    let identity = fstat(directory).map_err(io_error)?;
+    let parent_identity = fstat(parent).map_err(io_error)?;
+    // 设备号只在单次挂载内有效，用于确认候选仍是根目录同一卷的直接子项，不写入记录。
+    if identity.st_dev != parent_identity.st_dev {
+        return Ok(false);
+    }
+    let expected = identity_text(&identity);
     let fd = openat(
         parent,
         ledger_name(family).as_str(),
@@ -133,17 +139,80 @@ fn identity_matches(
         .take(128)
         .read_to_end(&mut observed)
         .map_err(|error| ThemeInstallError::Io(error.kind()))?;
-    Ok(observed == identity.as_bytes())
+    Ok(identity_record_matches(&observed, &expected))
 }
 
-fn identity_text(directory: &OwnedFd) -> Result<String, ThemeInstallError> {
-    let identity = fstat(directory).map_err(io_error)?;
-    Ok(format!(
-        "{}:{}:{}:{}",
-        identity.st_dev, identity.st_ino, identity.st_birthtime, identity.st_birthtime_nsec
-    ))
+/// 目录身份只保留跨重启稳定的 inode 与创建时间。
+///
+/// `st_dev` 是挂载期分配的易变值，写入持久记录后会让整个主题目录在重启后失去来源身份。
+fn identity_text(identity: &Stat) -> String {
+    format!(
+        "{}:{}:{}",
+        identity.st_ino, identity.st_birthtime, identity.st_birthtime_nsec
+    )
+}
+
+/// 比较记录与当前身份；兼容修复前写入的四段 `设备号:inode:创建秒:创建纳秒`。
+fn identity_record_matches(recorded: &[u8], expected: &str) -> bool {
+    let Ok(recorded) = std::str::from_utf8(recorded) else {
+        return false;
+    };
+    match (
+        stable_identity_fields(recorded),
+        stable_identity_fields(expected),
+    ) {
+        (Some(recorded), Some(expected)) => recorded == expected,
+        _ => false,
+    }
+}
+
+/// 取记录中跨重启稳定的三个字段；旧版记录首位设备号忽略。
+fn stable_identity_fields(text: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = text.split(':');
+    let first = parts.next()?;
+    let second = parts.next()?;
+    let third = parts.next()?;
+    let fourth = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    match fourth {
+        Some(birthtime_nsec) if first.parse::<i64>().is_ok() => {
+            Some((second, third, birthtime_nsec))
+        }
+        Some(_) => None,
+        None => Some((first, second, third)),
+    }
 }
 
 fn ledger_name(family: ThemeFamily) -> String {
     format!(".aline-builtin-{}", family.token())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_record_ignores_legacy_device_number() {
+        let current = "127550262:1796283713:510639697";
+        assert!(identity_record_matches(
+            b"16777234:127550262:1796283713:510639697",
+            current
+        ));
+        assert!(identity_record_matches(current.as_bytes(), current));
+        assert!(!identity_record_matches(
+            b"16777234:127550262:1796283714:510639697",
+            current
+        ));
+        assert!(!identity_record_matches(
+            b"16777234:127550263:1796283713:510639697",
+            current
+        ));
+        assert!(!identity_record_matches(
+            b"16777234:127550262:1796283713:510639697:extra",
+            current
+        ));
+        assert!(!identity_record_matches(b"not-an-identity", current));
+    }
 }

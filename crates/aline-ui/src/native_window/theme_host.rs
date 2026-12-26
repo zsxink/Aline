@@ -1022,6 +1022,52 @@ mod tests {
         Ok(())
     }
 
+    /// 设备号只在单次挂载内有效。模拟跨重启后，内置副本仍须识别为可信来源。
+    #[test]
+    fn builtin_copies_survive_device_number_change_across_restarts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let system_dir = TestDirectory::create()?;
+        let root = system_dir.0.join("Aline/themes");
+        prepare_install_root(&root).map_err(|error| format!("{error:?}"))?;
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let cancellation = Cancellation::new();
+        let scan = |intent| {
+            scan_themes(&root, intent, &renderer, &cancellation)
+                .map_err(|error| format!("{error:?}"))
+        };
+
+        let first = scan(ScanIntent::Startup)?;
+        assert_eq!(first.seeded.len(), theme_assets::FAMILIES.len());
+        for family in theme_assets::FAMILIES {
+            let ledger = root.join(format!(".aline-builtin-{}", family.token()));
+            let recorded = fs::read_to_string(&ledger)?;
+            // 统一改写成修复前的四段记录：首位是另一个挂载期设备号。
+            let stable = if recorded.split(':').count() == 3 {
+                recorded
+            } else {
+                recorded
+                    .split_once(':')
+                    .map(|(_, stable)| stable.to_owned())
+                    .ok_or("内置副本记录格式无效")?
+            };
+            fs::write(&ledger, format!("0:{stable}"))?;
+        }
+
+        let restarted = scan(ScanIntent::Manual)?;
+        for family in theme_assets::FAMILIES {
+            assert!(
+                matches!(
+                    restarted.entries.get(family.token()),
+                    Some(ThemeDirectoryStatus::Available(package))
+                        if package.manifest().origin() == ThemeOrigin::BuiltinCopy(family)
+                ),
+                "{} 在设备号变化后应仍为内置副本",
+                family.token()
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn startup_seeds_only_missing_builtin_copies_and_requires_reselection()
     -> Result<(), Box<dyn std::error::Error>> {
