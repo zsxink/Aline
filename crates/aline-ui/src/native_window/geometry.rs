@@ -109,6 +109,14 @@ pub(super) fn preview_viewport(width: f32, height: f32) -> (f32, f32) {
     )
 }
 
+/// 标签列表以文档列右侧为锚，窄窗时为两侧留出可点击的关闭区域。
+pub(super) const TAB_LIST_INSET: f32 = 8.0;
+
+pub(super) fn tab_list_metrics(area_width: f32) -> (f32, f32) {
+    let width = (area_width - 2.0 * TAB_LIST_INSET).clamp(0.0, 320.0);
+    (width, TOOLBAR_HEIGHT + TAB_BAR_HEIGHT + 2.0)
+}
+
 /// 模块内无头测试：单元测试与生产代码同源编译，无需 `#[path]` 引入。
 #[cfg(test)]
 mod tests {
@@ -197,5 +205,18 @@ mod tests {
 
         let (_, tiny) = preview_viewport(100.0, 10.0);
         assert_eq!(tiny, 1.0);
+    }
+
+    #[test]
+    fn sidebar_and_tab_list_preserve_the_right_column() {
+        for (window, sidebar) in [(1220., 0.), (1220., 250.), (680., 250.), (680., 400.)] {
+            let width = window - sidebar;
+            let (panel_width, top) = tab_list_metrics(width);
+            assert!(panel_width + 2. * TAB_LIST_INSET <= width);
+            assert_eq!(top, 82.);
+            assert_eq!(preview_viewport(width, 700.), (width, 592.));
+        }
+        assert_eq!(tab_list_metrics(430.).0, 320.);
+        assert_eq!(tab_list_metrics(280.).0, 264.);
     }
 }

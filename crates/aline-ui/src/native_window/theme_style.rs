@@ -179,6 +179,17 @@ impl NativeTheme {
             .unwrap_or(fallback)
     }
 
+    /// 五类文件树图标分别继承主题根的颜色和风格，不借用通用操作图标的配置。
+    pub(super) fn tree_icon_style(&self, key: &str) -> (u32, bool) {
+        let style = self.application();
+        let color = style
+            .and_then(|style| style.color(&["fileTree", key, "color"]))
+            .unwrap_or(tokens::SECONDARY);
+        let filled =
+            style.and_then(|style| style.text(&["fileTree", key, "style"])) == Some("filled");
+        (color, filled)
+    }
+
     /// 查找面板、插入对话框与其输入框使用的界面配色；缺项回退白天 token。
     pub(super) fn field_colors(&self) -> ChromeColors {
         let text = self.chrome("text", tokens::TEXT);

@@ -13,8 +13,8 @@ use aline_plugin::{
 };
 use aline_source::Cancellation;
 use gpui::{
-    AnyElement, BackgroundExecutor, Context, Menu, MenuItem, Role, SharedString, SvgRenderer, Task,
-    Window, div, prelude::*, rgb, rgba,
+    AnyElement, BackgroundExecutor, Context, Menu, MenuItem, SharedString, SvgRenderer, Task,
+    Window, div, prelude::*, rgb,
 };
 
 use super::{NativeDocumentWindow, tokens};
@@ -75,7 +75,6 @@ pub(super) struct SelectDocxCodeStyle(DocxCodeStyle);
 gpui::actions!(m4_export, [CancelExportWait, ExportPdf, ExportDocx]);
 
 pub(super) struct DocumentExport {
-    toolbar_open: bool,
     waiting: Option<(DocumentId, WaitHandle, ExportFormat)>,
     deferred: Option<(DocumentId, WaitHandle)>,
     completed_version: Option<WorkingVersion>,
@@ -93,7 +92,6 @@ pub(super) struct DocumentExport {
 impl Default for DocumentExport {
     fn default() -> Self {
         Self {
-            toolbar_open: false,
             waiting: None,
             deferred: None,
             completed_version: None,
@@ -144,7 +142,7 @@ impl DocumentExport {
             .filter(|token| self.preparing && !token.is_cancelled())
     }
 
-    fn can_cancel_wait(&self) -> bool {
+    pub(super) fn can_cancel_wait(&self) -> bool {
         self.waiting.is_some() || self.preparation_cancellation().is_some()
     }
 
@@ -448,84 +446,27 @@ impl NativeDocumentWindow {
             .into_any_element()
     }
 
-    // 窗口内的点击不切换编辑焦点，组合输入可继续在原输入客户端结算。
-    pub(super) fn render_export_controls(
-        &self,
-        document_open: bool,
+    pub(super) fn toolbar_export(
+        &mut self,
+        command: ToolbarExport,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if !document_open || self.plugins.check_capability(CapabilityId::EXPORT).is_err() {
-            return None;
-        }
-        let text = |key| {
-            self.copy
-                .translator
-                .t(key)
-                .map(SharedString::from)
-                .unwrap_or_default()
-        };
-        let row = div().flex().flex_wrap().items_center().gap_1();
-        if self.document_export.can_cancel_wait() {
-            return Some(
-                row.child(
-                    export_button("cancel-export-wait", text("export.cancel_wait")).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.cancel_export_wait(&CancelExportWait, window, cx);
-                        }),
-                    ),
-                )
-                .into_any_element(),
-            );
-        }
-        if self.document_export.busy() {
-            return None;
-        }
-        let mut row = row.child(
-            export_button("open-export-options", text("export.menu")).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.document_export.toolbar_open = !this.document_export.toolbar_open;
-                    cx.notify();
-                },
-            )),
-        );
-        if self.document_export.toolbar_open {
-            row = row.child(
-                export_button("toolbar-export-html-preferred", text("export.save_html")).on_click(
-                    cx.listener(|this, _, window, cx| {
-                        let options = this.document_export.preferred_html;
-                        this.export_html(&ExportHtml(options), window, cx);
-                    }),
-                ),
-            );
-            for (key, styled, copy_images) in HTML_CHOICES {
-                row = row.child(export_button(key, text(key)).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        this.export_html(
-                            &ExportHtml(HtmlOptions {
-                                styled,
-                                copy_images,
-                            }),
-                            window,
-                            cx,
-                        );
-                    },
-                )));
+    ) {
+        match command {
+            ToolbarExport::Pdf => self.export_pdf(&ExportPdf, window, cx),
+            ToolbarExport::Docx => self.export_docx(&ExportDocx, window, cx),
+            ToolbarExport::Html => {
+                self.export_html(&ExportHtml(self.document_export.preferred_html), window, cx)
             }
-            row = row
-                .child(
-                    export_button("toolbar-export-pdf", text("export.save_pdf")).on_click(
-                        cx.listener(|this, _, window, cx| this.export_pdf(&ExportPdf, window, cx)),
-                    ),
-                )
-                .child(
-                    export_button("toolbar-export-docx", text("export.save_docx")).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.export_docx(&ExportDocx, window, cx)
-                        }),
-                    ),
-                );
+            ToolbarExport::Choice(_, styled, copy_images) => self.export_html(
+                &ExportHtml(HtmlOptions {
+                    styled,
+                    copy_images,
+                }),
+                window,
+                cx,
+            ),
         }
-        Some(row.into_any_element())
     }
 
     pub(super) fn export_html(
@@ -646,7 +587,6 @@ impl NativeDocumentWindow {
             cx.notify();
             return;
         };
-        self.document_export.toolbar_open = false;
         self.document_export.detached_publication = None;
         if document.core().composition().is_some() {
             let id = document.core().document_id().clone();
@@ -754,7 +694,6 @@ impl NativeDocumentWindow {
     }
 
     pub(super) fn invalidate_document_export(&mut self) {
-        self.document_export.toolbar_open = false;
         self.document_export.completed_version = None;
         if let Some((id, handle, _)) = self.document_export.waiting.take()
             && let Some(document) = self
@@ -974,24 +913,30 @@ fn export_option_group(
         .into_any_element()
 }
 
-fn export_button(id: &'static str, label: SharedString) -> gpui::Stateful<gpui::Div> {
-    // 与模式按钮同一焦点约定：可经 Tab 到达，聚焦时以强调色描边，
-    // Enter/Space 由 GPUI 对聚焦 Div 的键盘点击映射触发 on_click。
-    div()
-        .id(id)
-        .focusable()
-        .tab_stop(true)
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .focus(|style| style.border_color(rgb(tokens::ACCENT)))
-        .cursor_pointer()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .border_1()
-        .border_color(rgba(tokens::TRANSPARENT_BORDER))
-        .hover(|style| style.bg(rgb(tokens::NOTICE_SURFACE)))
-        .child(label)
+/// 工具栏与系统菜单共享格式选项及副作用入口。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ToolbarExport {
+    Pdf,
+    Docx,
+    Html,
+    Choice(&'static str, bool, bool),
+}
+
+impl ToolbarExport {
+    pub(super) fn choices() -> impl Iterator<Item = Self> {
+        [Self::Pdf, Self::Docx, Self::Html].into_iter().chain(
+            HTML_CHOICES.map(|(key, styled, copy_images)| Self::Choice(key, styled, copy_images)),
+        )
+    }
+
+    pub(super) const fn key(self) -> &'static str {
+        match self {
+            Self::Pdf => "export.save_pdf",
+            Self::Docx => "export.save_docx",
+            Self::Html => "export.save_html",
+            Self::Choice(key, ..) => key,
+        }
+    }
 }
 
 #[cfg(test)]

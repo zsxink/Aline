@@ -431,6 +431,32 @@ pub(super) fn heading_metrics(level: u8) -> (f32, f32) {
     }
 }
 
+/// 原型 light.css 在标题文本与分隔线间留白，主题的段后距在分隔线下方。
+fn heading_rule_padding(level: Option<u8>) -> Option<f32> {
+    match level {
+        Some(1) => Some(12.0),
+        Some(2) => Some(9.0),
+        _ => None,
+    }
+}
+
+/// 仅紧凑显示块间普通换行。引用定义、额外空行、文档首尾和输入占位仍保留完整行高。
+fn is_block_separator(parsed: &Parsed, row: &ContentRow) -> bool {
+    let snapshot = parsed.snapshot();
+    if row.drawn.is_some()
+        || !matches!(&row.block, Block::Text { leaves } if leaves.is_empty())
+        || row.source.start == 0
+        || row.source.end == snapshot.len_bytes()
+        || row.source.len() != 1
+    {
+        return false;
+    }
+    snapshot
+        .src_range(row.source.clone())
+        .and_then(|range| snapshot.slice(&range, aline_buffer::TextBudget::new(1)))
+        .is_ok_and(|text| text == "\n")
+}
+
 /// 行块上下留白：由原型块级 margin 折算到行内 padding（相邻行各取一半）。
 fn block_spacing(row: &ContentRow) -> (f32, f32) {
     if let Some(level) = row.heading {
@@ -1943,7 +1969,13 @@ impl ReaderSurface {
         let text_appearance = self
             .theme
             .text(heading.map_or(TextRole::Body, TextRole::Heading));
-        let (font_size, line_height) = (text_appearance.size, text_appearance.height);
+        let font_size = text_appearance.size;
+        // 空投影只保留半个字身供点击，两侧仍按主题计距。打开编辑走独立输入行。
+        let line_height = if is_block_separator(document.parsed(), content) {
+            text_appearance.height.min(font_size * 0.5)
+        } else {
+            text_appearance.height
+        };
         let base_color = if gray {
             self.theme
                 .content(&["readOnlyBlock", "color"], tokens::SECONDARY)
@@ -2549,11 +2581,6 @@ impl ReaderSurface {
                         },
                     )))
             })
-            .when(heading.is_some_and(|level| level <= 2), |content| {
-                content
-                    .border_b_1()
-                    .border_color(rgb(self.theme.content(&["rule", "color"], tokens::BORDER)))
-            })
             .when_some(alert_badge, |content, kind| {
                 content.child(
                     div()
@@ -2566,6 +2593,16 @@ impl ReaderSurface {
                 )
             })
             .child(block)
+            .when_some(heading_rule_padding(heading), |content, padding| {
+                // 用内层满宽子元素跟随正文边界，避免穿过左右留白或覆盖引用的边框色。
+                content.child(
+                    div()
+                        .w_full()
+                        .pt(px(padding))
+                        .border_b_1()
+                        .border_color(rgb(self.theme.content(&["rule", "color"], tokens::BORDER))),
+                )
+            })
             .when_some(
                 preview.as_ref().and_then(|_| assets.witness(row)),
                 |content, witness| witness.observe(content),
@@ -3978,6 +4015,42 @@ mod tests {
         assert_eq!(heading_metrics(2), (24.0, 32.4));
         assert_eq!(heading_metrics(6), (14.0, 18.9));
         assert!(heading_metrics(2).0 > heading_metrics(3).0);
+    }
+
+    #[test]
+    fn heading_rules_follow_inner_padding_from_the_prototype() {
+        assert_eq!(heading_rule_padding(Some(1)), Some(12.0));
+        assert_eq!(heading_rule_padding(Some(2)), Some(9.0));
+        assert_eq!(heading_rule_padding(Some(3)), None);
+        assert_eq!(heading_rule_padding(None), None);
+    }
+
+    #[test]
+    fn only_interior_markdown_separators_use_compact_reading_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use aline_buffer::{TextBudget, TextSnapshot};
+        use aline_markdown::{ParseBudget, ParseConfig};
+
+        for (text, expected) in [
+            ("# 标题\n正文", false),
+            ("# 标题\n\n正文", true),
+            ("正文\n\n## 标题", true),
+            ("正文\n\n\n下一段", false),
+            ("正文\n\n[ref]: target\n\n下一段", false),
+            ("\n正文\n", false),
+            ("", false),
+        ] {
+            let snapshot = TextSnapshot::new(text.to_owned(), TextBudget::new(4096))?;
+            let parsed = aline_markdown::parse(&snapshot, ParseConfig::m0(), ParseBudget::m0())?;
+            let rows = super::super::readonly_content::ContentIndex::new(&parsed, 32)?;
+            let compact = rows
+                .rows()
+                .iter()
+                .filter(|row| is_block_separator(&parsed, row))
+                .count();
+            assert_eq!(compact, usize::from(expected), "{text:?}");
+        }
+        Ok(())
     }
 
     #[test]

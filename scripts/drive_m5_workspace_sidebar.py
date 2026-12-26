@@ -144,23 +144,26 @@ class Driver(ShellDriver):
         """滚到目标行进入列表可视区；像素点击只对屏幕上可见的行有效。
 
         树行无障碍帧是屏幕坐标，长列表里首屏外的行帧会落到窗口下方，
-        直接按帧点击会打到窗口外。可视上界取视图页签下方，下界取底部
+        直接按帧点击会打到窗口外。可视上界取固定树头下方，下界取底部
         「打开文件夹…」按钮上方。
         """
-        window = self.window_by_id(window_id)
-        bounds = window["bounds"]
-        top = bounds["y"] + 150.0
         for _ in range(attempts):
             state = self.elements(window_id, f"确认树行 {label} 可见")
             row = self.tree_item(state, label)
-            bottom = self.find_label(
-                state, "打开文件夹…", "AXButton")["frame"]["y"] - 4.0
+            # 文件树有固定操作行，大纲则从视图切换栏下方直接开始。
+            outline = self.find_label(state, "大纲视图", "AXRadioButton")
+            header = (outline if outline.get("selected") else
+                      self.find_label(state, "刷新", "AXButton"))["frame"]
+            top = header["y"] + header["h"]
+            footer = self.find_label(state, "打开文件夹…", "AXButton")["frame"]
+            # 底栏 30、按钮 24，按实际按钮高度扣除居中留白。
+            bottom = footer["y"] - (30.0 - footer["h"]) / 2.0
             frame = row["frame"]
             if top <= frame["y"] and frame["y"] + frame["h"] <= bottom:
                 return state
             anchor_y = (top + bottom) / 2.0
             # 向下滚 delta_y 为负，向上滚为正（与第 4 步的滚轮方向一致）。
-            delta = -300.0 if frame["y"] > bottom else 300.0
+            delta = -300.0 if frame["y"] + frame["h"] > bottom else 300.0
             self.scroll_at(window_id, frame["x"] + 20.0, anchor_y, 0, delta,
                            f"滚动列表露出 {label}")
         raise DriverError(f"滚动后仍看不到树行 {label!r}")
@@ -431,7 +434,8 @@ def main():
     work_dir = Path(tempfile.mkdtemp(prefix="aline-m5-sidebar-bin-"))
     # 单实例套接字位于 HOME/Library/Application Support；macOS sun_path 上限
     # 100 字节，/var/folders 下的临时 HOME 会超过，必须放短路径 /tmp。
-    home = Path(tempfile.mkdtemp(prefix="aline-m5-sidebar-home-", dir="/tmp"))
+    # 主题安装逐段拒绝符号链接，隔离 HOME 使用真实目录。
+    home = Path(tempfile.mkdtemp(prefix="aline-m5-sidebar-home-", dir="/tmp")).resolve()
     (home / "Library" / "Application Support").mkdir(parents=True, exist_ok=True)
     fixture = Path(tempfile.mkdtemp(prefix="aline-m5-sidebar-fixture-"))
     workspace_root = fixture_files(fixture)

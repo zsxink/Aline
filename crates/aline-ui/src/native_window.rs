@@ -47,6 +47,8 @@ mod theme_assets;
 mod theme_host;
 mod theme_style;
 mod tokens;
+mod toolbar;
+mod toolbar_icons;
 mod workspace_sidebar;
 
 /// 原生窗口同源协调器的无窗口回归；真实 chooser/菜单/焦点另作 macOS 实验。
@@ -3535,7 +3537,7 @@ impl NativeWindowCopy {
             ],
             selecting: text("window.selecting")?,
             loading: text("window.loading")?,
-            readonly: text("window.readonly")?,
+            readonly: text("find.readonly")?,
             preview_label: text("action.preview_label")?,
             preview_fit: text("action.preview_fit")?,
             preview_actual_size: text("action.preview_actual_size")?,
@@ -3641,7 +3643,7 @@ impl NativeWindowCopy {
         &self,
         cx: &App,
         (can_close, can_view, can_close_workspace): (bool, bool, bool),
-        (can_edit, can_edit_table): (bool, bool),
+        (can_edit, can_edit_table, mode): (bool, bool, Option<EditorMode>),
         (can_save_as, can_cancel_save): (bool, bool),
         exits: ConflictExits,
         (export_menu, additional_menus): (Option<Menu>, [Option<Menu>; 3]),
@@ -3732,10 +3734,19 @@ impl NativeWindowCopy {
                 )
                 .disabled(!can_edit),
             ]),
+            Menu::new(self.markdown_commands.insert.clone()).items(markdown_commands::menu_items(
+                &self.markdown_commands,
+                can_edit,
+                can_edit_table,
+                mode,
+                true,
+            )),
             Menu::new(self.markdown_commands.menu.clone()).items(markdown_commands::menu_items(
                 &self.markdown_commands,
                 can_edit,
                 can_edit_table,
+                mode,
+                false,
             )),
             Menu::new(self.view_menu.clone()).items([
                 MenuItem::action(self.visual_view.clone(), VisualView).disabled(!can_view),
@@ -4051,6 +4062,7 @@ struct NativeDocumentWindow {
     insert_dialog: Option<insert_dialog::InsertDialog>,
     /// 正文右键菜单；绑定打开时的文档工作版本。
     context_menu: Option<context_menu::ContextMenu>,
+    toolbar_menu: Option<toolbar::ToolbarMenu>,
     /// 图片复制任务；同时只允许一个在途读取。
     image_task: Option<Task<()>>,
     /// 图片另存为任务；与复制分开，避免互相清除。
@@ -4088,7 +4100,7 @@ struct NativeDocumentWindow {
     /// 标签栏横向滚动；滚轮按轴映射驱动，不显示滚动条。
     tab_scroll: ScrollHandle,
     /// 上一帧用于滚动揭示的活动标签；避免每帧重复滚动。
-    last_active_tab: Option<TabId>,
+    tab_reveal: tab_bar::TabReveal,
     /// 标签列表面板是否打开。
     tab_list_open: bool,
     /// 文件/大纲侧栏：偏好、树、扫描队列、揭示与拖宽锚点。
@@ -4230,6 +4242,7 @@ impl NativeDocumentWindow {
             formula_settings,
             insert_dialog: None,
             context_menu: None,
+            toolbar_menu: None,
             image_task: None,
             image_save_task: None,
             input_frame: None,
@@ -4264,7 +4277,7 @@ impl NativeDocumentWindow {
             image_runtime: Vec::new(),
             preview_drag: None,
             tab_scroll: ScrollHandle::new(),
-            last_active_tab: None,
+            tab_reveal: tab_bar::TabReveal::default(),
             tab_list_open: false,
             sidebar: workspace_sidebar::WorkspaceSidebar::new(sidebar_focus, sidebar_subscriptions),
         };
@@ -7945,7 +7958,8 @@ impl NativeDocumentWindow {
     }
 
     fn route_tab(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.move_close_prompt_focus(backward, window, cx)
+        if self.move_toolbar_focus(backward, window, cx)
+            || self.move_close_prompt_focus(backward, window, cx)
             || self.move_quick_appearance_focus(backward, window, cx)
             || self.move_insert_dialog_focus(backward, window, cx)
             || self.move_context_menu_focus(backward, window, cx)
@@ -7959,7 +7973,7 @@ impl NativeDocumentWindow {
         self.move_window_focus(!backward, window, cx);
     }
 
-    /// 工具栏编辑模式按钮：文字标签、可聚焦、当前模式用强调色弱背景表达。
+    /// 工具栏编辑模式按钮：线性图标、可聚焦、当前模式用强调色弱背景表达。
     fn mode_button(
         &self,
         id: &'static str,
@@ -7985,8 +7999,9 @@ impl NativeDocumentWindow {
             .cursor_pointer()
             .flex()
             .items_center()
-            .h(px(30.0))
-            .px_3()
+            .size(px(34.0))
+            .flex_none()
+            .justify_center()
             .rounded_md()
             .border_1()
             .border_color(rgba(tokens::TRANSPARENT_BORDER))
@@ -8015,15 +8030,14 @@ impl NativeDocumentWindow {
                 }
             }))
             .on_click(cx.listener(move |this, _, window, cx| this.request_view(mode, window, cx)))
-            .on_key_down(
-                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                        this.request_view(mode, window, cx);
-                        cx.stop_propagation();
-                    }
-                }),
+            .tooltip(move |_, cx| toolbar_icons::tooltip(label.clone(), cx))
+            .child(
+                toolbar_icons::icon(match mode {
+                    EditorMode::Visual => "M12 6Q8 3 2 4V19Q8 18 12 21Q16 18 22 19V4Q16 3 12 6V21",
+                    EditorMode::Source => "M8 6L2 12L8 18M16 6L22 12L16 18M14 3L10 21",
+                })
+                .text_color(rgb(if active { accent } else { text })),
             )
-            .child(label)
             .into_any_element()
     }
 
@@ -8072,7 +8086,14 @@ impl NativeDocumentWindow {
                     .is_some(),
                 self.has_workspace(),
             ),
-            (editable, table),
+            (
+                editable,
+                table,
+                self.state
+                    .session()
+                    .and_then(|s| s.document())
+                    .map(|d| d.core().mode()),
+            ),
             (
                 self.state.save_as_enabled(),
                 self.state.save_cancel_enabled(),
@@ -8400,8 +8421,9 @@ impl Render for NativeDocumentWindow {
         self.push_formula_colors(colors, cx);
         self.push_pdf_margin_colors(colors, cx);
         self.push_code_menu_colors(colors, cx);
+        self.prune_toolbar_menu(window, cx);
         if self.preferences.is_open() {
-            return self.render_preferences(cx);
+            return self.render_preferences(window, cx);
         }
         self.prune_insert_dialog();
         self.prune_context_menu();
@@ -8704,48 +8726,7 @@ impl Render for NativeDocumentWindow {
                 }
             }
         };
-        let toolbar = if preview_active {
-            shell::toolbar_row(&self.appearance)
-                .child(self.sidebar_toggle_button(cx))
-                .child(shell::brand(self.brand.clone(), self.copy.title.clone()))
-                .child(self.render_preview_controls(cx))
-                .child(self.preferences_button(cx))
-        } else {
-            shell::toolbar_row(&self.appearance)
-                .child(self.sidebar_toggle_button(cx))
-                .child(shell::brand(self.brand.clone(), self.copy.title.clone()))
-                .children(mode.map(|mode| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(self.mode_button(
-                            "mode-visual",
-                            self.copy.visual_view.clone(),
-                            mode == EditorMode::Visual,
-                            EditorMode::Visual,
-                            cx,
-                        ))
-                        .child(self.mode_button(
-                            "mode-source",
-                            self.copy.source_view.clone(),
-                            mode == EditorMode::Source,
-                            EditorMode::Source,
-                            cx,
-                        ))
-                }))
-                .children(self.render_export_controls(document_open, cx))
-                .child(self.preferences_button(cx))
-                .when(document_open && !editable, |row| {
-                    row.child(
-                        div()
-                            .pl_2()
-                            .text_size(px(12.0))
-                            .text_color(rgb(tokens::SECONDARY))
-                            .child(self.copy.readonly.clone()),
-                    )
-                })
-        };
+        let toolbar = self.render_toolbar(window, mode, preview_active, cx);
         let current_id = self
             .state
             .session()
@@ -8792,6 +8773,11 @@ impl Render for NativeDocumentWindow {
             .sidebar
             .visible()
             .then(|| self.render_sidebar(viewport_width, cx));
+        // 标签栏与列表共用同一帧快照：每个标签的修改标识每帧只读取一次。
+        let tab_views = self.state.tab_views();
+        let tab_labels = self.tab_labels(&tab_views);
+        let area_width = self.content_area_width(viewport_width);
+        self.reveal_active_tab(&tab_views, area_width, window, cx);
         let content = shell::content_row().children(sidebar).child(
             div()
                 .flex_1()
@@ -8799,6 +8785,7 @@ impl Render for NativeDocumentWindow {
                 .min_h_0()
                 .flex()
                 .flex_col()
+                .child(self.render_tab_bar(&tab_views, &tab_labels, cx))
                 .when(!preview_active, |body| {
                     body.bg(rgb(self
                         .appearance
@@ -8812,10 +8799,6 @@ impl Render for NativeDocumentWindow {
                 })
                 .child(content_body),
         );
-        // 标签栏与列表共用同一帧快照：每个标签的修改标识每帧只读取一次。
-        let tab_views = self.state.tab_views();
-        let tab_labels = self.tab_labels(&tab_views);
-        self.reveal_active_tab(&tab_views);
         let root = div()
             .size_full()
             .bg(self.appearance.window_background())
@@ -8877,6 +8860,7 @@ impl Render for NativeDocumentWindow {
             .on_action(cx.listener(Self::on_strike))
             .on_action(cx.listener(Self::on_inline_code))
             .on_action(cx.listener(Self::on_link))
+            .on_action(cx.listener(Self::insert_image_action))
             .on_action(cx.listener(Self::on_paragraph))
             .on_action(cx.listener(Self::on_heading_one))
             .on_action(cx.listener(Self::on_heading_two))
@@ -8930,7 +8914,7 @@ impl Render for NativeDocumentWindow {
                     this.cancel_close_prompt(window, cx);
                     return;
                 }
-                if this.dismiss_tab_list(window, cx) {
+                if this.dismiss_toolbar_menu(window, cx) || this.dismiss_tab_list(window, cx) {
                     return;
                 }
                 if this.dismiss_sidebar_menu(window, cx)
@@ -9024,7 +9008,6 @@ impl Render for NativeDocumentWindow {
             .flex()
             .flex_col()
             .child(toolbar)
-            .child(self.render_tab_bar(&tab_views, &tab_labels, cx))
             // GPUI 0.3.9 采用最后注册的 handler，正文绘制时覆盖此组合借位。
             .children(self.offscreen_input(cx))
             .child(content)
@@ -9033,10 +9016,11 @@ impl Render for NativeDocumentWindow {
             .children(self.render_table_menu(window, cx))
             .children(self.render_code_language_menu(window, cx))
             .children(self.render_context_menu(window, cx))
+            .children(self.render_toolbar_menu(window, cx))
             .children(self.render_insert_dialog(cx))
             .children(self.render_sidebar_menu(window, cx))
             .children(self.render_sidebar_name_dialog(cx))
-            .children(self.render_tab_list(&tab_views, &tab_labels, cx))
+            .children(self.render_tab_list(&tab_views, &tab_labels, area_width, cx))
             .children(self.render_close_prompt(cx));
         #[cfg(debug_assertions)]
         let root = root.on_action(cx.listener(|this, _: &ReportLayout, _, _| {

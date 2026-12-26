@@ -701,6 +701,7 @@ impl NativeDocumentWindow {
     ) -> AnyElement {
         let translator = &self.copy.translator;
         let selected = status_appearance_key(self.preferences.settings());
+        let name = label(translator, "theme.menu");
         let open = self.preferences.appearance_controls.quick.is_some();
         div()
             .id("appearance-status-controls")
@@ -709,10 +710,10 @@ impl NativeDocumentWindow {
             .gap_2()
             .child(div().child(label(translator, selected)))
             .child(
-                settings_button(
+                super::settings_control(
                     &self.appearance,
                     "quick-theme",
-                    label(translator, "theme.menu"),
+                    name.clone(),
                     Some(open),
                     cx.listener(|this, _, window, cx| {
                         if !this.dismiss_quick_appearance(window, cx) {
@@ -728,7 +729,12 @@ impl NativeDocumentWindow {
                         }
                     }),
                 )
-                .h(px(24.)),
+                .h(px(24.))
+                .px(px(5.))
+                .tooltip(move |_,cx| super::super::toolbar_icons::tooltip(name.clone(),cx))
+                .child(super::super::toolbar_icons::icon("M12 3a9 9 0 1 0 0 18c2 0 2-2 1-3-1-2 0-3 2-3h2c6 0 5-12-5-12ZM7 11h.5M10 7h.5M15 7h.5M18 11h.5")
+                    .size(px(16.))
+                    .text_color(rgb(self.appearance.chrome(if open {"accent"} else {"muted"},tokens::SECONDARY)))),
             )
             .into_any_element()
     }

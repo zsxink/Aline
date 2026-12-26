@@ -92,7 +92,6 @@ pub(crate) struct TextField {
 impl EventEmitter<TextFieldEvent> for TextField {}
 
 impl TextField {
-    #[expect(dead_code, reason = "文本框焦点句柄待查找面板与设置面板的焦点迁移接入")]
     pub(super) fn focus_handle(&self) -> &FocusHandle {
         &self.focus
     }

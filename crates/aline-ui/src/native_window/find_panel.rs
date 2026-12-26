@@ -557,7 +557,10 @@ impl FindPanel {
     }
 
     pub(super) fn contains_focus(&self, window: &Window, cx: &App) -> bool {
-        self.focus.contains_focused(window, cx)
+        // 首次打开时子输入框已取得焦点，面板的父子关系要等预绘制后才可查询。
+        self.query.read(cx).focus_handle().is_focused(window)
+            || self.replacement.read(cx).focus_handle().is_focused(window)
+            || self.focus.contains_focused(window, cx)
     }
 
     fn status(&self, cx: &App) -> SharedString {

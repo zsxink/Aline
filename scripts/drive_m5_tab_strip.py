@@ -226,7 +226,8 @@ def main():
     evidence = output_directory(CHECK_NAME)
     work_dir = Path(tempfile.mkdtemp(prefix="aline-m5-tabstrip-bin-"))
     driver = Driver(evidence, Path("/usr/bin/true"))
-    home = Path(tempfile.mkdtemp(prefix="aline-m5-tabstrip-home-"))
+    # 主题安装逐段拒绝符号链接，隔离 HOME 使用真实目录。
+    home = Path(tempfile.mkdtemp(prefix="aline-m5-tabstrip-home-")).resolve()
     (home / "Library" / "Application Support").mkdir(parents=True, exist_ok=True)
     fixture = Path(tempfile.mkdtemp(prefix="aline-m5-tabstrip-fixture-"))
     socket = real_cua_socket()
@@ -285,7 +286,14 @@ def main():
 
         # 2. 两个不同目录的同名文档。
         driver.open_tab(main_id, fixture / "panel-one" / "report.md")
-        driver.wait_tab_count(main_id, 1)
+        state = driver.wait_tab_count(main_id, 1)
+        first_tab = driver.tab_elements(state)[0]["frame"]
+        switch = driver.button(state, "文件视图")["frame"]
+        outline = driver.button(state, "大纲视图")["frame"]
+        record("tabs_start_beside_sidebar_switch",
+               abs(first_tab["y"] - switch["y"]) <= 1.0
+               and abs(first_tab["x"] - outline["x"] - outline["w"]) <= 1.0,
+               f"标签 {first_tab}，侧栏 {switch}，大纲 {outline}")
         driver.open_tab(main_id, fixture / "panel-two" / "report.md")
         state = driver.wait_tab_count(main_id, 2)
         labels = driver.tab_labels(state)
@@ -446,6 +454,8 @@ def main():
         state = driver.elements(main_id, "窄窗读取按钮位置")
         buttons = [driver.button(state, label) for label in ("新建标签", "已打开的标签")]
         window = driver.window_by_id(main_id)["bounds"]
+        outline = driver.button(state, "大纲视图")["frame"]
+        column_left = outline["x"] + outline["w"] + 1.0  # 侧栏右侧边框
         write_json(evidence / "narrow.json", {
             "window": window, "buttons": [button["frame"] for button in buttons],
         })
@@ -472,7 +482,7 @@ def main():
         })
         record("keyboard_switch_scrolls_active_tab_into_view",
                driver.window_by_id(main_id).get("title") == "notes.md"
-               and notes_tab["frame"]["x"] >= window["x"] - 0.5
+               and notes_tab["frame"]["x"] >= column_left - 1.0
                and notes_tab["frame"]["x"] + notes_tab["frame"]["w"]
                <= new_button["frame"]["x"] + 0.5,
                "切换后活动标签帧 " + json.dumps(notes_tab["frame"], ensure_ascii=False)
@@ -487,9 +497,9 @@ def main():
         first_tab = driver.tab_by_path(state, fixture / "panel-two" / "report.md")
         record("keyboard_wrap_reveals_the_first_tab_at_the_left_edge",
                driver.window_by_id(main_id).get("title") == "report.md"
-               and abs(first_tab["frame"]["x"] - window["x"]) <= 1.0,
+               and abs(first_tab["frame"]["x"] - column_left) <= 1.0,
                "回绕后首标签帧 " + json.dumps(first_tab["frame"], ensure_ascii=False)
-               + f"，窗口左界 {window['x']}")
+               + f"，文档列左界 {column_left}")
 
         # 10. 全部关闭：列表顶部按钮。
         state = driver.elements(main_id, "准备点击全部关闭")

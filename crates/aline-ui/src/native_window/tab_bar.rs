@@ -10,7 +10,8 @@
 
 use gpui::{Context, Div, MouseButton, Role, SharedString, Window, div, prelude::*, px, rgb, rgba};
 
-use super::geometry::{TAB_BAR_HEIGHT, TOOLBAR_HEIGHT};
+use super::geometry::{TAB_BAR_HEIGHT, TAB_LIST_INSET, tab_list_metrics};
+use super::toolbar_icons::icon;
 use super::{NativeDocumentWindow, TabView, tokens};
 use crate::close_flow::CloseScope;
 use crate::tab_strip::{TabLabel, TabLabelInput, label_tabs};
@@ -20,6 +21,22 @@ const DIRTY_MARK: &str = "•";
 
 /// 关闭标识。
 const CLOSE_MARK: &str = "×";
+
+/// 仅在标签或文档列宽度变动时重新揭示，保留用户主动滚动的位置。
+#[derive(Default)]
+pub(super) struct TabReveal {
+    active: Option<super::TabId>,
+    width: f32,
+}
+
+impl TabReveal {
+    fn update(&mut self, active: Option<super::TabId>, width: f32) -> bool {
+        let changed = self.active != active || self.width != width;
+        self.active = active;
+        self.width = width;
+        changed && active.is_some()
+    }
+}
 
 impl NativeDocumentWindow {
     /// 为按界面顺序的标签计算展示标签；未命名标签用本地化占位。
@@ -35,18 +52,41 @@ impl NativeDocumentWindow {
         label_tabs(&inputs)
     }
 
-    /// 活动标签变化后滚动一次；同一活动项在关闭它之前保持不变时不再滚动。
-    pub(super) fn reveal_active_tab(&mut self, views: &[TabView]) {
+    /// GPUI 在预绘制中先揭示条目再更新视口边界。尺寸变化后用下一帧的新边界校正。
+    pub(super) fn reveal_active_tab(
+        &mut self,
+        views: &[TabView],
+        area_width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let active = self.state.active_tab();
-        if self.last_active_tab == active {
+        let resized = self.tab_reveal.width != area_width;
+        if !self.tab_reveal.update(active, area_width) {
             return;
         }
-        if let Some(active) = active
-            && let Some(index) = views.iter().position(|view| view.id() == active)
-        {
+        if let Some(index) = views.iter().position(|view| view.active()) {
             self.tab_scroll.scroll_to_item(index);
+            if resized {
+                let entity = cx.weak_entity();
+                window.on_next_frame(move |_, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        if this.state.active_tab() == active
+                            && this.tab_reveal.width == area_width
+                            && this
+                                .state
+                                .tabs
+                                .entries()
+                                .nth(index)
+                                .is_some_and(|entry| Some(entry.id()) == active)
+                        {
+                            this.tab_scroll.scroll_to_item(index);
+                            cx.notify();
+                        }
+                    });
+                });
+            }
         }
-        self.last_active_tab = active;
     }
 
     /// 标签栏整行；标签区滚动，右侧动作固定。
@@ -89,7 +129,7 @@ impl NativeDocumentWindow {
             .border_color(border)
             .child(self.tab_bar_button(
                 "tab-new",
-                "+",
+                "M5 12h14M12 5v14",
                 self.copy.new_tab.clone(),
                 false,
                 |this, window, cx| {
@@ -100,7 +140,7 @@ impl NativeDocumentWindow {
             ))
             .child(self.tab_bar_button(
                 "tab-list",
-                "▾",
+                "M6 9l6 6 6-6",
                 self.copy.tab_list.clone(),
                 self.tab_list_open,
                 |this, _, cx| this.toggle_tab_list(cx),
@@ -108,6 +148,7 @@ impl NativeDocumentWindow {
             ));
 
         div()
+            .flex_none()
             .h(px(TAB_BAR_HEIGHT))
             .w_full()
             .flex()
@@ -267,7 +308,8 @@ impl NativeDocumentWindow {
         div()
             .id(id)
             .role(Role::Button)
-            .aria_label(label)
+            .aria_label(label.clone())
+            .tooltip(move |_, cx| super::toolbar_icons::tooltip(label.clone(), cx))
             .focusable()
             .tab_stop(true)
             .cursor_pointer()
@@ -288,7 +330,11 @@ impl NativeDocumentWindow {
                     .text_color(rgb(tokens::ACCENT))
             })
             .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-            .child(glyph)
+            .child(icon(glyph).text_color(rgb(if active {
+                theme.chrome("accent", tokens::ACCENT)
+            } else {
+                theme.chrome("muted", tokens::SECONDARY)
+            })))
     }
 
     /// 标签列表面板：顶部全部关闭与分隔线，下面只滚动条目。
@@ -296,6 +342,7 @@ impl NativeDocumentWindow {
         &self,
         views: &[TabView],
         labels: &[TabLabel],
+        area_width: f32,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         if !self.tab_list_open {
@@ -390,6 +437,8 @@ impl NativeDocumentWindow {
                 })
                 .when(!view.active(), |row| row.text_color(text))
                 .hover(|style| style.bg(rgba(tokens::HOVER)))
+                .border_1()
+                .border_color(rgba(tokens::TRANSPARENT_BORDER))
                 .focus(|style| style.border_color(accent))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.activate_tab_from_strip(id, window, cx);
@@ -419,12 +468,13 @@ impl NativeDocumentWindow {
             );
         }
 
+        let (width, top) = tab_list_metrics(area_width);
         let panel = div()
             .id("tab-list")
             .absolute()
-            .right(px(8.0))
-            .top(px(TOOLBAR_HEIGHT + TAB_BAR_HEIGHT + 2.0))
-            .w(px(320.0))
+            .right(px(TAB_LIST_INSET))
+            .top(px(top))
+            .w(px(width))
             .occlude()
             .flex()
             .flex_col()
@@ -514,5 +564,24 @@ impl NativeDocumentWindow {
         }
         self.tab_list_open = false;
         self.start_close_flow(CloseScope::All, None, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reveal_rechecks_the_new_viewport_once_without_overriding_wheel_scroll() {
+        let mut reveal = TabReveal::default();
+        let first = super::super::TabId::from_value(1);
+        let last = super::super::TabId::from_value(8);
+        assert!(reveal.update(Some(first), 960.));
+        assert!(!reveal.update(Some(first), 960.));
+        assert!(reveal.update(Some(last), 960.));
+        assert!(reveal.update(Some(last), 710.));
+        assert!(!reveal.update(Some(last), 710.));
+        assert!(!reveal.update(None, 710.));
+        assert!(reveal.update(Some(last), 710.));
     }
 }

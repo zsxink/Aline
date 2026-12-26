@@ -31,7 +31,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from drive_m4_settings_closeout import build_probe, capture, click, find_text
+from drive_m4_settings_closeout import build_probe, capture, click, find_text, open_settings
 from drive_m4_theme_previews import Cua, DriverError, ROOT, SESSION, wait_window, windows
 from evidence_paths import write_json, write_text
 from validation_output import require_validation_path
@@ -401,10 +401,8 @@ def run(work, evidence):
     try:
         window = wait_window(cua, pid, lambda item: item.get("is_on_screen"), 25.0)
         target = {"pid": pid, "window_id": window["window_id"], "session": SESSION}
-        initial = capture(cua, target, ocr, "01-main-window")
-        settings_page = capture(cua, target, ocr, "02-settings", [
-            click(initial, "设置", y_range=(0, 0.2))])
-        find_text(settings_page[1], "返回编辑器")
+        capture(cua, target, ocr, "01-main-window")
+        settings_page = open_settings(cua, target, ocr, "02-settings")
         appearance = capture(cua, target, ocr, "03-appearance", [
             click(settings_page, "外观", x_range=(0, 0.2), y_range=(0.15, 0.9))])
         find_text(appearance[1], "主题")

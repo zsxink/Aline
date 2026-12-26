@@ -13,9 +13,10 @@ use gpui::{
     ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
 };
 
-use super::geometry::{ContentMetrics, content_metrics};
+use super::geometry::{ContentMetrics, TAB_BAR_HEIGHT, content_metrics};
 use super::readonly_content::{TocEntry, outline_entries};
 use super::text_field::{ChromeColors, TextField, TextFieldEvent};
+use super::toolbar_icons::{icon, tooltip};
 use super::{
     CloseWorkspace, Copy, Cut, NativeDocumentWindow, OpenFolder, OpenRequestSource, Paste,
     PastePlain, Redo, SelectAll, ShowFilesView, ShowOutlineView, ToggleSidebar, Undo, tokens,
@@ -28,16 +29,16 @@ use crate::workspace::{
     create_directory, create_file, duplicate_file, reveal_request, scan_directory,
 };
 
-// 侧栏图标暂用文本字形；具体图形与描边按 V-09 图标专项冻结。
-const CHEVRON_EXPANDED: &str = "▾";
-const CHEVRON_COLLAPSED: &str = "▸";
-const ROW_FILE_SPACER: &str = " ";
-const HEADER_NEW_FILE: &str = "＋";
-const HEADER_NEW_FOLDER: &str = "⊞";
-const HEADER_REFRESH: &str = "⟳";
-const HEADER_EXPAND: &str = "⌄";
-const HEADER_COLLAPSE: &str = "⌃";
-const SIDEBAR_TOGGLE_GLYPH: &str = "▤";
+// 与原型同义的内置路径，使用 24 单位画板，图标颜色由当前主题解析。
+const CHEVRON_EXPANDED: &str = "M5 9L12 16L19 9";
+const CHEVRON_COLLAPSED: &str = "M9 5L16 12L9 19";
+const FOLDER: &str = "M3 6Q3 4 5 4H10L13 7H19Q21 7 21 9V18Q21 20 19 20H5Q3 20 3 18Z";
+const FILE: &str = "M5 3H14L19 8V21H5ZM14 3V8H19";
+const HEADER_NEW_FILE: &str = "M5 3H14L19 8V21H5ZM14 3V8H19M9 14H15M12 11V17";
+const HEADER_NEW_FOLDER: &str = "M3 4H10L13 7H21V20H3ZM9 13H15M12 10V16";
+const HEADER_REFRESH: &str = "M21 5V10H16M3 19V14H8M21 10A9 9 0 0 0 4 8M3 14A9 9 0 0 0 20 16";
+const HEADER_EXPAND: &str = "M6 9L12 3L18 9M6 15L12 21L18 15";
+const HEADER_COLLAPSE: &str = "M6 3L12 9L18 3M6 21L12 15L18 21";
 
 /// 侧栏文案；键与两种语言的目录一致，构造期即校验。
 #[derive(Clone)]
@@ -307,6 +308,32 @@ pub(super) fn dragged_width(start_width: f32, start_x: f32, current_x: f32) -> f
     clamp_stored_width(start_width + (current_x - start_x))
 }
 
+/// 以可见边界为拖动起点。受限时向外拖或退回原位，不覆盖用户的宽窗偏好。
+#[derive(Clone, Copy)]
+struct ResizeAnchor {
+    stored: f32,
+    limit: f32,
+    pointer: f32,
+}
+
+impl ResizeAnchor {
+    fn new(stored: f32, viewport: f32, pointer: f32) -> Self {
+        Self {
+            stored,
+            limit: effective_width(SIDEBAR_MAX_WIDTH, viewport),
+            pointer,
+        }
+    }
+
+    fn width_at(self, pointer: f32) -> f32 {
+        if self.limit <= SIDEBAR_MIN_WIDTH || (self.stored >= self.limit && pointer >= self.pointer)
+        {
+            return self.stored;
+        }
+        dragged_width(self.stored.min(self.limit), self.pointer, pointer).min(self.limit)
+    }
+}
+
 /// 活动标签是否需要同步树选中：目标须在当前根内，且与上次同步的（根，路径）不同。
 ///
 /// 未命名标签与图片标签没有可定位的文档路径，调用方在取路径时即跳过。
@@ -437,9 +464,41 @@ pub(super) fn reveal_step(tree: &mut WorkspaceTree, target: &Path) -> RevealStep
     RevealStep::Done
 }
 
-/// 树行的左内边距：首层 5px，每深一层加 13px（UI 规范 §8）。
+/// 目录左边缘与展开箭头对齐，按照原型每级缩进 13px。
 pub(super) fn row_indent(depth: usize) -> f32 {
     5.0 + 13.0 * depth as f32
+}
+
+fn entry_indent(depth: usize, directory: bool) -> f32 {
+    row_indent(depth) + if directory { 0.0 } else { 11.0 }
+}
+
+fn outline_indent(level: u8) -> f32 {
+    16.0 + 12.0 * f32::from(level.saturating_sub(1))
+}
+
+fn tree_icon_key(kind: TreeEntryKind, expanded: bool) -> &'static str {
+    match kind {
+        TreeEntryKind::Directory if expanded => "folderOpen",
+        TreeEntryKind::Directory => "folderClosed",
+        TreeEntryKind::Markdown => "markdownFile",
+        TreeEntryKind::Image => "imageFile",
+        TreeEntryKind::Other => "otherFile",
+    }
+}
+
+fn entry_icon(directory: bool, filled: bool, color: u32) -> gpui::Svg {
+    let shape = if filled {
+        let data = if directory {
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><path d="M2 4H10L13 7H22V20H2Z"/></svg>"#
+        } else {
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><path d="M5 3H13V9H19V21H5ZM15 3L19 7H15Z"/></svg>"#
+        };
+        gpui::svg().data(data.as_bytes())
+    } else {
+        icon(if directory { FOLDER } else { FILE })
+    };
+    shape.size(px(14.0)).flex_none().text_color(rgb(color))
 }
 
 /// 选中行在滚动容器直接子元素中的索引；根状态提示与目录提示各占一个位置。
@@ -587,7 +646,7 @@ pub(super) struct WorkspaceSidebar {
     reveal: Option<PathBuf>,
     scan_queue: VecDeque<ScanRequest>,
     scan_task: Option<Task<()>>,
-    resize_anchor: Option<(f32, f32)>,
+    resize_anchor: Option<ResizeAnchor>,
     synced: Option<(PathBuf, PathBuf)>,
     scroll_to_selection: bool,
     menu: Option<SidebarFileMenu>,
@@ -1125,10 +1184,10 @@ impl NativeDocumentWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((start_width, start_x)) = self.sidebar.resize_anchor else {
+        let Some(anchor) = self.sidebar.resize_anchor else {
             return;
         };
-        let width = dragged_width(start_width, start_x, f32::from(event.event.position.x));
+        let width = anchor.width_at(f32::from(event.event.position.x));
         let current = self.sidebar.preferences;
         if width == current.width() {
             return;
@@ -1140,7 +1199,12 @@ impl NativeDocumentWindow {
     }
 
     /// 大纲跳转：把标题源码偏移换算成导航目标并落到正文。
-    fn jump_to_outline_offset(&mut self, offset: usize, cx: &mut Context<Self>) {
+    fn jump_to_outline_offset(
+        &mut self,
+        identity: &crate::InputIdentity,
+        offset: usize,
+        cx: &mut Context<Self>,
+    ) {
         let Some(reader) = self.reader.as_ref() else {
             return;
         };
@@ -1151,6 +1215,9 @@ impl NativeDocumentWindow {
         else {
             return;
         };
+        if document.parsed_identity() != identity {
+            return;
+        }
         let Some(target) = reader.navigation_target(document, offset) else {
             return;
         };
@@ -1174,12 +1241,12 @@ impl NativeDocumentWindow {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgb(self.appearance.chrome("window", tokens::SURFACE)))
+            .bg(rgb(self.appearance.chrome("sidebar", tokens::SURFACE)))
             .border_r_1()
             .border_color(rgb(border))
             .child(self.render_sidebar_switch(cx))
             .child(content)
-            .child(self.render_sidebar_footer(cx))
+            .child(self.render_sidebar_footer(width, cx))
             .child(self.render_sidebar_resize_handle(cx))
     }
 
@@ -1187,7 +1254,7 @@ impl NativeDocumentWindow {
     fn render_sidebar_switch(&self, cx: &mut Context<Self>) -> Div {
         let view = self.sidebar.preferences.view();
         div()
-            .h(px(36.0))
+            .h(px(TAB_BAR_HEIGHT))
             .w_full()
             .flex_none()
             .flex()
@@ -1238,7 +1305,7 @@ impl NativeDocumentWindow {
             .focusable()
             .tab_stop(true)
             .cursor_pointer()
-            .text_size(px(12.0))
+            .text_size(px(13.0))
             .border_1()
             .border_color(rgba(tokens::TRANSPARENT_BORDER))
             .when(selected, |tab| {
@@ -1361,13 +1428,13 @@ impl NativeDocumentWindow {
             None => copy.no_folder.clone(),
         };
         let mut header = div()
-            .h(px(36.0))
+            .h(px(34.0))
             .w_full()
             .flex_none()
             .flex()
             .flex_row()
             .items_center()
-            .gap_1()
+            .gap(px(2.0))
             .px_2()
             .border_b_1()
             .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
@@ -1376,9 +1443,9 @@ impl NativeDocumentWindow {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.0))
+                    .text_size(px(13.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(self.appearance.chrome("muted", tokens::SECONDARY)))
+                    .text_color(rgb(self.appearance.chrome("text", tokens::TEXT)))
                     .child(name),
             );
         if root.is_some() {
@@ -1387,7 +1454,7 @@ impl NativeDocumentWindow {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_1()
+                .gap(px(2.0))
                 .when(!revealed, |actions| actions.opacity(0.0));
             for action in SidebarHeaderAction::ALL {
                 actions = actions.child(self.render_sidebar_header_action(action, revealed, cx));
@@ -1425,7 +1492,7 @@ impl NativeDocumentWindow {
             .justify_center()
             .rounded(px(4.0))
             .role(Role::Button)
-            .aria_label(label)
+            .aria_label(label.clone())
             .focusable()
             .tab_stop(true)
             .text_size(px(13.0))
@@ -1437,11 +1504,16 @@ impl NativeDocumentWindow {
             .when(revealed, |button| {
                 button
                     .cursor_pointer()
+                    .tooltip(move |_, cx| tooltip(label.clone(), cx))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.sidebar_header_action(action, window, cx);
                     }))
             })
-            .child(glyph)
+            .child(
+                icon(glyph)
+                    .size(px(15.0))
+                    .text_color(rgb(self.appearance.chrome("muted", tokens::SECONDARY))),
+            )
             .into_any_element()
     }
 
@@ -2254,15 +2326,9 @@ impl NativeDocumentWindow {
         let accent_soft = (accent << 8) | 0x1A;
         let id = SharedString::from(format!("sidebar-row-{}", path.to_string_lossy()));
         let accessible = SharedString::from(name.clone());
-        let chevron = if directory {
-            if expanded {
-                CHEVRON_EXPANDED
-            } else {
-                CHEVRON_COLLAPSED
-            }
-        } else {
-            ROW_FILE_SPACER
-        };
+        let (icon_color, filled) = self
+            .appearance
+            .tree_icon_style(tree_icon_key(kind, expanded));
         let click_path = path.clone();
         let menu_path = path.clone();
         let drag = path_actions::TreeDrag::new(self.state.window(), path.clone());
@@ -2271,7 +2337,8 @@ impl NativeDocumentWindow {
         let row = div()
             .id(id)
             .role(Role::TreeItem)
-            .aria_label(accessible)
+            .aria_label(accessible.clone())
+            .tooltip(move |_, cx| tooltip(accessible.clone(), cx))
             .aria_level(depth + 1)
             .aria_selected(selected)
             .when(directory, |row| row.aria_expanded(expanded))
@@ -2284,7 +2351,7 @@ impl NativeDocumentWindow {
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .pl(px(row_indent(depth)))
+            .pl(px(entry_indent(depth, directory)))
             .pr_3()
             .text_size(px(13.0))
             .cursor_pointer()
@@ -2338,13 +2405,18 @@ impl NativeDocumentWindow {
             .on_drag(drag, move |_, _, _, cx| {
                 cx.new(|_| path_actions::TreeDragLabel::new(drag_preview.clone()))
             })
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(12.0))
-                    .text_color(rgb(self.appearance.chrome("muted", tokens::SECONDARY)))
-                    .child(chevron),
-            )
+            .when(directory, |row| {
+                row.child(
+                    icon(if expanded {
+                        CHEVRON_EXPANDED
+                    } else {
+                        CHEVRON_COLLAPSED
+                    })
+                    .size(px(12.0))
+                    .text_color(rgb(self.appearance.chrome("muted", tokens::SECONDARY))),
+                )
+            })
+            .child(entry_icon(directory, filled, icon_color))
             .child(
                 div()
                     .flex_1()
@@ -2383,14 +2455,14 @@ impl NativeDocumentWindow {
     }
 
     /// 底部常驻的打开文件夹按钮；位于悬停/焦点显形区域之外。
-    fn render_sidebar_footer(&self, cx: &mut Context<Self>) -> Div {
+    fn render_sidebar_footer(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let copy = &self.copy.sidebar;
         let label = copy.open_folder.clone();
         let text = self.appearance.chrome("text", tokens::TEXT);
         let hover = (text << 8) | 0x0D;
         let accent = self.appearance.chrome("accent", tokens::ACCENT);
         div()
-            .h(px(36.0))
+            .h(px(30.0))
             .w_full()
             .flex_none()
             .flex()
@@ -2406,14 +2478,14 @@ impl NativeDocumentWindow {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap_1()
+                    .gap(px(6.0))
                     .rounded(px(4.0))
                     .role(Role::Button)
                     .aria_label(label.clone())
                     .focusable()
                     .tab_stop(true)
                     .cursor_pointer()
-                    .text_size(px(12.0))
+                    .text_size(px(13.0))
                     .text_color(rgb(self.appearance.chrome("muted", tokens::SECONDARY)))
                     .border_1()
                     .border_color(rgba(tokens::TRANSPARENT_BORDER))
@@ -2422,7 +2494,13 @@ impl NativeDocumentWindow {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_workspace_folder(&OpenFolder, window, cx);
                     }))
-                    .child(label),
+                    .child(
+                        icon(FOLDER)
+                            .size(px(14.0))
+                            .text_color(rgb(self.appearance.chrome("muted", tokens::SECONDARY))),
+                    )
+                    .when(width >= 140., |button| button.child(label.clone()))
+                    .tooltip(move |_, cx| super::toolbar_icons::tooltip(label.clone(), cx)),
             )
     }
 
@@ -2441,9 +2519,10 @@ impl NativeDocumentWindow {
             .cursor(CursorStyle::ResizeLeftRight)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, _| {
-                    this.sidebar.resize_anchor = Some((
+                cx.listener(|this, event: &MouseDownEvent, window, _| {
+                    this.sidebar.resize_anchor = Some(ResizeAnchor::new(
                         this.sidebar.preferences.width(),
+                        f32::from(window.viewport_size().width),
                         f32::from(event.position.x),
                     ));
                 }),
@@ -2452,6 +2531,7 @@ impl NativeDocumentWindow {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.sidebar.resize_anchor = None;
                     this.flush_workspace_preferences_save(cx);
                 }),
             )
@@ -2476,7 +2556,11 @@ impl NativeDocumentWindow {
                 );
             } else {
                 for entry in entries {
-                    children.push(self.render_sidebar_outline_row(entry, cx));
+                    children.push(self.render_sidebar_outline_row(
+                        entry,
+                        document.parsed_identity().clone(),
+                        cx,
+                    ));
                 }
                 if truncated {
                     children.push(
@@ -2503,14 +2587,19 @@ impl NativeDocumentWindow {
             .into_any_element()
     }
 
-    fn render_sidebar_outline_row(&self, entry: TocEntry, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar_outline_row(
+        &self,
+        entry: TocEntry,
+        identity: crate::InputIdentity,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let offset = entry.source.start;
         let level = entry.level;
         let title = SharedString::from(entry.title);
         let accent = self.appearance.chrome("accent", tokens::ACCENT);
-        let text = self.appearance.chrome("text", tokens::TEXT);
-        let hover = (text << 8) | 0x0D;
-        let indent = 8.0 + 13.0 * f32::from(level.saturating_sub(1));
+        let muted = self.appearance.chrome("muted", tokens::SECONDARY);
+        let hover = self.appearance.chrome("hover", tokens::NOTICE_SURFACE);
+        let indent = outline_indent(level);
         div()
             .id(("sidebar-outline-row", offset))
             .role(Role::TreeItem)
@@ -2527,14 +2616,15 @@ impl NativeDocumentWindow {
             .pr_3()
             .py_1()
             .text_size(px(12.0))
-            .text_color(rgb(text))
+            .text_color(rgb(muted))
             .cursor_pointer()
+            .rounded(px(4.0))
             .border_1()
             .border_color(rgba(tokens::TRANSPARENT_BORDER))
-            .hover(move |style| style.bg(rgba(hover)))
+            .hover(move |style| style.bg(rgb(hover)).text_color(rgb(accent)))
             .focus(move |style| style.border_color(rgb(accent)))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.jump_to_outline_offset(offset, cx);
+                this.jump_to_outline_offset(&identity, offset, cx);
             }))
             .child(div().w_full().min_w_0().truncate().child(title))
             .into_any_element()
@@ -2550,7 +2640,7 @@ impl NativeDocumentWindow {
         let accent_soft = (accent << 8) | 0x1A;
         div()
             .id("sidebar-toggle")
-            .size(px(28.0))
+            .size(px(34.0))
             .flex_none()
             .flex()
             .items_center()
@@ -2559,7 +2649,8 @@ impl NativeDocumentWindow {
             .border_1()
             .border_color(rgba(tokens::TRANSPARENT_BORDER))
             .role(Role::Button)
-            .aria_label(label)
+            .aria_label(label.clone())
+            .tooltip(move |_, cx| tooltip(label.clone(), cx))
             .aria_expanded(visible)
             .focusable()
             .tab_stop(true)
@@ -2574,7 +2665,11 @@ impl NativeDocumentWindow {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_sidebar(&ToggleSidebar, window, cx);
             }))
-            .child(SIDEBAR_TOGGLE_GLYPH)
+            .child(icon("M3 4H21V20H3ZM9 4V20").text_color(rgb(if visible {
+                accent
+            } else {
+                text
+            })))
             .into_any_element()
     }
 }
@@ -2800,6 +2895,40 @@ mod tests {
             .collect();
         assert_eq!(children, ["note.md"]);
         Ok(())
+    }
+
+    #[test]
+    fn resize_tracks_the_visible_edge_without_saving_a_clipped_width() {
+        // 600px 窗口里存储的 400px 只能显示 280px。往左拖 20px 应立即生效。
+        let drag = super::ResizeAnchor::new(400.0, 600.0, 278.0);
+        assert_eq!(drag.width_at(258.0), 260.0);
+        assert_eq!(drag.width_at(278.0), 400.0);
+        assert_eq!(drag.width_at(320.0), 400.0);
+        let narrow = super::ResizeAnchor::new(400.0, 440.0, 118.0);
+        assert_eq!(narrow.width_at(88.0), 400.0);
+        let normal = super::ResizeAnchor::new(250.0, 600.0, 248.0);
+        assert_eq!(normal.width_at(360.0), 280.0);
+    }
+
+    #[test]
+    fn sidebar_indents_distinguish_folders_files_and_outline_levels() {
+        assert_eq!(super::entry_indent(0, true), 5.0);
+        assert_eq!(super::entry_indent(0, false), 16.0);
+        assert_eq!(super::entry_indent(1, false), 29.0);
+        assert_eq!(super::outline_indent(1), 16.0);
+        assert_eq!(super::outline_indent(2), 28.0);
+        assert_eq!(super::outline_indent(6), 76.0);
+    }
+
+    #[test]
+    fn tree_icons_distinguish_open_folders_and_file_kinds() {
+        use super::tree_icon_key;
+        use TreeEntryKind::{Directory, Image, Markdown, Other};
+        assert_eq!(tree_icon_key(Directory, false), "folderClosed");
+        assert_eq!(tree_icon_key(Directory, true), "folderOpen");
+        assert_eq!(tree_icon_key(Markdown, false), "markdownFile");
+        assert_eq!(tree_icon_key(Image, false), "imageFile");
+        assert_eq!(tree_icon_key(Other, false), "otherFile");
     }
 
     #[test]

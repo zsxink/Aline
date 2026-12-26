@@ -133,6 +133,14 @@ def key(*keys):
     return {"tool": "hotkey", "args": {"keys": list(keys)}}
 
 
+def open_settings(cua, target, ocr, name):
+    """从主窗口用系统快捷键进入设置，以通用分区内容验证页面切换。"""
+    general = capture(cua, target, ocr, name, [key("cmd", ",")])
+    find_text(general[1], "自动保存")
+    find_text(general[1], "重置通用设置")
+    return general
+
+
 def document_settings(cua, target, ocr, document, settings):
     opened = capture(cua, target, ocr, "07-document-open")
     edited = capture(cua, target, ocr, "08-draft", [
@@ -140,8 +148,7 @@ def document_settings(cua, target, ocr, document, settings):
         {"tool": "type_text", "args": {"text": "M4SettingsDraft "}},
     ])
     find_text(edited[1], "M4SettingsDraft")
-    general = capture(cua, target, ocr, "09-settings-during-edit", [key("cmd", ",")])
-    find_text(general[1], "返回编辑器")
+    general = open_settings(cua, target, ocr, "09-settings-during-edit")
     editor = capture(cua, target, ocr, "10-editor-section", [
         click(general, "编辑器", x_range=(0, 0.2), y_range=(0.15, 0.9)),
     ])
@@ -203,8 +210,7 @@ def run(work, evidence):
         target = {"pid": pid, "window_id": window["window_id"], "session": SESSION}
         initial = capture(cua, target, ocr, "01-config-fallback")
         find_text(initial[1], "设置值无效")
-        general = capture(cua, target, ocr, "02-settings", [click(initial, "设置", y_range=(0, .2))])
-        find_text(general[1], "返回编辑器")
+        general = open_settings(cua, target, ocr, "02-settings")
         # 通用重置的候选与内存回退值相等，仍要修复已观察的坏配置。
         repaired = capture(cua, target, ocr, "03-reset-general", [click(general, "重置通用设置")])
         if "language" in settings.read_text() or 'mode = "dark"' not in settings.read_text():
@@ -214,7 +220,10 @@ def run(work, evidence):
         ])
         if "autosave = false" not in settings.read_text():
             raise DriverError("关闭自动保存的设置未持久化")
-        before = capture(cua, target, ocr, "05-leave-settings", [click(disabled, "返回编辑器")])
+        find_text(disabled[1], "关闭", x_range=(0.2, 1))
+        before = capture(cua, target, ocr, "05-leave-settings", [key("escape")])
+        if any("重置通用设置" in row["text"] for row in before[1]):
+            raise DriverError("按下 Escape 后仍停留在设置页")
         if any("设置值无效" in row["text"] for row in before[1]):
             raise DriverError("成功修复后仍显示启动期错误")
         open_fixture(cua, pid, target["window_id"], document)

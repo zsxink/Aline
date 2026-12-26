@@ -13,6 +13,15 @@ selecting = "Choose a Markdown document…"
 loading = "Loading Markdown document…"
 readonly = "Read-only in M1."
 
+[toolbar]
+visual_only = "Switch to visual mode to apply this format."
+find_focus = "Move focus back to the document first."
+more = "More formatting and insert options"
+paragraph = "Paragraph"
+insert = "Insert"
+image = "Text editing is unavailable in image previews."
+table = "Place the cursor in a table first."
+
 [action]
 table_operations = "Table Operations"
 table_insert_above = "Insert Row Above"

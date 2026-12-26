@@ -16,22 +16,51 @@ macro_rules! format_actions {
     ($( $action:ident, $handler:ident => ($label:literal, $command:expr) ),+ $(,)?) => {
         gpui::actions!(m3_document, [$($action),+]);
 
-        pub(super) fn menu_items(copy: &MarkdownCommandCopy, enabled: bool, table_enabled: bool) -> Vec<MenuItem> {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(super) enum FormatAction { $($action),+ }
+
+        impl FormatAction {
+            pub(super) const ALL: &[Self] = &[$(Self::$action),+];
+
+            pub(super) const fn key(self) -> &'static str {
+                match self { $(Self::$action => $label),+ }
+            }
+
+            pub(super) fn command(self) -> MarkdownCommand {
+                match self { $(Self::$action => $command),+ }
+            }
+
+            /// 链接通过插入对话框处理，其余行内动作由可视化命令规划器执行。
+            pub(super) fn mode_refusal(self, mode: crate::EditorMode) -> Option<&'static str> {
+                (mode == crate::EditorMode::Source && matches!(self, Self::Bold | Self::Italic | Self::Strike | Self::InlineCode)).then_some("toolbar.visual_only")
+            }
+
+            pub(super) const fn is_insert(self) -> bool {
+                matches!(self, Self::Link | Self::CodeBlock | Self::MathBlock | Self::ThematicBreak)
+            }
+        }
+
+        pub(super) fn menu_items(copy: &MarkdownCommandCopy, enabled: bool, table_enabled: bool, mode: Option<crate::EditorMode>, insert: bool) -> Vec<MenuItem> {
             let mut items = Vec::new();
             let mut labels = copy.actions.iter();
             $(
-                if let Some(label) = labels.next() {
-                    items.push(MenuItem::action(label.clone(), $action).disabled(!enabled));
+                if let Some(label) = labels.next() && FormatAction::$action.is_insert() == insert {
+                    let refused = mode.and_then(|mode| FormatAction::$action.mode_refusal(mode)).is_some();
+                    items.push(MenuItem::action(label.clone(), $action).disabled(!enabled || refused));
                 }
             )+
-            items.push(super::table_commands::table_menu_item(copy.table.clone(), table_enabled));
+            if insert {
+                items.insert(1, MenuItem::action(copy.image.clone(), InsertImage).disabled(!enabled));
+            } else {
+                items.push(super::table_commands::table_menu_item(copy.table.clone(), table_enabled));
+            }
             items
         }
 
         impl NativeDocumentWindow {
             $(
                 pub(super) fn $handler(&mut self, _: &$action, window: &mut Window, cx: &mut Context<Self>) {
-                    self.run_markdown_command($command, window, cx);
+                    self.run_markdown_command(FormatAction::$action.command(), window, cx);
                 }
             )+
         }
@@ -62,7 +91,7 @@ format_actions! {
     ThematicBreak, on_thematic_break => ("action.thematic_break", MarkdownCommand::Block(BlockCommand::Convert(ParagraphStyle::ThematicBreak))),
 }
 
-gpui::actions!(m3_document, [FormatMarkdown]);
+gpui::actions!(m3_document, [FormatMarkdown, InsertImage]);
 
 pub(super) struct FormatPreview {
     command: PreparedCommand,
@@ -72,6 +101,8 @@ pub(super) struct FormatPreview {
 #[derive(Clone)]
 pub(super) struct MarkdownCommandCopy {
     pub(super) menu: SharedString,
+    pub(super) insert: SharedString,
+    image: SharedString,
     pub(super) format: SharedString,
     table: SharedString,
     apply: SharedString,
@@ -89,6 +120,8 @@ impl MarkdownCommandCopy {
         };
         Ok(Self {
             menu: text("menu.format")?,
+            insert: text("toolbar.insert")?,
+            image: text("context.insert_image")?,
             format: text("action.format_markdown")?,
             table: text("action.table_operations")?,
             apply: text("action.apply_markdown_format")?,
@@ -138,6 +171,15 @@ impl MarkdownCommand {
 }
 
 impl NativeDocumentWindow {
+    pub(super) fn insert_image_action(
+        &mut self,
+        _: &InsertImage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_insert_dialog(super::insert_dialog::InsertKind::Image, window, cx);
+    }
+
     pub(super) fn run_markdown_command(
         &mut self,
         command: MarkdownCommand,

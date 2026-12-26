@@ -8,22 +8,23 @@ use aline_app_core::{
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Pixels, Role, ScrollHandle,
-    SharedString, Stateful, Subscription, Window, auto, div, prelude::*, px, rgb, rgba,
+    SharedString, Stateful, Subscription, Window, div, prelude::*, px, rgb, rgba,
 };
 
 use super::focus_geometry::{focused_geometry, report_focus_geometry};
-use super::geometry::TOOLBAR_HEIGHT;
 use super::settings_store::SettingsStoreError;
 use super::text_field::{ChromeColors, TextField, TextFieldEvent};
 use super::theme_host::{ImportThemePackage, OpenThemeDirectory, RefreshThemes};
 use super::theme_style::NativeTheme;
-use super::{FocusNext, FocusPrevious, NativeDocumentWindow, NativeWindowCopy, shell, tokens};
+use super::toolbar_icons::icon;
+use super::{FocusNext, FocusPrevious, NativeDocumentWindow, NativeWindowCopy, tokens};
 use crate::application::settings_owner::{
     SettingsBegin, SettingsBeginError, SettingsGlobal, SettingsSettle,
 };
 
 mod appearance;
 mod information;
+mod layout;
 
 pub(super) use information::{ShowAbout, ShowShortcuts, help_menu};
 
@@ -456,15 +457,23 @@ impl NativeDocumentWindow {
     }
 
     pub(super) fn preferences_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        settings_button(
+        let name = label(&self.copy.translator, "settings.menu");
+        settings_control(
             &self.appearance,
             "open-preferences",
-            label(&self.copy.translator, "settings.menu"),
+            name.clone(),
             None,
             cx.listener(|this, _, window, cx| {
                 this.open_preferences(&OpenPreferences, window, cx);
             }),
         )
+        .size(px(34.))
+        .flex_none()
+        .px_0()
+        .justify_center()
+        .child(icon("M10 3H14L15 5L18 6L20 6L22 10L20 12L22 14L20 18L17 18L15 19L14 21H10L9 19L6 18L4 18L2 14L4 12L2 10L4 6L7 6L9 5ZM15 12A3 3 0 1 1 9 12A3 3 0 1 1 15 12Z")
+            .text_color(rgb(self.appearance.chrome("text", tokens::TEXT))))
+        .tooltip(move |_, cx| super::toolbar_icons::tooltip(name.clone(), cx))
         .track_focus(&self.settings_button_focus)
         .capture_any_mouse_down(cx.listener(|_, _, window, _| window.prevent_default()))
         .into_any_element()
@@ -492,6 +501,8 @@ impl NativeDocumentWindow {
         };
         if sections[index] != page.active_section {
             page.active_section = sections[index];
+            // 导航首项为品牌，其后每个分区恰好对应一行（含可选组标题）。
+            page.navigation.scroll_to_item(index + 1);
             cx.notify();
         }
     }
@@ -538,7 +549,11 @@ impl NativeDocumentWindow {
         }
     }
 
-    pub(super) fn render_preferences(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_preferences(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         self.prepare_theme_cards(cx);
         if let Some(preview) = self.render_theme_preview(cx) {
             return preview;
@@ -549,19 +564,18 @@ impl NativeDocumentWindow {
         };
         let text = |key| label(&self.copy.translator, key);
         let general = self.preferences.settings.effective().general;
-        let busy = self.preferences.writing();
+        let layout = layout::SettingsLayout::for_window(window.viewport_size().width.into());
         let rows = [
             ("settings.language_system", LanguagePreference::FollowSystem),
             ("settings.language_chinese", LanguagePreference::ZhCn),
             ("settings.language_english", LanguagePreference::En),
         ];
         let sections = PreferenceSection::visible(&self.preferences.settings);
-        let current_section = page.active_section.title();
         div()
             .key_context("M4Preferences")
             .size_full()
             .flex()
-            .flex_col()
+            .flex_row()
             .bg(rgb(self.appearance.chrome("surface", tokens::SURFACE)))
             .text_color(rgb(self.appearance.chrome("text", tokens::TEXT)))
             .on_action(cx.listener(Self::show_about))
@@ -590,98 +604,22 @@ impl NativeDocumentWindow {
                 window.focus_prev(cx);
                 this.reveal_preferences_focus(window, cx);
             }))
-            .child(
-                shell::toolbar_row(&self.appearance)
-                    .h(auto())
-                    .min_h(px(TOOLBAR_HEIGHT))
-                    .flex_shrink_0()
-                    .flex_wrap()
-                    .py_1()
-                    .child(
-                        settings_button(
-                            &self.appearance,
-                            "close-preferences",
-                            text("settings.back"),
-                            None,
-                            cx.listener(|this, _, window, cx| this.close_preferences(window, cx)),
-                        )
-                        .track_focus(&page.focus)
-                        .flex_shrink_0(),
-                    )
-                    .child(div().text_sm().child(text(current_section)))
-                    .child(div().flex_1())
-                    .child(settings_button(
-                        &self.appearance,
-                        "settings-shortcuts",
-                        text("settings.shortcuts"),
-                        None,
-                        cx.listener(|this, _, window, cx| {
-                            this.show_shortcuts(&ShowShortcuts, window, cx)
-                        }),
-                    ))
-                    .child(settings_button(
-                        &self.appearance,
-                        "settings-about",
-                        text("settings.about"),
-                        None,
-                        cx.listener(|this, _, window, cx| this.show_about(&ShowAbout, window, cx)),
-                    ))
-                    .when(busy, |row| row.child(text("settings.saving"))),
-            )
-            .when_some(
-                self.state.feedback.filter(|key| {
-                    key.starts_with("settings.save_")
-                        || key.starts_with("diagram.")
-                        || *key == "theme.requested_unavailable"
-                }),
-                |page, key| page.child(div().px_3().py_1().text_sm().child(text(key))),
-            )
+            .child(self.settings_navigation(layout, page, &sections, cx))
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .flex()
-                    .child(
-                        div()
-                            .flex_initial()
-                            .w(px(160.0))
-                            .border_r_1()
-                            .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
-                            .p_4()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .id("settings-navigation")
-                            .overflow_y_scroll()
-                            .track_scroll(&page.navigation)
-                            .children(sections.iter().copied().enumerate().flat_map(
-                                |(index, section)| {
-                                    let group = match index {
-                                        0 => Some("settings.application_group"),
-                                        6 => Some("settings.plugin_group"),
-                                        _ => None,
-                                    };
-                                    let key = section.title();
-                                    let heading = group.map(|key| {
-                                        div().text_sm().child(text(key)).into_any_element()
-                                    });
-                                    let button = settings_button(
-                                        &self.appearance,
-                                        key,
-                                        text(key),
-                                        Some(page.active_section == section),
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Some(page) = &mut this.preferences.page {
-                                                page.active_section = section;
-                                                page.sections.scroll_to_top_of_item(index);
-                                                cx.notify();
-                                            }
-                                        }),
-                                    )
-                                    .into_any_element();
-                                    heading.into_iter().chain([button])
-                                },
-                            )),
+                    .flex_col()
+                    .child(self.settings_header(page, layout))
+                    .when_some(
+                        self.state.feedback.filter(|key| {
+                            key.starts_with("settings.save_")
+                                || key.starts_with("diagram.")
+                                || *key == "theme.requested_unavailable"
+                        }),
+                        |page, key| page.child(div().px_3().py_1().text_sm().child(text(key))),
                     )
                     .child(
                         div()
@@ -698,7 +636,10 @@ impl NativeDocumentWindow {
                                     });
                                 });
                             }))
-                            .p_6()
+                            .min_h_0()
+                            .px(px(layout.gutter))
+                            .pt(px(layout.top))
+                            .pb(px(48.))
                             .children(sections.into_iter().map(|section| {
                                 match section {
                                     PreferenceSection::General => div()
@@ -724,38 +665,12 @@ impl NativeDocumentWindow {
                                                 )
                                             }),
                                         ))
-                                        .child(
-                                            div()
-                                                .mt_5()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .child(text("settings.autosave")),
-                                                )
-                                                .child(settings_button(
-                                                    &self.appearance,
-                                                    "settings-autosave",
-                                                    text(if general.autosave {
-                                                        "settings.enabled"
-                                                    } else {
-                                                        "settings.disabled"
-                                                    }),
-                                                    Some(general.autosave),
-                                                    cx.listener(|this, _, window, cx| {
-                                                        let mut candidate =
-                                                            this.preferences.settings.clone();
-                                                        candidate.general.autosave = Some(
-                                                            !candidate.effective().general.autosave,
-                                                        );
-                                                        this.save_preferences(
-                                                            candidate, window, cx,
-                                                        );
-                                                    }),
-                                                )),
-                                        )
+                                        .child(self.setting_switch(
+                                            "settings.autosave",
+                                            general.autosave,
+                                            SettingsField::Autosave,
+                                            cx,
+                                        ))
                                         .child(div().mt_5().child(settings_button(
                                             &self.appearance,
                                             "settings-reset-general",
@@ -1217,29 +1132,37 @@ impl NativeDocumentWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let translator = &self.copy.translator;
+        let state = if enabled {
+            "settings.enabled"
+        } else {
+            "settings.disabled"
+        };
+        let border = self.appearance.chrome("border", tokens::BORDER);
+        let track = if enabled {
+            self.appearance.chrome("accent", tokens::ACCENT)
+        } else {
+            border
+        };
         div()
             .flex()
             .items_center()
-            .gap_2()
-            .mt_2()
-            .child(label(translator, key))
+            .gap_3()
+            .py_3()
+            .border_b_1()
+            .border_color(rgb(border))
+            .text_size(px(13.))
+            .child(div().flex_1().min_w_0().child(label(translator, key)))
             .child(
-                settings_button(
+                settings_control(
                     &self.appearance,
                     key,
-                    label(
-                        translator,
-                        if enabled {
-                            "settings.enabled"
-                        } else {
-                            "settings.disabled"
-                        },
-                    ),
-                    Some(enabled),
+                    label(translator, key),
+                    None,
                     cx.listener(move |this, _, window, cx| {
                         let mut candidate = this.preferences.settings.clone();
                         let value = Some(!enabled);
                         match field {
+                            SettingsField::Autosave => candidate.general.autosave = value,
                             SettingsField::BodyWrap => candidate.editor.body_wrap = value,
                             SettingsField::SourceWrap => candidate.editor.source_wrap = value,
                             SettingsField::CodeWrap => candidate.editor.code_wrap = value,
@@ -1256,7 +1179,31 @@ impl NativeDocumentWindow {
                         this.save_preferences(candidate, window, cx);
                     }),
                 )
-                .aria_label(label(translator, key)),
+                .role(Role::Switch)
+                .aria_toggled(enabled.into())
+                .flex_none()
+                .px_1()
+                .gap_2()
+                .text_xs()
+                .text_color(rgb(self.appearance.chrome("muted", tokens::SECONDARY)))
+                .child(label(translator, state))
+                .child(
+                    div()
+                        .w(px(40.))
+                        .h(px(22.))
+                        .flex()
+                        .items_center()
+                        .when(enabled, |track| track.justify_end())
+                        .px(px(2.))
+                        .rounded_full()
+                        .bg(rgb(track))
+                        .child(
+                            div()
+                                .size(px(18.))
+                                .rounded_full()
+                                .bg(rgb(tokens::INK_ON_DARK)),
+                        ),
+                ),
             )
             .into_any_element()
     }
@@ -1770,6 +1717,16 @@ pub(super) fn settings_button(
     selected: Option<bool>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<gpui::Div> {
+    settings_control(theme, id, label.clone(), selected, on_click).child(label)
+}
+
+fn settings_control(
+    theme: &NativeTheme,
+    id: &'static str,
+    label: SharedString,
+    selected: Option<bool>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<gpui::Div> {
     // 颜色跟随有效主题的 application.colors；缺失时回退到 M1 白天值。
     // 激活底色与悬停底色的 alpha 与白天 ACCENT_SOFT / HOVER 一致。
     let text = theme.chrome("text", tokens::TEXT);
@@ -1781,7 +1738,7 @@ pub(super) fn settings_button(
         .focusable()
         .tab_stop(true)
         .role(Role::Button)
-        .aria_label(label.clone())
+        .aria_label(label)
         .when_some(selected, |button, selected| button.aria_selected(selected))
         .flex()
         .items_center()
@@ -1798,7 +1755,6 @@ pub(super) fn settings_button(
             button.bg(rgba(accent_soft)).text_color(rgb(accent))
         })
         .on_click(on_click)
-        .child(label)
 }
 
 impl NativeDocumentWindow {

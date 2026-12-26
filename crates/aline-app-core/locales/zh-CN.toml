@@ -13,6 +13,15 @@ selecting = "请选择一个 Markdown 文档…"
 loading = "正在读取 Markdown 文档…"
 readonly = "M1 阶段仅支持只读。"
 
+[toolbar]
+visual_only = "请切换到可视化模式再应用此格式。"
+find_focus = "请先将焦点移回文档。"
+more = "更多格式与插入"
+paragraph = "段落"
+insert = "插入"
+image = "图片预览中不能编辑文本。"
+table = "请先将光标移到表格内。"
+
 [action]
 table_operations = "表格操作"
 table_insert_above = "在上方插入行"
