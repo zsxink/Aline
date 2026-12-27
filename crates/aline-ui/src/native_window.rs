@@ -8447,14 +8447,14 @@ impl Render for NativeDocumentWindow {
                 .flex_col()
                 .bg(self.appearance.window_background())
                 .when(cfg!(target_os = "macos"), |root| {
-                    root.child(
+                    root.child(shell::window_drag_area(
                         div()
                             .flex()
                             .flex_none()
                             .h(px(32.))
                             .w_full()
-                            .child(shell::title_drag_space()),
-                    )
+                            .child(shell::title_bar_spacer()),
+                    ))
                 })
                 .child(div().flex_1().min_h_0().child(page))
                 .into_any_element();

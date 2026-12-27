@@ -145,23 +145,26 @@ impl NativeDocumentWindow {
                 cx,
             ));
 
-        div()
-            .flex_none()
-            .h(px(TAB_BAR_HEIGHT))
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_stretch()
-            .pl(px(12.0))
-            .rounded_t(px(12.0))
-            .bg(canvas)
-            .border_b_1()
-            .border_color(border)
-            .overflow_hidden()
-            .text_size(px(12.0))
-            .text_color(text)
-            .child(strip)
-            .child(actions)
+        // 整行空白与标签间隙可拖动窗口；标签与右侧按钮在按下时 prevent_default，不触发拖动。
+        super::shell::window_drag_area(
+            div()
+                .flex_none()
+                .h(px(TAB_BAR_HEIGHT))
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .pl(px(12.0))
+                .rounded_t(px(12.0))
+                .bg(canvas)
+                .border_b_1()
+                .border_color(border)
+                .overflow_hidden()
+                .text_size(px(12.0))
+                .text_color(text)
+                .child(strip)
+                .child(actions),
+        )
     }
 
     /// 单个标签：文件图标、名称、修改标识与关闭控件，底线只标识当前标签。

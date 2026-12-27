@@ -1263,12 +1263,13 @@ impl NativeDocumentWindow {
             .overflow_hidden()
             .bg(rgb(self.appearance.chrome("sidebar", tokens::SURFACE)))
             .px(px(11.0_f32.min(width / 2.0)))
-            .child(
+            .child(super::shell::window_drag_area(
                 super::shell::brand(self.brand.clone(), self.copy.title.clone())
+                    .w_full()
                     .h(px(34.0))
                     .pl(px(7.0))
                     .mb(px(10.0)),
-            )
+            ))
             .child(self.render_sidebar_switch(cx))
             .child(content)
             .child(self.render_sidebar_footer(width, cx))

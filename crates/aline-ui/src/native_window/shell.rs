@@ -18,35 +18,44 @@ pub(super) fn brand_icon() -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Png, BRAND_ICON.to_vec()))
 }
 
-/// 工具栏行：macOS 左侧避开原生红绿灯，空白区负责移动窗口。
+/// 工具栏行：macOS 左侧避开原生红绿灯；整行空白与间隙可拖动窗口。
 pub(super) fn toolbar_row(theme: &NativeTheme) -> Div {
-    div()
-        .h(px(TOOLBAR_HEIGHT))
-        .w_full()
-        .flex()
-        .items_center()
-        .gap(px(1.0))
-        .pl(px(if cfg!(target_os = "macos") { 86. } else { 8. }))
-        .pr(px(8.))
-        .flex_none()
-        .bg(rgb(theme.chrome("toolbar", tokens::SURFACE)))
-        .overflow_hidden()
+    window_drag_area(
+        div()
+            .h(px(TOOLBAR_HEIGHT))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(1.0))
+            .pl(px(if cfg!(target_os = "macos") { 86. } else { 8. }))
+            .pr(px(8.))
+            .flex_none()
+            .bg(rgb(theme.chrome("toolbar", tokens::SURFACE)))
+            .overflow_hidden(),
+    )
 }
 
-/// 只在空白区接管拖动，避免按下按钮或编辑区时启动窗口拖动。
-pub(super) fn title_drag_space() -> Div {
-    div()
-        .flex_1()
-        .h_full()
-        .when(cfg!(target_os = "macos"), |area| {
-            area.on_mouse_down(gpui::MouseButton::Left, |event, window, _| {
-                if event.click_count == 2 {
-                    window.titlebar_double_click();
-                } else {
-                    window.start_window_move();
-                }
-            })
+/// 窗口 chrome 区域（工具栏整行、侧栏品牌行、标签栏空白、设置页顶条）共用的拖动接管：
+/// 左键按下开始窗口拖动，双击执行系统标题栏双击动作。按钮等可交互子元素在鼠标按下时
+/// 调用 `prevent_default`（捕获阶段或自动聚焦），这里据此跳过，避免点按钮时误启动拖动。
+pub(super) fn window_drag_area(area: Div) -> Div {
+    area.when(cfg!(target_os = "macos"), |area| {
+        area.on_mouse_down(gpui::MouseButton::Left, |event, window, _| {
+            if window.default_prevented() {
+                return;
+            }
+            if event.click_count == 2 {
+                window.titlebar_double_click();
+            } else {
+                window.start_window_move();
+            }
         })
+    })
+}
+
+/// 顶栏或设置页顶条中占满剩余宽度的空白；所在容器由 [`window_drag_area`] 接管拖动。
+pub(super) fn title_bar_spacer() -> Div {
+    div().flex_1().h_full()
 }
 
 /// 内容区：占据剩余高度，内部保留一排容器以便后续插入侧栏列。

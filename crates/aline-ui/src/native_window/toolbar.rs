@@ -365,8 +365,8 @@ impl NativeDocumentWindow {
                         .child(self.copy.readonly.clone()),
                 )
             })
-            // 图片预览工具条可横滚，不能吃掉所有窗口拖动空间。
-            .child(shell::title_drag_space().min_w(px(if tight && cancel { 16. } else { 32. })))
+            // 图片预览工具条可横滚，右侧至少保留一段空白供拖动窗口。
+            .child(shell::title_bar_spacer().min_w(px(if tight && cancel { 16. } else { 32. })))
     }
 
     fn tool_button(
