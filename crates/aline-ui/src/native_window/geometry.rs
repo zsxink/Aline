@@ -1,18 +1,13 @@
 //! 主窗口区域几何的唯一来源；纯数值，不依赖 GPUI、窗口或任何可变状态。
 //!
-//! 布局结构与以下数值来自 `docs/prototype/legacy/` 的 CSS（`#app` 网格行高
-//! 44/36/1fr/28、`.editor` 的 `max-width:880px` 与 `padding:40px 56px 100px`、
-//! 正文 `16px/1.75`，以及 900px/600px 两档媒体查询），按 UI §3.3 与 §4.1 作为
-//! **实验候选**：本模块只提供取数起点，冻结与否由 V-09 实测裁决。
-//!
-//! `SCROLLBAR_WIDTH`、`MIN_TEXT_WIDTH` 与窄窗收缩规则是本实现的实验候选：原型只用
-//! `scrollbar-width:thin` 等相对表述，没有给出这些像素值。
-//!
-//! 盒模型：原型的 `box-sizing:border-box` 生效，因此内容列的 880px **含**
-//! 水平内边距，正文宽度是列宽减去两侧内边距。
+//! 新版原型的顶栏与画布共用这组尺寸，绘制、正文排版和图片适应必须同步。
+//! 尺寸按 UI §3.3 作为 V-09 实验候选。
 
-/// 工具栏行高度（原型 44px）。
-pub(super) const TOOLBAR_HEIGHT: f32 = 44.0;
+/// 内嵌画布外缘，侧栏显示时左边由侧栏自身留白。
+pub(super) const CANVAS_INSET: f32 = 6.0;
+
+/// 紧凑工具栏包含 macOS 原生窗口控件。
+pub(super) const TOOLBAR_HEIGHT: f32 = 38.0;
 
 /// 标签栏行高度（原型 36px，UI §4.1）。
 pub(super) const TAB_BAR_HEIGHT: f32 = 36.0;
@@ -20,8 +15,8 @@ pub(super) const TAB_BAR_HEIGHT: f32 = 36.0;
 /// 状态栏行高度（原型 28px）。
 pub(super) const STATUSBAR_HEIGHT: f32 = 28.0;
 
-/// 内容列最大宽度（原型 880px，含水平内边距）。
-pub(super) const CONTENT_MAX_WIDTH: f32 = 880.0;
+/// 内容列最大宽度（含水平内边距，宽窗正文 678px）。
+pub(super) const CONTENT_MAX_WIDTH: f32 = 790.0;
 
 /// 正文最小宽度；窗口窄到放不下时先收内边距，再退到此宽度。
 pub(super) const MIN_TEXT_WIDTH: f32 = 64.0;
@@ -98,14 +93,14 @@ pub(super) fn content_metrics(window_width: f32, area_width: f32) -> ContentMetr
     }
 }
 
-/// 图片预览视口：窗口逻辑尺寸减去工具栏、标签栏与状态栏行高，下限 1。
+/// 图片预览视口：窗口逻辑尺寸减去工具栏、标签栏、状态栏行高和画布底部留白，下限 1。
 ///
 /// 预览视口只按窗口与固定行高计算，不含通知条；通知条出现时实际可见
 /// 区域更小，适应重算在下一帧按此值收敛。
 pub(super) fn preview_viewport(width: f32, height: f32) -> (f32, f32) {
     (
         width.max(1.0),
-        (height - TOOLBAR_HEIGHT - TAB_BAR_HEIGHT - STATUSBAR_HEIGHT).max(1.0),
+        (height - TOOLBAR_HEIGHT - TAB_BAR_HEIGHT - STATUSBAR_HEIGHT - CANVAS_INSET).max(1.0),
     )
 }
 
@@ -126,14 +121,14 @@ mod tests {
     fn wide_window_uses_prototype_column_and_text_width() {
         let metrics = content_metrics(1200.0, 1200.0);
 
-        assert_eq!(TOOLBAR_HEIGHT, 44.0);
+        assert_eq!(TOOLBAR_HEIGHT, 38.0);
         assert_eq!(STATUSBAR_HEIGHT, 28.0);
-        assert_eq!(CONTENT_MAX_WIDTH, 880.0);
+        assert_eq!(CONTENT_MAX_WIDTH, 790.0);
         assert_eq!(BODY_FONT_SIZE, 16.0);
         assert_eq!(BODY_LINE_HEIGHT, 28.0);
-        assert_eq!(metrics.column_width, 880.0);
+        assert_eq!(metrics.column_width, 790.0);
         assert_eq!(metrics.padding_x, 56.0);
-        assert_eq!(metrics.text_width, 768.0);
+        assert_eq!(metrics.text_width, 678.0);
         assert_eq!(metrics.padding_top, 40.0);
         assert_eq!(metrics.padding_bottom, 100.0);
     }
@@ -200,7 +195,7 @@ mod tests {
         assert_eq!(width, 1200.0);
         assert_eq!(
             height,
-            800.0 - TOOLBAR_HEIGHT - TAB_BAR_HEIGHT - STATUSBAR_HEIGHT
+            800.0 - TOOLBAR_HEIGHT - TAB_BAR_HEIGHT - STATUSBAR_HEIGHT - CANVAS_INSET
         );
 
         let (_, tiny) = preview_viewport(100.0, 10.0);
@@ -213,7 +208,7 @@ mod tests {
             let width = window - sidebar;
             let (panel_width, top) = tab_list_metrics(width);
             assert!(panel_width + 2. * TAB_LIST_INSET <= width);
-            assert_eq!(top, 82.);
+            assert_eq!(top, 76.);
             assert_eq!(preview_viewport(width, 700.), (width, 592.));
         }
         assert_eq!(tab_list_metrics(430.).0, 320.);

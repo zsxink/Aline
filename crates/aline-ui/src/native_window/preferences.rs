@@ -197,6 +197,9 @@ struct SettingsPage {
     navigation: ScrollHandle,
     sections: ScrollHandle,
     active_section: PreferenceSection,
+    layout_width: gpui::Pixels,
+    // 用于区分随主题显示的旧值和用户正在输入的草稿。
+    displayed_typography: (f32, f32),
     image_directory: Entity<TextField>,
     image_directory_invalid: bool,
     _image_directory_events: Subscription,
@@ -424,6 +427,8 @@ impl NativeDocumentWindow {
             navigation: ScrollHandle::new(),
             sections: ScrollHandle::new(),
             active_section: PreferenceSection::General,
+            layout_width: window.viewport_size().width,
+            displayed_typography: (body_size_value, line_height_value),
             image_directory,
             image_directory_invalid: false,
             _image_directory_events: image_directory_events,
@@ -467,12 +472,12 @@ impl NativeDocumentWindow {
                 this.open_preferences(&OpenPreferences, window, cx);
             }),
         )
-        .size(px(34.))
+        .w(px(super::toolbar::BUTTON_WIDTH)).h(px(super::toolbar::BUTTON_HEIGHT))
         .flex_none()
         .px_0()
         .justify_center()
         .child(icon("M10 3H14L15 5L18 6L20 6L22 10L20 12L22 14L20 18L17 18L15 19L14 21H10L9 19L6 18L4 18L2 14L4 12L2 10L4 6L7 6L9 5ZM15 12A3 3 0 1 1 9 12A3 3 0 1 1 15 12Z")
-            .text_color(rgb(self.appearance.chrome("text", tokens::TEXT))))
+            .size(px(super::toolbar::ICON_SIZE)).text_color(rgb(self.appearance.chrome("muted", tokens::SECONDARY))))
         .tooltip(move |_, cx| super::toolbar_icons::tooltip(name.clone(), cx))
         .track_focus(&self.settings_button_focus)
         .capture_any_mouse_down(cx.listener(|_, _, window, _| window.prevent_default()))
@@ -559,6 +564,20 @@ impl NativeDocumentWindow {
             return preview;
         }
         self.prepare_theme_preview_focus(cx);
+        self.sync_theme_typography(cx);
+        let sections = PreferenceSection::visible(&self.preferences.settings);
+        if let Some(page) = &mut self.preferences.page
+            && page.layout_width != window.viewport_size().width
+        {
+            page.layout_width = window.viewport_size().width;
+            // 主题卡换行会改变后续分区的纵坐标，按分区重定位。
+            if let Some(index) = sections
+                .iter()
+                .position(|section| *section == page.active_section)
+            {
+                page.sections.scroll_to_top_of_item(index);
+            }
+        }
         let Some(page) = &self.preferences.page else {
             return div().into_any_element();
         };
@@ -570,13 +589,13 @@ impl NativeDocumentWindow {
             ("settings.language_chinese", LanguagePreference::ZhCn),
             ("settings.language_english", LanguagePreference::En),
         ];
-        let sections = PreferenceSection::visible(&self.preferences.settings);
         div()
             .key_context("M4Preferences")
             .size_full()
             .flex()
             .flex_row()
-            .bg(rgb(self.appearance.chrome("surface", tokens::SURFACE)))
+            .bg(rgb(self.appearance.chrome("window", tokens::SURFACE)))
+            .text_size(px(13.))
             .text_color(rgb(self.appearance.chrome("text", tokens::TEXT)))
             .on_action(cx.listener(Self::show_about))
             .on_action(cx.listener(Self::show_shortcuts))
@@ -612,6 +631,11 @@ impl NativeDocumentWindow {
                     .min_h_0()
                     .flex()
                     .flex_col()
+                    .mr(px(6.))
+                    .mb(px(6.))
+                    .rounded(px(12.))
+                    .overflow_hidden()
+                    .bg(rgb(self.appearance.chrome("surface", tokens::SURFACE)))
                     .child(self.settings_header(page, layout))
                     .when_some(
                         self.state.feedback.filter(|key| {
@@ -641,48 +665,47 @@ impl NativeDocumentWindow {
                             .pt(px(layout.top))
                             .pb(px(48.))
                             .children(sections.into_iter().map(|section| {
-                                match section {
+                                let content = match section {
                                     PreferenceSection::General => div()
-                                        .child(div().text_xl().child(text("settings.general")))
                                         .child(
-                                            div().mt_5().text_sm().child(text("settings.language")),
-                                        )
-                                        .child(div().mt_2().flex().flex_wrap().gap_2().children(
-                                            rows.into_iter().map(|(key, choice)| {
-                                                settings_button(
-                                                    &self.appearance,
-                                                    key,
-                                                    text(key),
-                                                    Some(choice == general.language),
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        let mut candidate =
-                                                            this.preferences.settings.clone();
-                                                        candidate.general.language = Some(choice);
-                                                        this.save_preferences(
-                                                            candidate, window, cx,
-                                                        );
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .justify_between()
+                                                .gap_2()
+                                                .py_2()
+                                                .child(text("settings.language"))
+                                                .child(div().flex().flex_wrap().gap_1().children(
+                                                    rows.into_iter().map(|(key, choice)| {
+                                                        settings_button(
+                                                            &self.appearance,
+                                                            key,
+                                                            text(key),
+                                                            Some(choice == general.language),
+                                                            cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    let mut candidate = this
+                                                                        .preferences
+                                                                        .settings
+                                                                        .clone();
+                                                                    candidate.general.language =
+                                                                        Some(choice);
+                                                                    this.save_preferences(
+                                                                        candidate, window, cx,
+                                                                    );
+                                                                },
+                                                            ),
+                                                        )
                                                     }),
-                                                )
-                                            }),
-                                        ))
+                                                )),
+                                        )
                                         .child(self.setting_switch(
                                             "settings.autosave",
                                             general.autosave,
                                             SettingsField::Autosave,
                                             cx,
                                         ))
-                                        .child(div().mt_5().child(settings_button(
-                                            &self.appearance,
-                                            "settings-reset-general",
-                                            text("settings.reset_general"),
-                                            None,
-                                            cx.listener(|this, _, window, cx| {
-                                                let mut candidate =
-                                                    this.preferences.settings.clone();
-                                                candidate.general = Default::default();
-                                                this.save_preferences(candidate, window, cx);
-                                            }),
-                                        )))
                                         .into_any_element(),
                                     PreferenceSection::Appearance => {
                                         self.render_appearance_settings(cx)
@@ -694,11 +717,7 @@ impl NativeDocumentWindow {
                                         self.render_image_directory(page, cx)
                                     }
                                     PreferenceSection::Advanced => {
-                                        let panel = section_panel(
-                                            self.appearance.chrome("border", tokens::BORDER),
-                                            "settings-advanced",
-                                            text("settings.advanced"),
-                                        );
+                                        let panel = div().py_2();
                                         let keys = advanced_guidance_keys();
                                         if keys.is_empty() {
                                             panel
@@ -710,9 +729,21 @@ impl NativeDocumentWindow {
                                                 .fold(panel, |panel, (index, key)| {
                                                     panel.child(
                                                         div()
-                                                            .when(index == 0, |row| row.mt_3())
-                                                            .when(index > 0, |row| row.mt_2())
-                                                            .text_sm()
+                                                            .when(index == 0, |row| {
+                                                                row.font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                            })
+                                                            .when(index > 0, |row| {
+                                                                row.mt_2()
+                                                                    .text_size(px(12.))
+                                                                    .text_color(rgb(self
+                                                                        .appearance
+                                                                        .chrome(
+                                                                            "muted",
+                                                                            tokens::SECONDARY,
+                                                                        )))
+                                                            })
                                                             .child(text(key)),
                                                     )
                                                 })
@@ -722,9 +753,7 @@ impl NativeDocumentWindow {
                                     PreferenceSection::Plugins => {
                                         self.render_plugin_preferences(cx)
                                     }
-                                    PreferenceSection::Mermaid => {
-                                        self.render_diagram_preferences(cx)
-                                    }
+                                    PreferenceSection::Mermaid => self.render_diagram_preferences(),
                                     PreferenceSection::Export => div()
                                         .child(self.render_export_preferences(cx))
                                         .children(self.render_pdf_margins(cx))
@@ -733,7 +762,8 @@ impl NativeDocumentWindow {
                                     PreferenceSection::Highlight => {
                                         self.render_highlight_settings(cx)
                                     }
-                                }
+                                };
+                                self.settings_section(section, content, cx)
                             })),
                     ),
             )
@@ -754,6 +784,7 @@ impl NativeDocumentWindow {
         use HighlightThemeChoice::{Fixed, FollowApp};
         let themes = [
             ("settings.follow_app", FollowApp),
+            ("settings.aline", Fixed(ThemeFamily::Aline)),
             ("settings.github", Fixed(ThemeFamily::GitHub)),
             ("settings.notion", Fixed(ThemeFamily::Notion)),
             ("settings.vue", Fixed(ThemeFamily::Vue)),
@@ -766,12 +797,6 @@ impl NativeDocumentWindow {
             ("settings.sepia", HighlightModeChoice::Sepia),
         ];
         div()
-            .id("highlight-settings")
-            .mt_6()
-            .pt_5()
-            .border_t_1()
-            .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
-            .child(div().text_xl().child(text("settings.highlight")))
             .child(
                 div()
                     .child(
@@ -841,52 +866,42 @@ impl NativeDocumentWindow {
                             })),
                     ),
             )
-            .child(self.reset_button(Section::Highlight, cx))
             .into_any_element()
     }
 
     fn render_theme_tools(&self, cx: &mut Context<Self>) -> AnyElement {
         let text = |key| label(&self.copy.translator, key);
         div()
-            .mt_6()
-            .pt_5()
-            .border_t_1()
-            .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
-            .child(div().text_xl().child(text("theme.menu")))
-            .child(
-                div()
-                    .mt_2()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(settings_button(
-                        &self.appearance,
-                        "settings-import-theme",
-                        text("theme.import_package"),
-                        None,
-                        cx.listener(|this, _, window, cx| {
-                            this.import_theme_package(&ImportThemePackage, window, cx);
-                        }),
-                    ))
-                    .child(settings_button(
-                        &self.appearance,
-                        "settings-open-theme-folder",
-                        text("theme.open_directory"),
-                        None,
-                        cx.listener(|this, _, window, cx| {
-                            this.open_theme_directory(&OpenThemeDirectory, window, cx);
-                        }),
-                    ))
-                    .child(settings_button(
-                        &self.appearance,
-                        "settings-refresh-themes",
-                        text("theme.refresh"),
-                        None,
-                        cx.listener(|this, _, window, cx| {
-                            this.refresh_themes(&RefreshThemes, window, cx);
-                        }),
-                    )),
-            )
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .child(settings_button(
+                &self.appearance,
+                "settings-import-theme",
+                text("theme.import_package"),
+                None,
+                cx.listener(|this, _, window, cx| {
+                    this.import_theme_package(&ImportThemePackage, window, cx);
+                }),
+            ))
+            .child(settings_button(
+                &self.appearance,
+                "settings-open-theme-folder",
+                text("theme.open_directory"),
+                None,
+                cx.listener(|this, _, window, cx| {
+                    this.open_theme_directory(&OpenThemeDirectory, window, cx);
+                }),
+            ))
+            .child(settings_button(
+                &self.appearance,
+                "settings-refresh-themes",
+                text("theme.refresh"),
+                None,
+                cx.listener(|this, _, window, cx| {
+                    this.refresh_themes(&RefreshThemes, window, cx);
+                }),
+            ))
             .into_any_element()
     }
 
@@ -908,11 +923,6 @@ impl NativeDocumentWindow {
         let text = |key| label(&self.copy.translator, key);
         let editor = self.preferences.settings.effective().editor;
         div()
-            .mt_6()
-            .pt_5()
-            .border_t_1()
-            .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
-            .child(div().text_xl().child(text("settings.editor")))
             .child(self.setting_switch(
                 "settings.body_wrap",
                 editor.body_wrap,
@@ -953,7 +963,6 @@ impl NativeDocumentWindow {
                         cx.listener(|this, _, window, cx| this.submit_source_threshold(window, cx)),
                     )),
             )
-            .child(self.reset_button(Section::Editor, cx))
             .when(page.threshold_invalid, |row| {
                 row.child(
                     div()
@@ -1026,82 +1035,67 @@ impl NativeDocumentWindow {
 
     fn render_plugin_preferences(&self, cx: &mut Context<Self>) -> AnyElement {
         let overrides = self.preferences.settings.effective().plugins;
-        section_panel(
-            self.appearance.chrome("border", tokens::BORDER),
-            "settings-plugins",
-            label(&self.copy.translator, "settings.plugins"),
-        )
-        .children(
-            [
-                (
-                    "settings.plugin_mermaid",
-                    overrides.mermaid,
-                    SettingsField::MermaidEnabled,
-                ),
-                (
-                    "settings.plugin_table",
-                    overrides.table,
-                    SettingsField::TableEnabled,
-                ),
-                (
-                    "settings.plugin_export",
-                    overrides.export,
-                    SettingsField::ExportEnabled,
-                ),
-                (
-                    "settings.plugin_math",
-                    overrides.math,
-                    SettingsField::MathEnabled,
-                ),
-                (
-                    "settings.plugin_highlight",
-                    overrides.highlight,
-                    SettingsField::HighlightEnabled,
-                ),
-                (
-                    "settings.plugin_image_preview",
-                    overrides.image_preview,
-                    SettingsField::ImagePreviewEnabled,
-                ),
-            ]
-            .map(|(key, enabled, field)| self.setting_switch(key, enabled, field, cx)),
-        )
-        .child(self.reset_button(Section::Plugins, cx))
-        .into_any_element()
+        div()
+            .children(
+                [
+                    (
+                        "settings.plugin_mermaid",
+                        overrides.mermaid,
+                        SettingsField::MermaidEnabled,
+                    ),
+                    (
+                        "settings.plugin_table",
+                        overrides.table,
+                        SettingsField::TableEnabled,
+                    ),
+                    (
+                        "settings.plugin_export",
+                        overrides.export,
+                        SettingsField::ExportEnabled,
+                    ),
+                    (
+                        "settings.plugin_math",
+                        overrides.math,
+                        SettingsField::MathEnabled,
+                    ),
+                    (
+                        "settings.plugin_highlight",
+                        overrides.highlight,
+                        SettingsField::HighlightEnabled,
+                    ),
+                    (
+                        "settings.plugin_image_preview",
+                        overrides.image_preview,
+                        SettingsField::ImagePreviewEnabled,
+                    ),
+                ]
+                .map(|(key, enabled, field)| self.setting_switch(key, enabled, field, cx)),
+            )
+            .into_any_element()
     }
 
     fn render_formula_preferences(&self, cx: &mut Context<Self>) -> AnyElement {
         let translator = &self.copy.translator;
-        section_panel(
-            self.appearance.chrome("border", tokens::BORDER),
-            "settings-formula",
-            label(translator, "formula.menu"),
-        )
-        .child(action_choices(
-            &self.appearance,
-            self.formula_settings.options(translator),
-        ))
-        .children(self.render_formula_color(cx))
-        .child(self.reset_button(Section::Formula, cx))
-        .into_any_element()
+        div()
+            .child(action_choices(
+                &self.appearance,
+                self.formula_settings.options(translator),
+            ))
+            .children(self.render_formula_color(cx))
+            .into_any_element()
     }
 
-    fn render_diagram_preferences(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_diagram_preferences(&self) -> AnyElement {
         let translator = &self.copy.translator;
-        section_panel(
-            self.appearance.chrome("border", tokens::BORDER),
-            "settings-diagram",
-            label(translator, "diagram.menu"),
-        )
-        .child(action_choices(
-            &self.appearance,
-            self.diagram_settings.options(translator),
-        ))
-        .child(self.reset_button(Section::Diagram, cx))
-        .into_any_element()
+        div()
+            .child(action_choices(
+                &self.appearance,
+                self.diagram_settings.options(translator),
+            ))
+            .into_any_element()
     }
 
-    pub(super) fn reset_button(&self, section: Section, cx: &mut Context<Self>) -> AnyElement {
+    fn reset_button(&self, section: Section, cx: &mut Context<Self>) -> AnyElement {
         settings_button(
             &self.appearance,
             "reset-settings-section",
@@ -1120,7 +1114,8 @@ impl NativeDocumentWindow {
                 this.save_preferences(candidate, window, cx);
             }),
         )
-        .mt_4()
+        .text_size(px(11.5))
+        .text_color(rgb(self.appearance.chrome("muted", tokens::SECONDARY)))
         .into_any_element()
     }
 
@@ -1132,11 +1127,6 @@ impl NativeDocumentWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let translator = &self.copy.translator;
-        let state = if enabled {
-            "settings.enabled"
-        } else {
-            "settings.disabled"
-        };
         let border = self.appearance.chrome("border", tokens::BORDER);
         let track = if enabled {
             self.appearance.chrome("accent", tokens::ACCENT)
@@ -1147,9 +1137,14 @@ impl NativeDocumentWindow {
             .flex()
             .items_center()
             .gap_3()
-            .py_3()
-            .border_b_1()
-            .border_color(rgb(border))
+            .py_2()
+            .when(
+                !matches!(
+                    field,
+                    SettingsField::MermaidEnabled | SettingsField::BodyWrap
+                ),
+                |row| row.border_t_1().border_color(rgb(border)),
+            )
             .text_size(px(13.))
             .child(div().flex_1().min_w_0().child(label(translator, key)))
             .child(
@@ -1186,11 +1181,10 @@ impl NativeDocumentWindow {
                 .gap_2()
                 .text_xs()
                 .text_color(rgb(self.appearance.chrome("muted", tokens::SECONDARY)))
-                .child(label(translator, state))
                 .child(
                     div()
-                        .w(px(40.))
-                        .h(px(22.))
+                        .w(px(30.))
+                        .h(px(18.))
                         .flex()
                         .items_center()
                         .when(enabled, |track| track.justify_end())
@@ -1199,7 +1193,7 @@ impl NativeDocumentWindow {
                         .bg(rgb(track))
                         .child(
                             div()
-                                .size(px(18.))
+                                .size(px(14.))
                                 .rounded_full()
                                 .bg(rgb(tokens::INK_ON_DARK)),
                         ),
@@ -1210,37 +1204,32 @@ impl NativeDocumentWindow {
 
     fn render_image_directory(&self, page: &SettingsPage, cx: &mut Context<Self>) -> AnyElement {
         let text = |key| label(&self.copy.translator, key);
-        section_panel(
-            self.appearance.chrome("border", tokens::BORDER),
-            "settings-images",
-            text("settings.images"),
-        )
-        .child(div().text_sm().child(text("settings.image_directory")))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .items_center()
-                .child(page.image_directory.clone())
-                .child(settings_button(
-                    &self.appearance,
-                    "apply-image-directory",
-                    text("settings.apply"),
-                    None,
-                    cx.listener(|this, _, window, cx| this.submit_image_directory(window, cx)),
-                )),
-        )
-        .when(page.image_directory_invalid, |row| {
-            row.child(
+        div()
+            .child(div().text_sm().child(text("settings.image_directory")))
+            .child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(self.appearance.field_colors().danger))
-                    .child(text("settings.invalid_image_directory")),
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(page.image_directory.clone())
+                    .child(settings_button(
+                        &self.appearance,
+                        "apply-image-directory",
+                        text("settings.apply"),
+                        None,
+                        cx.listener(|this, _, window, cx| this.submit_image_directory(window, cx)),
+                    )),
             )
-        })
-        .child(self.reset_button(Section::Images, cx))
-        .into_any_element()
+            .when(page.image_directory_invalid, |row| {
+                row.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(self.appearance.field_colors().danger))
+                        .child(text("settings.invalid_image_directory")),
+                )
+            })
+            .into_any_element()
     }
 
     fn submit_image_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1649,16 +1638,6 @@ pub(super) fn image_settings(directory: &str) -> Option<crate::document::ImageSe
     Some(settings)
 }
 
-fn section_panel(border: u32, id: &'static str, title: SharedString) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .mt_6()
-        .pt_5()
-        .border_t_1()
-        .border_color(rgb(border))
-        .child(div().text_xl().child(title))
-}
-
 pub(super) fn action_choices(theme: &NativeTheme, items: Vec<gpui::MenuItem>) -> AnyElement {
     div()
         .flex()
@@ -1742,9 +1721,9 @@ fn settings_control(
         .when_some(selected, |button, selected| button.aria_selected(selected))
         .flex()
         .items_center()
-        .h(px(30.0))
-        .px_3()
-        .text_sm()
+        .h(px(28.0))
+        .px(px(9.))
+        .text_size(px(12.))
         .border_1()
         .border_color(rgba(tokens::TRANSPARENT_BORDER))
         .rounded_md()

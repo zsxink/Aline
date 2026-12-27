@@ -130,7 +130,7 @@ impl ThemeImportCandidate {
         let package = validate_files(
             archive.files(),
             archive.root_name(),
-            ThemeOrigin::Installed,
+            |documents| ThemePackage::parse(documents, ThemeOrigin::Installed),
             renderer,
             &check,
         )?;
@@ -151,7 +151,7 @@ impl ThemeImportCandidate {
 fn validate_files(
     files: &BTreeMap<String, Vec<u8>>,
     root_name: Option<&str>,
-    origin: ThemeOrigin,
+    parse: impl FnOnce(ThemeDocuments<'_>) -> Result<ThemePackage, ThemeError>,
     renderer: &SvgRenderer,
     check: &impl Fn() -> Result<(), ThemeImportError>,
 ) -> Result<ThemePackage, ThemeImportError> {
@@ -163,15 +163,12 @@ fn validate_files(
                 path: path.to_owned(),
             })
     };
-    let package = ThemePackage::parse(
-        ThemeDocuments {
-            manifest: resource("theme.json")?,
-            markdown: resource("markdown.json")?,
-            application: resource("application.json")?,
-            highlight: resource("highlight.json")?,
-        },
-        origin,
-    )
+    let package = parse(ThemeDocuments {
+        manifest: resource("theme.json")?,
+        markdown: resource("markdown.json")?,
+        application: resource("application.json")?,
+        highlight: resource("highlight.json")?,
+    })
     .map_err(ThemeImportError::Configuration)?;
     let manifest = package.manifest();
     if let Some(root) = root_name

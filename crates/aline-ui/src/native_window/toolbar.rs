@@ -1,6 +1,7 @@
 //! 工具栏只负责分组、收纳和焦点。菜单项在执行前重新核对文档与选区，
 //! 写入复用系统菜单的受检入口，不缓存可变文档句柄。
 
+use aline_app_core::{AppearanceMode, theme::ThemeMode};
 use aline_buffer::SelectionSpec;
 use aline_plugin::CapabilityId;
 use gpui::{
@@ -23,6 +24,14 @@ use crate::{DocumentId, EditorMode, ReadonlyDocument, TabId, WorkingVersion};
 
 #[cfg(test)]
 mod tests;
+
+/// 顶栏各组共用同一命中区域与图标画板，按钮上下给拖动区域留白。
+pub(super) const BUTTON_WIDTH: f32 = 29.;
+pub(super) const BUTTON_HEIGHT: f32 = 26.;
+pub(super) const ICON_SIZE: f32 = 15.;
+
+/// 极窄窗口让出分隔线和明暗快捷入口，仍可从设置与状态栏切换主题。
+const TIGHT_WIDTH: f32 = 400.;
 
 const INLINE: [(FormatAction, &str); 5] = [
     (
@@ -163,15 +172,34 @@ pub(super) struct ToolbarMenu {
 
 #[derive(Clone, Copy)]
 enum Button {
+    NewDocument,
+    Light,
+    Dark,
     Format(FormatAction),
     Menu(MenuKind),
     CancelExport,
+}
+
+// 切换基于当前实际显示模式，跟随系统时也能正确选择相反的明暗。
+fn appearance_button(mode: ThemeMode) -> (Button, &'static str) {
+    match mode {
+        ThemeMode::Dark => (
+            Button::Light,
+            "M17 12A5 5 0 1 1 7 12A5 5 0 1 1 17 12M12 1V3M12 21V23M1 12H3M21 12H23M4 4L5.5 5.5M18.5 18.5L20 20M4 20L5.5 18.5M18.5 5.5L20 4",
+        ),
+        ThemeMode::Light | ThemeMode::Sepia => {
+            (Button::Dark, "M14 3A9 9 0 1 0 21 13A8 8 0 0 1 14 3Z")
+        }
+    }
 }
 
 impl Button {
     fn key(self) -> &'static str {
         match self {
             Self::Format(action) => action.key(),
+            Self::NewDocument => "action.new_document",
+            Self::Light => "settings.light",
+            Self::Dark => "settings.dark",
             Self::Menu(MenuKind::Paragraph) => "toolbar.paragraph",
             Self::Menu(MenuKind::Insert) => "toolbar.insert",
             Self::Menu(MenuKind::More) => "toolbar.more",
@@ -218,20 +246,27 @@ impl NativeDocumentWindow {
         preview: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let compact = compact(f32::from(window.viewport_size().width)) || preview;
+        let width = f32::from(window.viewport_size().width);
+        let compact = compact(width) || preview;
+        let tight = width < TIGHT_WIDTH;
         let border = self.appearance.chrome("border", tokens::BORDER);
         let divider = || {
             div()
                 .w(px(1.))
-                .h(px(20.))
+                .h(px(13.))
                 .flex_none()
-                .mx(px(6.))
+                .mx(px(7.))
                 .bg(rgb(border))
         };
         let mut row = shell::toolbar_row(&self.appearance)
             .child(self.sidebar_toggle_button(cx))
-            .child(shell::brand(self.brand.clone(), self.copy.title.clone()))
-            .child(divider());
+            .child(self.tool_button(
+                Button::NewDocument,
+                "M5 3H14L19 8V21H5ZM14 3V8H19M9 14H15M12 11V17",
+                None,
+                cx,
+            ))
+            .when(!tight, |row| row.child(divider()));
         if preview {
             row = row.child(
                 div()
@@ -257,7 +292,7 @@ impl NativeDocumentWindow {
                     EditorMode::Source,
                     cx,
                 ))
-                .child(divider());
+                .when(!tight, |row| row.child(divider()));
         }
         // 查找框内的选区属于输入框，命令不能借用背后的文档选区。
         let unavailable = self
@@ -315,18 +350,23 @@ impl NativeDocumentWindow {
                 cx,
             ));
         }
-        row.child(self.preferences_button(cx)).when(
-            mode.is_some() && reason == Some("find.readonly"),
-            |row| {
+        let (toggle, path) = appearance_button(self.resolved_theme_mode());
+        row.child(self.preferences_button(cx))
+            .when(!tight, |row| {
+                row.child(self.tool_button(toggle, path, None, cx))
+            })
+            .when(mode.is_some() && reason == Some("find.readonly"), |row| {
                 row.child(
                     div()
-                        .pl_2()
+                        .min_w_0()
+                        .truncate()
                         .text_xs()
                         .text_color(rgb(self.appearance.chrome("muted", tokens::SECONDARY)))
                         .child(self.copy.readonly.clone()),
                 )
-            },
-        )
+            })
+            // 图片预览工具条可横滚，不能吃掉所有窗口拖动空间。
+            .child(shell::title_drag_space().min_w(px(if tight && cancel { 16. } else { 32. })))
     }
 
     fn tool_button(
@@ -341,16 +381,18 @@ impl NativeDocumentWindow {
         let active = matches!(button, Button::Menu(kind) if self.toolbar_menu.as_ref().is_some_and(|menu| menu.kind == kind));
         let accent = self.appearance.chrome("accent", tokens::ACCENT);
         let text = self.appearance.chrome("text", tokens::TEXT);
-        let color = if disabled.is_some() {
-            self.appearance.chrome("muted", tokens::SECONDARY)
-        } else if active {
+        let color = if active {
             accent
         } else {
-            text
+            self.appearance.chrome("muted", tokens::SECONDARY)
         };
         div()
-            .id(button.key())
-            .size(px(34.))
+            .id(match button {
+                Button::Light | Button::Dark => "toolbar-appearance",
+                _ => button.key(),
+            })
+            .w(px(BUTTON_WIDTH))
+            .h(px(BUTTON_HEIGHT))
             .flex_none()
             .flex()
             .items_center()
@@ -375,6 +417,15 @@ impl NativeDocumentWindow {
                     .on_click(
                         cx.listener(
                             move |this, event: &gpui::ClickEvent, window, cx| match button {
+                                Button::NewDocument => {
+                                    this.new_document(&super::NewDocument, window, cx)
+                                }
+                                Button::Light => {
+                                    this.select_appearance_mode(AppearanceMode::Light, window, cx)
+                                }
+                                Button::Dark => {
+                                    this.select_appearance_mode(AppearanceMode::Dark, window, cx)
+                                }
                                 Button::Menu(kind) => {
                                     this.open_toolbar_menu(kind, event.position().x, window, cx)
                                 }
@@ -388,7 +439,7 @@ impl NativeDocumentWindow {
                         ),
                     )
             })
-            .child(icon(path).text_color(rgb(color)))
+            .child(icon(path).size(px(ICON_SIZE)).text_color(rgb(color)))
             .into_any_element()
     }
 

@@ -17,13 +17,19 @@ use aline_app_core::{
 use aline_plugin::SyntaxCategory;
 
 use super::tokens::{
-    CodePalette, FEISHU_DARK, FEISHU_LIGHT, FEISHU_SEPIA, GITHUB_DARK, GITHUB_LIGHT, GITHUB_SEPIA,
-    NOTION_DARK, NOTION_LIGHT, NOTION_SEPIA, VUE_DARK, VUE_LIGHT, VUE_SEPIA,
+    ALINE_DARK, ALINE_LIGHT, ALINE_SEPIA, CodePalette, FEISHU_DARK, FEISHU_LIGHT, FEISHU_SEPIA,
+    GITHUB_DARK, GITHUB_LIGHT, GITHUB_SEPIA, NOTION_DARK, NOTION_LIGHT, NOTION_SEPIA, VUE_DARK,
+    VUE_LIGHT, VUE_SEPIA,
 };
 
 /// 按家族与具体模式取调色板；`FollowSystem` 的解析归外观层，未解析时按浅色。
 pub(super) const fn palette(family: ThemeFamily, mode: AppearanceMode) -> &'static CodePalette {
     match family {
+        ThemeFamily::Aline => match mode {
+            AppearanceMode::Dark => &ALINE_DARK,
+            AppearanceMode::Sepia => &ALINE_SEPIA,
+            _ => &ALINE_LIGHT,
+        },
         ThemeFamily::GitHub => match mode {
             AppearanceMode::Dark => &GITHUB_DARK,
             AppearanceMode::Sepia => &GITHUB_SEPIA,
@@ -84,7 +90,7 @@ impl Default for ContentPluginConfig {
         Self {
             plugins: EffectiveSettings::default().plugins,
             highlight: EffectiveHighlight::default(),
-            app_theme: ThemeFamily::GitHub,
+            app_theme: EffectiveSettings::default().appearance.theme,
             app_mode: AppearanceMode::Light,
         }
     }
@@ -118,10 +124,13 @@ impl ContentPluginConfig {
         self.plugins.table
     }
 
-    /// 调试钩子：按“随应用 → 四家族 → 随应用”推进代码主题维度。
+    /// 调试钩子：按“随应用 → 五家族 → 随应用”推进代码主题维度。
     pub(super) fn cycle_code_theme(&mut self) -> HighlightThemeChoice {
         let next = match self.highlight.code_theme {
-            HighlightThemeChoice::FollowApp => HighlightThemeChoice::Fixed(ThemeFamily::GitHub),
+            HighlightThemeChoice::FollowApp => HighlightThemeChoice::Fixed(ThemeFamily::Aline),
+            HighlightThemeChoice::Fixed(ThemeFamily::Aline) => {
+                HighlightThemeChoice::Fixed(ThemeFamily::GitHub)
+            }
             HighlightThemeChoice::Fixed(ThemeFamily::GitHub) => {
                 HighlightThemeChoice::Fixed(ThemeFamily::Notion)
             }
@@ -149,43 +158,22 @@ impl ContentPluginConfig {
         next
     }
 
-    /// 调试钩子：按四家族 × 三模式推进应用外观，用于“跟随”维度取证。
+    /// 调试钩子：按五家族 × 三模式推进应用外观，用于“跟随”维度取证。
     pub(super) fn cycle_appearance(&mut self) -> (ThemeFamily, AppearanceMode) {
-        let next = match (self.app_theme, self.app_mode) {
-            (ThemeFamily::GitHub, AppearanceMode::Light) => {
-                (ThemeFamily::GitHub, AppearanceMode::Dark)
+        let next = match self.app_mode {
+            AppearanceMode::Light => (self.app_theme, AppearanceMode::Dark),
+            AppearanceMode::Dark => (self.app_theme, AppearanceMode::Sepia),
+            AppearanceMode::Sepia => {
+                let family = match self.app_theme {
+                    ThemeFamily::Aline => ThemeFamily::GitHub,
+                    ThemeFamily::GitHub => ThemeFamily::Notion,
+                    ThemeFamily::Notion => ThemeFamily::Vue,
+                    ThemeFamily::Vue => ThemeFamily::Feishu,
+                    ThemeFamily::Feishu => ThemeFamily::Aline,
+                };
+                (family, AppearanceMode::Light)
             }
-            (ThemeFamily::GitHub, AppearanceMode::Dark) => {
-                (ThemeFamily::GitHub, AppearanceMode::Sepia)
-            }
-            (ThemeFamily::GitHub, AppearanceMode::Sepia) => {
-                (ThemeFamily::Notion, AppearanceMode::Light)
-            }
-            (ThemeFamily::Notion, AppearanceMode::Light) => {
-                (ThemeFamily::Notion, AppearanceMode::Dark)
-            }
-            (ThemeFamily::Notion, AppearanceMode::Dark) => {
-                (ThemeFamily::Notion, AppearanceMode::Sepia)
-            }
-            (ThemeFamily::Notion, AppearanceMode::Sepia) => {
-                (ThemeFamily::Vue, AppearanceMode::Light)
-            }
-            (ThemeFamily::Vue, AppearanceMode::Light) => (ThemeFamily::Vue, AppearanceMode::Dark),
-            (ThemeFamily::Vue, AppearanceMode::Dark) => (ThemeFamily::Vue, AppearanceMode::Sepia),
-            (ThemeFamily::Vue, AppearanceMode::Sepia) => {
-                (ThemeFamily::Feishu, AppearanceMode::Light)
-            }
-            (ThemeFamily::Feishu, AppearanceMode::Light) => {
-                (ThemeFamily::Feishu, AppearanceMode::Dark)
-            }
-            (ThemeFamily::Feishu, AppearanceMode::Dark) => {
-                (ThemeFamily::Feishu, AppearanceMode::Sepia)
-            }
-            (ThemeFamily::Feishu, AppearanceMode::Sepia) => {
-                (ThemeFamily::GitHub, AppearanceMode::Light)
-            }
-            // 宿主只产生具体模式；“随系统”留给外观层解析，推进时按浅色起步。
-            (family, AppearanceMode::FollowSystem) => (family, AppearanceMode::Light),
+            AppearanceMode::FollowSystem => (self.app_theme, AppearanceMode::Light),
         };
         self.app_theme = next.0;
         self.app_mode = next.1;
@@ -219,10 +207,24 @@ mod tests {
     }
 
     #[test]
-    fn prototype_palettes_cover_all_twelve_combinations() {
-        // 该表逐项来自 `docs/prototype/legacy/themes/*/highlight.json`；
-        // 5.1 接入真实主题包后由主题解析替换，届时更新本测试。
+    fn builtin_palettes_cover_all_fifteen_combinations() {
+        // 独立期望覆盖五家族的高亮底色、前景、边框与行号。
         let expected = [
+            (
+                ThemeFamily::Aline,
+                AppearanceMode::Light,
+                [0xF4F7F5, 0x444A48, 0xE2E8E4, 0x68726E, 0xF4F7F5],
+            ),
+            (
+                ThemeFamily::Aline,
+                AppearanceMode::Dark,
+                [0x2D3232, 0xD6D9D7, 0x3A4140, 0xA4ABA8, 0x2D3232],
+            ),
+            (
+                ThemeFamily::Aline,
+                AppearanceMode::Sepia,
+                [0xF2EDDF, 0x565045, 0xE5DECE, 0x726958, 0xF2EDDF],
+            ),
             (
                 ThemeFamily::GitHub,
                 AppearanceMode::Light,
@@ -302,7 +304,7 @@ mod tests {
         }
         backgrounds.sort_unstable();
         backgrounds.dedup();
-        assert_eq!(backgrounds.len(), 12, "十二种组合的背景必须互不相同");
+        assert_eq!(backgrounds.len(), 15, "十五种组合的背景必须互不相同");
     }
 
     #[test]
@@ -332,6 +334,7 @@ mod tests {
             ]
         );
         for family in [
+            ThemeFamily::Aline,
             ThemeFamily::GitHub,
             ThemeFamily::Notion,
             ThemeFamily::Vue,
@@ -399,8 +402,9 @@ mod tests {
     #[test]
     fn fixed_follow_matrix_covers_every_app_appearance() {
         // PL-02 固定/跟随矩阵：两维各自跟随/固定时，只有跟随维随应用外观
-        // 变化，固定维不被覆盖；灰度表按 12 种应用外观逐一核对。
+        // 变化，固定维不被覆盖；灰度表按 15 种应用外观逐一核对。
         let families = [
+            ThemeFamily::Aline,
             ThemeFamily::GitHub,
             ThemeFamily::Notion,
             ThemeFamily::Vue,
@@ -454,8 +458,8 @@ mod tests {
         followed_backgrounds.dedup();
         assert_eq!(
             followed_backgrounds.len(),
-            12,
-            "两维跟随时 12 种应用外观必须得到 12 个不同底色"
+            15,
+            "两维跟随时 15 种应用外观必须得到 15 个不同底色"
         );
     }
 
@@ -511,13 +515,14 @@ mod tests {
     fn debug_cycles_visit_every_state_and_wrap() {
         let mut config = ContentPluginConfig::default();
         let mut themes = vec![config.highlight.code_theme];
-        for _ in 0..4 {
+        for _ in 0..5 {
             themes.push(config.cycle_code_theme());
         }
         assert_eq!(
             themes,
             vec![
                 HighlightThemeChoice::FollowApp,
+                HighlightThemeChoice::Fixed(ThemeFamily::Aline),
                 HighlightThemeChoice::Fixed(ThemeFamily::GitHub),
                 HighlightThemeChoice::Fixed(ThemeFamily::Notion),
                 HighlightThemeChoice::Fixed(ThemeFamily::Vue),
@@ -527,7 +532,7 @@ mod tests {
         assert_eq!(
             config.cycle_code_theme(),
             HighlightThemeChoice::FollowApp,
-            "第五步回到随应用"
+            "第六步回到随应用"
         );
 
         let mut modes = vec![config.highlight.code_mode];
@@ -546,14 +551,14 @@ mod tests {
         assert_eq!(config.cycle_code_mode(), HighlightModeChoice::FollowApp);
 
         let mut appearances = vec![(config.app_theme, config.app_mode)];
-        for _ in 0..11 {
+        for _ in 0..14 {
             appearances.push(config.cycle_appearance());
         }
-        assert_eq!(appearances.len(), 12);
+        assert_eq!(appearances.len(), 15);
         assert_eq!(
             config.cycle_appearance(),
-            (ThemeFamily::GitHub, AppearanceMode::Light),
-            "十二步覆盖四家族三模式后回到起点"
+            (ThemeFamily::Aline, AppearanceMode::Light),
+            "十五步覆盖五家族三模式后回到起点"
         );
         let mut seen = appearances
             .iter()
@@ -561,7 +566,7 @@ mod tests {
             .collect::<Vec<_>>();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen.len(), 12);
+        assert_eq!(seen.len(), 15);
     }
 
     #[test]

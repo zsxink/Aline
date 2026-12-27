@@ -290,7 +290,7 @@ impl NativeDocumentWindow {
                 .tab_stop(true)
                 .cursor_pointer()
                 .border_1()
-                .border_color(rgb(tokens::BORDER))
+                .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
                 .focus(move |style| style.border_color(rgb(accent)))
                 .rounded_md()
                 .px_3()
@@ -316,7 +316,7 @@ impl NativeDocumentWindow {
                 .items_center()
                 .gap_3()
                 .p_3()
-                .bg(rgb(tokens::NOTICE_SURFACE))
+                .bg(rgb(self.appearance.chrome("surface", tokens::SURFACE)))
                 .children(
                     [
                         "export.margin_top",

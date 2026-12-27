@@ -213,8 +213,24 @@ pub struct ThemePackage {
 impl ThemePackage {
     /// 检查四文件与声明资源路径，不读取或激活资源文件。
     pub fn parse(documents: ThemeDocuments<'_>, origin: ThemeOrigin) -> Result<Self, ThemeError> {
+        Self::parse_with_origin(documents, origin, false)
+    }
+
+    /// 仅用于重新读取磁盘目录。旧版允许同名自定义 aline 包，仍按普通安装包校验。
+    pub fn parse_existing(
+        documents: ThemeDocuments<'_>,
+        origin: ThemeOrigin,
+    ) -> Result<Self, ThemeError> {
+        Self::parse_with_origin(documents, origin, true)
+    }
+
+    fn parse_with_origin(
+        documents: ThemeDocuments<'_>,
+        origin: ThemeOrigin,
+        existing: bool,
+    ) -> Result<Self, ThemeError> {
         Ok(Self {
-            manifest: manifest::parse(documents.manifest, origin)?,
+            manifest: manifest::parse(documents.manifest, origin, existing)?,
             markdown: style::Layers::parse(documents.markdown, ThemeFile::Markdown)?,
             application: style::Layers::parse(documents.application, ThemeFile::Application)?,
             highlight: style::Layers::parse(documents.highlight, ThemeFile::Highlight)?,

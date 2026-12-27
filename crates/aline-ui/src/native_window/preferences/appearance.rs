@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use aline_app_core::{
-    AppearanceMode, Section, ThemeFamily, Translator,
+    AppearanceMode, ThemeFamily, Translator,
     theme::{ThemeMode, ThemeOrigin},
 };
 use gpui::{
@@ -48,7 +48,12 @@ const MODES: [(AppearanceMode, &str); 4] = [
     ),
 ];
 
-const FAMILIES: [(ThemeFamily, &str, &str); 4] = [
+const FAMILIES: [(ThemeFamily, &str, &str); 5] = [
+    (
+        ThemeFamily::Aline,
+        "settings.aline",
+        "theme.description_aline",
+    ),
     (
         ThemeFamily::GitHub,
         "settings.github",
@@ -73,6 +78,16 @@ enum PreviewTheme {
     Installed(String),
 }
 
+/// 卡片只携带本次绘制需要的展示值；实际选择继续由全局设置管理。
+struct ThemeCard {
+    theme: PreviewTheme,
+    title: SharedString,
+    description: SharedString,
+    status_key: &'static str,
+    selected: bool,
+    preview: Option<ImageSource>,
+}
+
 pub(super) struct ThemePreview {
     theme: PreviewTheme,
     name: SharedString,
@@ -93,7 +108,7 @@ pub(super) struct AppearanceControls {
     bundled_preview_focus: BTreeMap<&'static str, FocusHandle>,
     installed_preview_focus: BTreeMap<String, FocusHandle>,
     preview_focus_generation: Option<u64>,
-    images: [[Option<Arc<Image>>; 3]; 4],
+    images: [[Option<Arc<Image>>; 3]; FAMILIES.len()],
 }
 
 impl AppearanceControls {
@@ -110,17 +125,12 @@ impl AppearanceControls {
     }
 
     fn image(&self, family: ThemeFamily, mode: ThemeMode) -> Option<ImageSource> {
-        let family_index = match family {
-            ThemeFamily::GitHub => 0,
-            ThemeFamily::Notion => 1,
-            ThemeFamily::Vue => 2,
-            ThemeFamily::Feishu => 3,
-        };
-        let mode_index = match mode {
-            ThemeMode::Light => 0,
-            ThemeMode::Dark => 1,
-            ThemeMode::Sepia => 2,
-        };
+        let family_index = FAMILIES
+            .iter()
+            .position(|(candidate, _, _)| *candidate == family)?;
+        let mode_index = ThemeMode::ALL
+            .iter()
+            .position(|candidate| *candidate == mode)?;
         self.images[family_index][mode_index]
             .clone()
             .map(Into::into)
@@ -136,7 +146,7 @@ impl NativeDocumentWindow {
         }
     }
 
-    fn render_mode_options(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_mode_options(&self, show_samples: bool, cx: &mut Context<Self>) -> gpui::Div {
         let effective = self.preferences.settings().effective().appearance;
         let translator = &self.copy.translator;
         div()
@@ -144,7 +154,7 @@ impl NativeDocumentWindow {
             .flex_wrap()
             .gap_2()
             .children(MODES.map(|(mode, key)| {
-                settings_button(
+                super::settings_control(
                     &self.appearance,
                     key,
                     label(translator, key),
@@ -153,13 +163,92 @@ impl NativeDocumentWindow {
                         this.select_appearance_mode(mode, window, cx);
                     }),
                 )
+                .when(show_samples, |b| {
+                    b.flex_1()
+                        .min_w(px(84.))
+                        .h(px(86.))
+                        .p(px(5.))
+                        .gap(px(5.))
+                        .flex_col()
+                        .when(effective.mode == mode, |b| {
+                            b.border_color(rgb(self.appearance.chrome("accent", tokens::ACCENT)))
+                        })
+                        .child(self.mode_sample(mode))
+                })
+                .child(label(translator, key))
             }))
+    }
+
+    /// 模式缩略示意取内置家族自身的画布与文字色。导入包的真实预览在下方主题卡展示。
+    fn mode_sample(&self, mode: AppearanceMode) -> gpui::Div {
+        let family = self.preferences.settings().effective().appearance.theme;
+        let sample =
+            |key: ThemeMode| {
+                let styles = self
+                    .bundled_themes
+                    .as_ref()
+                    .map(|library| library.styles(family, key, None));
+                let color = |name, fallback| {
+                    styles
+                        .as_ref()
+                        .and_then(|s| s.markdown().color(&["colors", name]))
+                        .unwrap_or(fallback)
+                };
+                let ink = color("body", tokens::TEXT);
+                div()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .bg(rgb(color("background", tokens::SURFACE)))
+                    .child(
+                        div()
+                            .w(gpui::relative(0.23))
+                            .h_full()
+                            .bg(gpui::rgba((ink << 8) | 0x18)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .px(px(8.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .children([0.48, 0.96, 0.74].into_iter().enumerate().map(
+                                |(i, width)| {
+                                    div()
+                                        .w(gpui::relative(width))
+                                        .h(px(if i == 0 { 4. } else { 2. }))
+                                        .rounded_full()
+                                        .bg(gpui::rgba(
+                                            (ink << 8) | if i == 0 { 0xaa } else { 0x44 },
+                                        ))
+                                },
+                            )),
+                    )
+            };
+        let preview = div()
+            .flex()
+            .w_full()
+            .h(px(52.))
+            .rounded(px(5.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)));
+        match mode {
+            AppearanceMode::FollowSystem => preview
+                .child(sample(ThemeMode::Light))
+                .child(sample(ThemeMode::Dark)),
+            AppearanceMode::Light => preview.child(sample(ThemeMode::Light)),
+            AppearanceMode::Dark => preview.child(sample(ThemeMode::Dark)),
+            AppearanceMode::Sepia => preview.child(sample(ThemeMode::Sepia)),
+        }
     }
 
     /// 应用用户选择的外观模式。
     ///
     /// 写入在途时先记下这次选择，结算后重放，不静默丢弃用户的选择。
-    pub(super) fn select_appearance_mode(
+    pub(in crate::native_window) fn select_appearance_mode(
         &mut self,
         mode: AppearanceMode,
         window: &mut Window,
@@ -213,171 +302,138 @@ impl NativeDocumentWindow {
             .map(|package| package.manifest().id());
         div()
             .id("appearance-settings")
-            .mt_6()
-            .pt_5()
-            .border_t_1()
-            .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
+            .child(self.render_mode_options(true, cx))
+            .child(self.render_typography_overrides(cx))
             .child(
                 div()
-                    .text_xl()
-                    .child(label(translator, "settings.appearance")),
+                    .mt_3()
+                    .mb_2()
+                    .flex()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .child(label(translator, "theme.menu"))
+                    .child(self.render_theme_tools(cx)),
             )
-            .child(div().mt_2().child(self.render_mode_options(cx)))
-            .child(self.render_typography_overrides(cx))
-            .child(div().mt_3().child(label(translator, "theme.menu")))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap_3()
+                    .gap(px(8.))
                     .children(FAMILIES.map(|(family, key, description)| {
-                        let title = label(translator, key);
-                        let description = label(translator, description);
-                        let preview = self.preferences.appearance_controls.image(family, mode);
-                        let open_name = title.clone();
-                        let preview_label = theme_preview_label(translator, &title);
-                        div()
-                            .id(key)
-                            .flex()
-                            .flex_col()
-                            .w(px(194.))
-                            .p_2()
-                            .gap_1()
-                            .border_1()
-                            .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
-                            .rounded_md()
-                            .child(settings_button(
-                                &self.appearance,
-                                "select-theme",
-                                title,
-                                Some(installed.is_none() && theme == family),
-                                cx.listener(move |this, _, window, cx| {
-                                    this.select_bundled_theme(family, window, cx)
-                                }),
-                            ))
-                            .child(
-                                settings_button(
-                                    &self.appearance,
-                                    "preview-theme",
-                                    if preview.is_some() {
-                                        SharedString::default()
-                                    } else {
-                                        label(translator, "theme.preview")
-                                    },
-                                    None,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.open_theme_preview(
-                                            PreviewTheme::Bundled(family),
-                                            open_name.clone(),
-                                            window,
-                                            cx,
-                                        )
-                                    }),
-                                )
-                                .when_some(
-                                    self.preferences
-                                        .appearance_controls
-                                        .bundled_preview_focus
-                                        .get(family.token()),
-                                    |button, focus| button.track_focus(focus),
-                                )
-                                .aria_label(preview_label)
-                                .when_some(
-                                    preview,
-                                    |button, image| {
-                                        button.h(px(98.)).p_0().child(
-                                            img(image).size_full().object_fit(ObjectFit::Contain),
-                                        )
-                                    },
-                                ),
-                            )
-                            .child(div().text_sm().child(label(translator, "theme.bundled")))
-                            .child(theme_description(description))
+                        self.theme_card(
+                            ThemeCard {
+                                theme: PreviewTheme::Bundled(family),
+                                title: label(translator, key),
+                                description: label(translator, description),
+                                status_key: "theme.bundled",
+                                selected: installed.is_none() && theme == family,
+                                preview: self.preferences.appearance_controls.image(family, mode),
+                            },
+                            cx,
+                        )
                     }))
                     .children(self.themes.installed_packages().map(|package| {
                         let manifest = package.manifest();
-                        let id = manifest.id().to_owned();
-                        let preview_id = id.clone();
-                        let select_id = id.clone();
-                        let title = SharedString::from(manifest.name().to_owned());
-                        let preview_title = title.clone();
-                        let selected = installed == Some(id.as_str());
-                        let image = self
-                            .themes
-                            .installed_card(&id, mode)
-                            .cloned()
-                            .map(ImageSource::Render);
-                        div()
-                            .id(SharedString::from(format!("installed-theme-{id}")))
-                            .flex()
-                            .flex_col()
-                            .w(px(194.))
-                            .p_2()
-                            .gap_1()
-                            .border_1()
-                            .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
-                            .rounded_md()
-                            .child(settings_button(
-                                &self.appearance,
-                                "select-installed-theme",
-                                title.clone(),
-                                Some(selected),
-                                cx.listener(move |this, _, window, cx| {
-                                    this.select_installed_theme(&select_id, window, cx)
-                                }),
-                            ))
-                            .child(
-                                settings_button(
-                                    &self.appearance,
-                                    "preview-installed-theme",
-                                    if image.is_some() {
-                                        SharedString::default()
-                                    } else {
-                                        label(translator, "theme.preview")
-                                    },
-                                    None,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.open_theme_preview(
-                                            PreviewTheme::Installed(preview_id.clone()),
-                                            preview_title.clone(),
-                                            window,
-                                            cx,
-                                        )
-                                    }),
-                                )
-                                .when_some(
-                                    self.preferences
-                                        .appearance_controls
-                                        .installed_preview_focus
-                                        .get(&id),
-                                    |button, focus| button.track_focus(focus),
-                                )
-                                .aria_label(theme_preview_label(translator, &title))
-                                .h(px(98.))
-                                .when_some(
-                                    image,
-                                    |button, image| {
-                                        button.p_0().child(
-                                            img(image).size_full().object_fit(ObjectFit::Contain),
-                                        )
-                                    },
-                                ),
-                            )
-                            .child(div().text_sm().child(label(
-                                translator,
-                                installed_theme_status(manifest.origin()),
-                            )))
-                            .child(theme_description(SharedString::from(
-                                manifest.description().to_owned(),
-                            )))
+                        self.theme_card(
+                            ThemeCard {
+                                theme: PreviewTheme::Installed(manifest.id().to_owned()),
+                                title: SharedString::from(manifest.name().to_owned()),
+                                description: SharedString::from(manifest.description().to_owned()),
+                                status_key: installed_theme_status(manifest.origin()),
+                                selected: installed == Some(manifest.id()),
+                                preview: self
+                                    .themes
+                                    .installed_card(manifest.id(), mode)
+                                    .cloned()
+                                    .map(ImageSource::Render),
+                            },
+                            cx,
+                        )
                     })),
             )
             .children(self.render_installed_status())
-            .child(self.render_theme_tools(cx))
             .children(self.theme_notice())
             .children(self.render_theme_diagnostics())
-            .child(self.reset_button(Section::Appearance, cx))
             .into_any_element()
+    }
+
+    fn theme_card(&self, card: ThemeCard, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let translator = &self.copy.translator;
+        let controls = &self.preferences.appearance_controls;
+        let (id, focus) = match &card.theme {
+            PreviewTheme::Bundled(family) => (
+                SharedString::from(family.token()),
+                controls.bundled_preview_focus.get(family.token()),
+            ),
+            PreviewTheme::Installed(id) => (
+                SharedString::from(format!("installed-theme-{id}")),
+                controls.installed_preview_focus.get(id),
+            ),
+        };
+        let preview_title = card.title.clone();
+        let preview_theme = card.theme.clone();
+        let preview = super::settings_control(
+            &self.appearance,
+            "preview-theme",
+            theme_preview_label(translator, &card.title),
+            None,
+            cx.listener(move |this, _, window, cx| {
+                this.open_theme_preview(preview_theme.clone(), preview_title.clone(), window, cx)
+            }),
+        )
+        .when_some(focus, |button, focus| button.track_focus(focus))
+        .h(px(81.))
+        .p_0()
+        .justify_center();
+        let select = settings_button(
+            &self.appearance,
+            "select-theme",
+            card.title,
+            Some(card.selected),
+            cx.listener(move |this, _, window, cx| match &card.theme {
+                PreviewTheme::Bundled(family) => this.select_bundled_theme(*family, window, cx),
+                PreviewTheme::Installed(id) => this.select_installed_theme(id, window, cx),
+            }),
+        )
+        .px(px(4.))
+        .max_w_full()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis();
+        div()
+            .id(id)
+            .flex()
+            .flex_col()
+            .w(gpui::relative(0.188))
+            .min_w(px(118.))
+            .p(px(5.))
+            .gap_1()
+            .border_1()
+            .border_color(rgb(self.appearance.chrome(
+                if card.selected { "accent" } else { "border" },
+                tokens::BORDER,
+            )))
+            .rounded(px(8.))
+            .child(match card.preview {
+                Some(image) => preview.child(img(image).size_full().object_fit(ObjectFit::Contain)),
+                None => preview.child(label(translator, "theme.preview")),
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .child(select)
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(self.appearance.chrome("muted", tokens::SECONDARY)))
+                            .child(label(translator, card.status_key)),
+                    ),
+            )
+            .child(theme_description(card.description))
     }
 
     /// 已导入主题列表的状态行。
@@ -502,46 +558,59 @@ impl NativeDocumentWindow {
         let body_size = page.body_size.clone();
         let line_height = page.line_height.clone();
         div()
-            .mt_6()
+            .mt(px(18.))
+            .border_1()
+            .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
+            .rounded(px(10.))
+            .px(px(15.))
+            .py_2()
             .child(
                 div()
-                    .text_lg()
-                    .child(label(translator, "settings.typography")),
-            )
-            .child(
-                div()
-                    .mt_2()
-                    .text_sm()
-                    .child(label(translator, "settings.typography_hint")),
-            )
-            .child(
-                div()
-                    .mt_3()
-                    .text_sm()
-                    .child(label(translator, "settings.body_size")),
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(label(translator, "settings.typography"))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(self.appearance.chrome("muted", tokens::SECONDARY)))
+                            .child(label(translator, "settings.typography_hint")),
+                    ),
             )
             .child(
                 div()
                     .mt_2()
                     .flex()
-                    .flex_wrap()
-                    .gap_2()
                     .items_center()
-                    .child(body_size)
-                    .child(settings_button(
-                        &self.appearance,
-                        "settings-apply-body-size",
-                        label(translator, "settings.apply"),
-                        None,
-                        cx.listener(|this, _, window, cx| this.submit_body_size(window, cx)),
-                    ))
-                    .child(settings_button(
-                        &self.appearance,
-                        "settings-clear-body-size",
-                        label(translator, "settings.use_theme_value"),
-                        None,
-                        cx.listener(|this, _, window, cx| this.clear_body_size(window, cx)),
-                    )),
+                    .flex_wrap()
+                    .justify_between()
+                    .gap_2()
+                    .child(label(translator, "settings.body_size"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .items_center()
+                            .child(body_size)
+                            .child(settings_button(
+                                &self.appearance,
+                                "settings-apply-body-size",
+                                label(translator, "settings.apply"),
+                                None,
+                                cx.listener(|this, _, window, cx| {
+                                    this.submit_body_size(window, cx)
+                                }),
+                            ))
+                            .child(settings_button(
+                                &self.appearance,
+                                "settings-clear-body-size",
+                                label(translator, "settings.use_theme_value"),
+                                None,
+                                cx.listener(|this, _, window, cx| this.clear_body_size(window, cx)),
+                            )),
+                    ),
             )
             .when(body_size_invalid, |row| {
                 row.child(
@@ -554,32 +623,39 @@ impl NativeDocumentWindow {
             })
             .child(
                 div()
-                    .mt_3()
-                    .text_sm()
-                    .child(label(translator, "settings.line_height")),
-            )
-            .child(
-                div()
                     .mt_2()
                     .flex()
-                    .flex_wrap()
-                    .gap_2()
                     .items_center()
-                    .child(line_height)
-                    .child(settings_button(
-                        &self.appearance,
-                        "settings-apply-line-height",
-                        label(translator, "settings.apply"),
-                        None,
-                        cx.listener(|this, _, window, cx| this.submit_line_height(window, cx)),
-                    ))
-                    .child(settings_button(
-                        &self.appearance,
-                        "settings-clear-line-height",
-                        label(translator, "settings.use_theme_value"),
-                        None,
-                        cx.listener(|this, _, window, cx| this.clear_line_height(window, cx)),
-                    )),
+                    .flex_wrap()
+                    .justify_between()
+                    .gap_2()
+                    .child(label(translator, "settings.line_height"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .items_center()
+                            .child(line_height)
+                            .child(settings_button(
+                                &self.appearance,
+                                "settings-apply-line-height",
+                                label(translator, "settings.apply"),
+                                None,
+                                cx.listener(|this, _, window, cx| {
+                                    this.submit_line_height(window, cx)
+                                }),
+                            ))
+                            .child(settings_button(
+                                &self.appearance,
+                                "settings-clear-line-height",
+                                label(translator, "settings.use_theme_value"),
+                                None,
+                                cx.listener(|this, _, window, cx| {
+                                    this.clear_line_height(window, cx)
+                                }),
+                            )),
+                    ),
             )
             .when(line_height_invalid, |row| {
                 row.child(
@@ -657,12 +733,35 @@ impl NativeDocumentWindow {
         self.save_preferences(candidate, window, cx);
     }
 
+    /// 切换家族或模式后只更新仍显示上次主题值的字段，保留编辑中和未提交的输入。
+    pub(super) fn sync_theme_typography(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &mut self.preferences.page else {
+            return;
+        };
+        let next = self.appearance.body_typography();
+        let previous = std::mem::replace(&mut page.displayed_typography, next);
+        for (field, before, after) in [
+            (&page.body_size, previous.0, next.0),
+            (&page.line_height, previous.1, next.1),
+        ] {
+            if before != after {
+                let input = field.read(cx);
+                if follows_theme_value(&input.committed(), input.is_composing(), before) {
+                    field.update(cx, |input, cx| {
+                        input.set_value(format_typography_number(f64::from(after)).into(), cx)
+                    });
+                }
+            }
+        }
+    }
+
     /// 把当前生效的字号与行高写回输入框。
     pub(super) fn refresh_typography_fields(&mut self, cx: &mut Context<Self>) {
         let Some(page) = &mut self.preferences.page else {
             return;
         };
         let (body_size, line_height) = self.appearance.body_typography();
+        page.displayed_typography = (body_size, line_height);
         page.body_size_invalid = false;
         page.line_height_invalid = false;
         page.body_size.update(cx, |field, cx| {
@@ -816,7 +915,7 @@ impl NativeDocumentWindow {
             .flex()
             .flex_wrap()
             .gap_2()
-            .child(self.render_mode_options(cx))
+            .child(self.render_mode_options(false, cx))
             .children(FAMILIES.map(|(family, key, _)| {
                 settings_button(
                     &self.appearance,
@@ -1076,6 +1175,10 @@ pub(super) fn format_line_height(line_height: f32) -> String {
     format_typography_number(f64::from(line_height))
 }
 
+fn follows_theme_value(text: &str, composing: bool, previous: f32) -> bool {
+    !composing && text == format_typography_number(f64::from(previous))
+}
+
 /// 排版数值的统一文本格式：有限值保留两位小数，无小数点时补齐可解析的小数形式。
 fn format_typography_number(number: f64) -> String {
     if !number.is_finite() {
@@ -1138,7 +1241,7 @@ fn theme_description(description: SharedString) -> gpui::Stateful<gpui::Div> {
         .id("theme-description")
         .focusable()
         .tab_stop(true)
-        .text_sm()
+        .text_size(px(11.))
         .line_clamp(5)
         .hover(|style| style.line_clamp(usize::MAX))
         .focus(|style| style.line_clamp(usize::MAX))
@@ -1150,6 +1253,29 @@ fn theme_description(description: SharedString) -> gpui::Stateful<gpui::Div> {
 mod tests {
     use super::*;
     use aline_app_core::Settings;
+
+    #[test]
+    fn switching_theme_preserves_unsent_typography_drafts() {
+        assert!(follows_theme_value("15.5", false, 15.5));
+        assert!(follows_theme_value("1.85", false, 1.85));
+        assert!(!follows_theme_value("15.5", true, 15.5));
+        assert!(!follows_theme_value("17.", false, 15.5));
+        assert!(!follows_theme_value("", false, 1.85));
+    }
+
+    #[test]
+    fn settings_gallery_and_quick_theme_have_every_bundled_preview() {
+        assert_eq!(
+            FAMILIES.map(|(family, _, _)| family),
+            theme_assets::FAMILIES
+        );
+        let controls = AppearanceControls::new();
+        for (family, _, _) in FAMILIES {
+            for mode in ThemeMode::ALL {
+                assert!(controls.image(family, mode).is_some());
+            }
+        }
+    }
 
     #[test]
     fn status_bar_label_shows_the_same_selection_as_the_settings_page() {

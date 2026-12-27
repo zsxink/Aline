@@ -102,3 +102,21 @@ fn source_mode_keeps_link_dialog_but_disables_visual_only_inline_actions() {
         );
     }
 }
+
+#[test]
+fn new_document_and_appearance_keep_bilingual_labels_and_switch_targets()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (dark, moon) = appearance_button(ThemeMode::Light);
+    let (light, sun) = appearance_button(ThemeMode::Dark);
+    assert_eq!(dark.key(), "settings.dark");
+    assert_eq!(light.key(), "settings.light");
+    assert_eq!(appearance_button(ThemeMode::Sepia).0.key(), dark.key());
+    assert_ne!(moon, sun);
+    for locale in [Locale::ZhCn, Locale::En] {
+        let catalog = Translator::embedded(locale)?;
+        for button in [Button::NewDocument, dark, light] {
+            assert!(!catalog.t(button.key())?.is_empty());
+        }
+    }
+    Ok(())
+}

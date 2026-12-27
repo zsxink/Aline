@@ -3924,6 +3924,14 @@ pub(crate) fn open_initial_window(
         .open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                #[cfg(target_os = "macos")]
+                titlebar: Some(gpui::TitlebarOptions {
+                    appears_transparent: true,
+                    traffic_light_position: Some(gpui::point(px(15.), px(12.))),
+                    ..Default::default()
+                }),
+                #[cfg(target_os = "macos")]
+                app_owns_titlebar_drag: true,
                 ..WindowOptions::default()
             },
             move |window, cx| {
@@ -6078,6 +6086,7 @@ impl NativeDocumentWindow {
         control: PreviewControl,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let colors = self.appearance.field_colors();
         div()
             .id(id)
             .aria_label(label.clone())
@@ -6085,21 +6094,21 @@ impl NativeDocumentWindow {
             .py_1()
             .rounded_md()
             .border_1()
-            .border_color(rgb(tokens::BORDER))
+            .border_color(rgb(colors.border))
             .text_xs()
             .text_color(rgb(if enabled {
-                tokens::TEXT
+                colors.text
             } else {
-                tokens::SECONDARY
+                colors.secondary
             }))
             .when(enabled, |button| {
                 button
                     .focusable()
                     .tab_stop(true)
                     .role(Role::Button)
-                    .focus(|style| style.border_color(rgb(tokens::ACCENT)))
+                    .focus(move |style| style.border_color(rgb(colors.accent)))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(tokens::HOVER)))
+                    .hover(move |style| style.bg(rgba(colors.hover)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.preview_control(control, window, cx);
                     }))
@@ -6118,6 +6127,7 @@ impl NativeDocumentWindow {
 
     /// 工具栏内的预览控件：适应、1:1、缩放、百分比、重试与关闭。
     fn render_preview_controls(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let colors = self.appearance.field_colors();
         let (phase, view, failure) = self.active_preview_state();
         let ready = phase == PreviewPhase::Ready;
         div()
@@ -6128,7 +6138,7 @@ impl NativeDocumentWindow {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(tokens::SECONDARY))
+                    .text_color(rgb(colors.secondary))
                     .child(self.copy.preview_label.clone()),
             )
             .child(self.preview_button(
@@ -6157,7 +6167,7 @@ impl NativeDocumentWindow {
                     .min_w(px(44.0))
                     .text_center()
                     .text_xs()
-                    .text_color(rgb(tokens::SECONDARY))
+                    .text_color(rgb(colors.secondary))
                     .child(self.preview_state_label(phase, view.as_ref(), failure)),
             )
             .child(self.preview_button(
@@ -6188,6 +6198,7 @@ impl NativeDocumentWindow {
 
     /// 预览视口：整块内容区，图片按缩放尺寸居中并按平移偏移绘制。
     fn render_preview(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let colors = self.appearance.field_colors();
         let Some(tab) = self.active_image_tab() else {
             return div().into_any_element();
         };
@@ -6199,7 +6210,7 @@ impl NativeDocumentWindow {
             .w_full()
             .relative()
             .overflow_hidden()
-            .bg(rgb(tokens::NOTICE_SURFACE))
+            .bg(rgb(colors.surface))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
@@ -6279,14 +6290,14 @@ impl NativeDocumentWindow {
                 .child(
                     div()
                         .text_sm()
-                        .text_color(rgb(tokens::TEXT))
+                        .text_color(rgb(colors.text))
                         .child(self.preview_state_label(phase, view.as_ref(), failure)),
                 );
             if let Some(path) = self.image_tabs.slot(tab).and_then(PreviewSlot::path) {
                 message = message.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(tokens::SECONDARY))
+                        .text_color(rgb(colors.secondary))
                         .child(SharedString::from(path.display().to_string())),
                 );
             }
@@ -7985,7 +7996,7 @@ impl NativeDocumentWindow {
         // 颜色跟随有效主题的 application.colors；缺失时回退到 M1 白天值。
         // chrome() 只返回 RGB，激活底色与悬停底色按 0x1A / 0x0D 的 alpha 叠加，
         // 与白天 ACCENT_SOFT / HOVER 的量化一致（暗色下悬停叠加正文色而不是黑色）。
-        let text = self.appearance.chrome("text", tokens::TEXT);
+        let text = self.appearance.chrome("muted", tokens::SECONDARY);
         let accent = self.appearance.chrome("accent", tokens::ACCENT);
         let accent_soft = (accent << 8) | 0x1A;
         let hover = (text << 8) | 0x0D;
@@ -7999,7 +8010,8 @@ impl NativeDocumentWindow {
             .cursor_pointer()
             .flex()
             .items_center()
-            .size(px(34.0))
+            .w(px(toolbar::BUTTON_WIDTH))
+            .h(px(toolbar::BUTTON_HEIGHT))
             .flex_none()
             .justify_center()
             .rounded_md()
@@ -8036,6 +8048,7 @@ impl NativeDocumentWindow {
                     EditorMode::Visual => "M12 6Q8 3 2 4V19Q8 18 12 21Q16 18 22 19V4Q16 3 12 6V21",
                     EditorMode::Source => "M8 6L2 12L8 18M16 6L22 12L16 18M14 3L10 21",
                 })
+                .size(px(toolbar::ICON_SIZE))
                 .text_color(rgb(if active { accent } else { text })),
             )
             .into_any_element()
@@ -8123,6 +8136,7 @@ impl NativeDocumentWindow {
         key: &'static str,
         text: Arc<str>,
     ) -> gpui::AnyElement {
+        let colors = self.appearance.field_colors();
         let label = self.copy.errors.get(key).cloned().unwrap_or_default();
         div()
             .flex()
@@ -8131,7 +8145,7 @@ impl NativeDocumentWindow {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(tokens::SECONDARY))
+                    .text_color(rgb(colors.secondary))
                     .child(label),
             )
             .child(
@@ -8140,7 +8154,7 @@ impl NativeDocumentWindow {
                     .overflow_y_scroll()
                     .max_h(px(80.0))
                     .text_xs()
-                    .text_color(rgb(tokens::TEXT))
+                    .text_color(rgb(colors.text))
                     .child(SharedString::from(text)),
             )
             .into_any_element()
@@ -8155,6 +8169,7 @@ impl NativeDocumentWindow {
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let colors = self.appearance.field_colors();
         let click = action.clone();
         let key = action;
         div()
@@ -8163,21 +8178,21 @@ impl NativeDocumentWindow {
             .px_2()
             .rounded_md()
             .border_1()
-            .border_color(rgb(tokens::BORDER))
+            .border_color(rgb(colors.border))
             .text_xs()
             .text_color(rgb(if enabled {
-                tokens::TEXT
+                colors.text
             } else {
-                tokens::SECONDARY
+                colors.secondary
             }))
             .when(enabled, |button| {
                 button
                     .focusable()
                     .tab_stop(true)
                     .role(Role::Button)
-                    .focus(|style| style.border_color(rgb(tokens::ACCENT)))
+                    .focus(move |style| style.border_color(rgb(colors.accent)))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(tokens::HOVER)))
+                    .hover(move |style| style.bg(rgba(colors.hover)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         click(this, window, cx);
                         // 按钮在按下时接管焦点；动作可能移除按钮本身（面板消失、
@@ -8202,6 +8217,7 @@ impl NativeDocumentWindow {
     /// 渲染启动恢复面板（W4-56）：逐文档恢复/丢弃，无批量入口；
     /// 不可恢复项只报告，丢弃需二次确认。仅在无文档时显示。
     fn render_recovery_panel(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let colors = self.appearance.field_colors();
         if !self.state.panel.is_visible() {
             return None;
         }
@@ -8214,12 +8230,12 @@ impl NativeDocumentWindow {
             .px_4()
             .py_3()
             .border_b_1()
-            .border_color(rgb(tokens::BORDER))
-            .bg(rgb(tokens::NOTICE_SURFACE))
+            .border_color(rgb(colors.border))
+            .bg(rgb(colors.surface))
             .child(
                 div()
                     .text_sm()
-                    .text_color(rgb(tokens::TEXT))
+                    .text_color(rgb(colors.text))
                     .child(self.copy.recovery_title.clone()),
             );
         if let Some(message) = self
@@ -8231,7 +8247,7 @@ impl NativeDocumentWindow {
             panel = panel.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(tokens::SECONDARY))
+                    .text_color(rgb(colors.secondary))
                     .child(message.clone()),
             );
         }
@@ -8242,7 +8258,7 @@ impl NativeDocumentWindow {
             panel = panel.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(tokens::SECONDARY))
+                    .text_color(rgb(colors.secondary))
                     .child(label),
             );
         }
@@ -8260,11 +8276,11 @@ impl NativeDocumentWindow {
                 .flex_wrap()
                 .items_center()
                 .gap_2()
-                .child(div().text_xs().text_color(rgb(tokens::TEXT)).child(label))
+                .child(div().text_xs().text_color(rgb(colors.text)).child(label))
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(tokens::SECONDARY))
+                        .text_color(rgb(colors.secondary))
                         .child(SharedString::from(format!("{} B", entry.payload_bytes))),
                 );
             if confirming == Some(entry.document) {
@@ -8272,7 +8288,7 @@ impl NativeDocumentWindow {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(tokens::SECONDARY))
+                            .text_color(rgb(colors.secondary))
                             .child(self.copy.recovery_discard_prompt.clone()),
                     )
                     .child(self.conflict_button(
@@ -8323,6 +8339,7 @@ impl NativeDocumentWindow {
         exits: ConflictExits,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
+        let colors = self.appearance.field_colors();
         let (state, baseline, local, disk) = conflict?;
         let title = self
             .copy
@@ -8337,10 +8354,10 @@ impl NativeDocumentWindow {
             .gap_1()
             .px_3()
             .py_2()
-            .bg(rgb(tokens::NOTICE_SURFACE))
+            .bg(rgb(colors.surface))
             .border_b_1()
-            .border_color(rgb(tokens::BORDER))
-            .child(div().text_xs().text_color(rgb(tokens::TEXT)).child(title))
+            .border_color(rgb(colors.border))
+            .child(div().text_xs().text_color(rgb(colors.text)).child(title))
             .child(self.conflict_preview(
                 "conflict-baseline",
                 "document.conflict_baseline",
@@ -8423,7 +8440,24 @@ impl Render for NativeDocumentWindow {
         self.push_code_menu_colors(colors, cx);
         self.prune_toolbar_menu(window, cx);
         if self.preferences.is_open() {
-            return self.render_preferences(window, cx);
+            let page = self.render_preferences(window, cx);
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(self.appearance.window_background())
+                .when(cfg!(target_os = "macos"), |root| {
+                    root.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .h(px(32.))
+                            .w_full()
+                            .child(shell::title_drag_space()),
+                    )
+                })
+                .child(div().flex_1().min_h_0().child(page))
+                .into_any_element();
         }
         self.prune_insert_dialog();
         self.prune_context_menu();
@@ -8563,11 +8597,11 @@ impl Render for NativeDocumentWindow {
                     .gap_1()
                     .px_3()
                     .py_2()
-                    .bg(rgb(tokens::NOTICE_SURFACE))
+                    .bg(rgb(colors.surface))
                     .border_b_1()
-                    .border_color(rgb(tokens::BORDER))
+                    .border_color(rgb(colors.border))
                     .text_xs()
-                    .text_color(rgb(tokens::SECONDARY))
+                    .text_color(rgb(colors.secondary))
                     .when_some(watch, |banner, watch| {
                         banner.on_children_prepainted(move |children, window, _| {
                             watch(&children, window);
@@ -8581,7 +8615,7 @@ impl Render for NativeDocumentWindow {
                             .tab_stop(true)
                             .role(Role::Label)
                             .aria_label(message.clone())
-                            .focus(|style| style.text_color(rgb(tokens::TEXT)).underline())
+                            .focus(move |style| style.text_color(rgb(colors.text)).underline())
                             .child(message)
                     }))
                     .when(source_location, |banner| {
@@ -8607,13 +8641,13 @@ impl Render for NativeDocumentWindow {
                                 .tab_stop(true)
                                 .role(Role::Button)
                                 .aria_label(self.copy.cancel_navigation.clone())
-                                .focus(|style| style.border_color(rgb(tokens::ACCENT)))
+                                .focus(move |style| style.border_color(rgb(colors.accent)))
                                 .cursor_pointer()
                                 .px_2()
                                 .rounded_md()
                                 .border_1()
-                                .border_color(rgb(tokens::BORDER))
-                                .hover(|style| style.bg(rgba(tokens::HOVER)))
+                                .border_color(rgb(colors.border))
+                                .hover(move |style| style.bg(rgba(colors.hover)))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.visual_input_restore = None;
                                     if let Some(reader) = &this.reader {
@@ -8664,21 +8698,26 @@ impl Render for NativeDocumentWindow {
             } else {
                 None
             };
+        let accent = self.appearance.chrome("accent", tokens::ACCENT);
+        let muted = self.appearance.chrome("muted", tokens::SECONDARY);
+        let selection = self.appearance.chrome("selection", tokens::SURFACE);
         let open_button = div()
             .id("open-document")
             .focusable()
             .tab_stop(true)
             .role(Role::Button)
             .aria_label(self.copy.open.clone())
-            .focus(|style| style.border_color(rgb(tokens::ACCENT)))
+            .focus(move |style| style.border_color(rgb(accent)))
             .cursor_pointer()
             .px_4()
             .py_2()
             .rounded_md()
             .border_1()
-            .border_color(rgb(tokens::BORDER))
-            .text_size(px(14.0))
-            .hover(|style| style.bg(rgba(tokens::HOVER)))
+            .border_color(rgba(tokens::TRANSPARENT_BORDER))
+            .bg(rgb(selection))
+            .text_color(rgb(accent))
+            .text_size(px(13.0))
+            .hover(move |style| style.border_color(rgb(accent)))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "enter" || event.keystroke.key == "space" {
                     this.open_document(&OpenDocument, window, cx);
@@ -8715,8 +8754,8 @@ impl Render for NativeDocumentWindow {
                                 .gap_3()
                                 .child(
                                     div()
-                                        .text_xl()
-                                        .text_color(rgb(tokens::TEXT))
+                                        .text_size(px(15.))
+                                        .text_color(rgb(muted))
                                         .child(self.copy.empty.clone()),
                                 )
                                 .child(open_button),
@@ -8778,27 +8817,32 @@ impl Render for NativeDocumentWindow {
         let tab_labels = self.tab_labels(&tab_views);
         let area_width = self.content_area_width(viewport_width);
         self.reveal_active_tab(&tab_views, area_width, window, cx);
-        let content = shell::content_row().children(sidebar).child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(self.render_tab_bar(&tab_views, &tab_labels, cx))
-                .when(!preview_active, |body| {
-                    body.bg(rgb(self
-                        .appearance
-                        .content(&["colors", "background"], tokens::SURFACE)))
-                        .children(notice)
-                        .children(conflict_panel)
-                        .children(format_preview)
-                        .children(formula_color)
-                        .children(pdf_margins)
-                        .children(self.find_panel.as_ref().map(|(panel, _)| panel.clone()))
-                })
-                .child(content_body),
-        );
+        let content = shell::content_row(sidebar.is_some())
+            .children(sidebar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(12.))
+                    .overflow_hidden()
+                    .child(self.render_tab_bar(&tab_views, &tab_labels, cx))
+                    .when(!preview_active, |body| {
+                        body.bg(rgb(self
+                            .appearance
+                            .content(&["colors", "background"], tokens::SURFACE)))
+                            .children(notice)
+                            .children(conflict_panel)
+                            .children(format_preview)
+                            .children(formula_color)
+                            .children(pdf_margins)
+                            .children(self.find_panel.as_ref().map(|(panel, _)| panel.clone()))
+                    })
+                    .child(content_body)
+                    .child(status),
+            );
         let root = div()
             .size_full()
             .bg(self.appearance.window_background())
@@ -9011,7 +9055,6 @@ impl Render for NativeDocumentWindow {
             // GPUI 0.3.9 采用最后注册的 handler，正文绘制时覆盖此组合借位。
             .children(self.offscreen_input(cx))
             .child(content)
-            .child(status)
             .children(self.render_quick_appearance_options(window, cx))
             .children(self.render_table_menu(window, cx))
             .children(self.render_code_language_menu(window, cx))

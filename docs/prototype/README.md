@@ -1,8 +1,12 @@
-# Aline 历史界面原型与素材
+# Aline 界面原稿
 
-整理日期：2026-10-30。PROTO-01～06已确认A，长期保留运行副本；除记录在案的授权变更外不改历史字节。策略/来源事实分别见[确认结果](./open-questions.md)和[补证账本](../assets/provenance.md)。**这里是非权威设计参考，不是应用代码、已确认 UI 金样或可安装主题包。** 当前要求按 [AGENTS.md](../../AGENTS.md) → [PRD](../v1-prd.md) → 已确认 [UI 规范](../ui-spec.md)/[主题包规范](../theme-package-spec.md) → [验证计划](../v1-validation-plan.md) → 历史原型理解。初次整理不新增产品要求；2026-10-30 用户要求删除旧图标，仅删除旧 PNG 并更新三处图标引用，见[采用与删除记录](../decisions.md#12-2026-10-30-应用图标采用与旧图删除)。2026-11-03 用户要求设置增加界面语言并真实切换界面文案，经裁决直接修改 legacy：新增 `i18n.js`，修改四个历史文件，见[语言切换记录](../decisions.md#23-2026-11-03-原型界面语言切换)。两次都是原型内的有限授权变更，不改变原生 M1 范围；V-01～V-09 仍未整项通过。
+## 当前主窗口和设置页
 
-**“非权威”不等于“不参照”。** 2026-11-03 用户裁决：原生 UI 实现时按 `legacy/` 的 HTML/CSS 对照**布局结构、区域顺序、控件邻接、图标含义与交互意图**，逐区域映射见 [UI 规范 §4.1](../ui-spec.md#41-原型布局对照实现参照)。原型决定“怎么摆”，PRD 与已确认规范决定“有什么”；两者冲突时以 PRD/已确认规范为准。原型**不**决定产品范围、键位、默认值、运行时主题格式与冻结像素，也不作为原生能力的证明。
+打开[新版原稿](./modern/index.html)，点击顶部齿轮进入设置，按 Esc 返回。可切换明暗外观、收起侧栏，查看工具栏与画布的相对位置。原稿使用示例文档。实际功能、布局尺寸和主题资源分别见 [PRD §6.1](../v1-prd.md#61-主窗口与导航)、[UI §4.1](../ui-spec.md#41-原型布局对照实现参照)和[内置主题目录](../../crates/aline-ui/resources/themes/)。
+
+## 历史参考
+
+`legacy/` 保留早期菜单、弹窗和交互设计。历史稿的主窗口尺寸、工具栏顺序、设置分类和主题格式已过时。历史文件按 PROTO-01～06 保留，来源见[补证账本](../assets/provenance.md)。已授权的两次修改见[应用图标记录](../decisions.md#12-2026-10-30-应用图标采用与旧图删除)和[语言切换记录](../decisions.md#23-2026-11-03-原型界面语言切换)。
 
 - [整理结果、差异与删除前清单](./review.md)
 - [逐文件用途、引用和处置账本](./inventory.md)；[大小、尺寸与 SHA-256 清单](./inventory.json)
@@ -17,9 +21,9 @@
 python3 -m http.server 4173 --bind 127.0.0.1 --directory docs
 ```
 
-打开 `http://127.0.0.1:4173/prototype/legacy/`。可附 `?platform=macos` 或 `?platform=windows` 查看浏览器模拟菜单；没有独立 Linux 外观模拟，这不证明任何原生平台能力。停止服务用 Ctrl+C。
+新版访问 `http://127.0.0.1:4173/prototype/modern/`。历史版访问 `http://127.0.0.1:4173/prototype/legacy/`。可附 `?platform=macos` 或 `?platform=windows` 查看浏览器模拟菜单；没有独立 Linux 外观模拟，这不证明任何原生平台能力。停止服务用 Ctrl+C。
 
-不要以 `file://` 直接打开作为完整运行方法：主题发现会用相对路径 `fetch()` 读取 JSON 和预览，浏览器可能阻止本地文件读取。启动资源位于 `legacy/`，仅品牌图标共享 `docs/assets/app-icon/aline.png`，因此 HTTP 根目录须使用 `docs/`；无 CDN、在线字体或启动网络资源依赖；本机 HTTP 服务可在断网时使用。示例 GitHub 链接点击后会离开本地，Primer 链接仅为原 README 的来源线索，SVG 的 W3C URL 是命名空间。
+历史版不要以 `file://` 直接打开作为完整运行方法：主题发现会用相对路径 `fetch()` 读取 JSON 和预览，浏览器可能阻止本地文件读取。启动资源位于 `legacy/`，仅品牌图标共享 `docs/assets/app-icon/aline.png`，因此 HTTP 根目录须使用 `docs/`；无 CDN、在线字体或启动网络资源依赖；本机 HTTP 服务可在断网时使用。示例 GitHub 链接点击后会离开本地，Primer 链接仅为原 README 的来源线索，SVG 的 W3C URL 是命名空间。
 
 建议使用独立浏览器配置或专用本地端口：原型会把示例文档、活动标签、部分设置及导入主题存入该 origin 的 localStorage/IndexedDB；历史存储可能改变首次画面。需要重置时仅清除此原型 origin 的站点数据，原型内的写作内容会丢失，先自行复制保留。它不保存到 Markdown 文件，不提供正式未保存保护，不用于编辑重要文档或验证不可信主题包。
 
@@ -33,6 +37,7 @@ docs/prototype/
 ├── reference-check-2026-11-03.json          # 语言切换后的检查快照
 ├── backup-references.tsv                    # 整理后剩余旧目录引用快照
 ├── tools/verify-reference.py                # 只读核对副本、引用和 HTTP 可达性
+├── modern/                                 # 当前主窗口与设置页交互原稿
 └── legacy/                                 # 45 文件；40 个原字节，4 个授权修改，新增 i18n.js
     ├── index.html / README.md
     ├── *.css / *.js                         # 5 个样式、7 个脚本，保持加载顺序

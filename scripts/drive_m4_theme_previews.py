@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 '''M4 内置主题预览 PNG 生成与取证（任务 5.1），使用 cua-driver 驱动真实 aline 窗口。
 
-被测事实（THEME-01～09、TH-04）：四家族 × 亮/暗/护眼共 12 套内置主题各需要一张真实
+被测事实（THEME-01～09、TH-04）：五家族 × 亮/暗/护眼共 15 套内置主题各需要一张真实
 静态 PNG 预览。预览取自真实 aline 窗口按同一 Markdown 夹具
 （scripts/fixtures/m4-theme-previews/主题预览.md）渲染的内容区，经 cmd-alt-a 推进应用外观
 逐一截取，并以 stderr 的 m4-app-appearance 记录核对每张图对应的组合与 palette_bg。
@@ -43,14 +43,14 @@ FIXTURE = ROOT / 'scripts' / 'fixtures' / 'm4-theme-previews' / '主题预览.md
 THEMES = ROOT / 'crates' / 'aline-ui' / 'resources' / 'themes'
 SESSION = 'm4prev'
 ABC = 'com.apple.keylayout.ABC'
-FAMILIES = ('GitHub', 'Notion', 'Vue', 'Feishu')
+FAMILIES = ('Aline', 'GitHub', 'Notion', 'Vue', 'Feishu')
 MODES = ('Light', 'Dark', 'Sepia')
 APPEARANCES = [(f, m) for f in FAMILIES for m in MODES]
 MAX_BYTES = 8 * 1024 * 1024
 MAX_SIDE = 2048
 WINDOW_FRAME = {'x': 80, 'y': 40, 'width': 960, 'height': 832}
-# 截图像素：标题栏、状态栏、右侧滚动条（与 12 张已入库预览一致）。
-CROP_TOP, CROP_BOTTOM, CROP_RIGHT = 46, 42, 16
+# 按窗口逻辑尺寸裁去工具栏、标签、状态栏与外缘，避开滚动条。
+CROP_TOP, CROP_BOTTOM, CROP_SIDE = 76, 35, 18
 
 INPUT_SWIFT = '''import Carbon
 import Foundation
@@ -196,7 +196,10 @@ def shoot(cua, pid, window_id, path):
 def crop_preview(raw_path, destination):
     image = Image.open(raw_path).convert('RGB')
     width, height = image.size
-    crop = image.crop((0, CROP_TOP, width - CROP_RIGHT, height - CROP_BOTTOM))
+    scale = width / WINDOW_FRAME['width']
+    side = round(CROP_SIDE * scale)
+    crop = image.crop((side, round(CROP_TOP * scale), width - side,
+                       height - round(CROP_BOTTOM * scale)))
     if max(crop.size) > MAX_SIDE:
         ratio = MAX_SIDE / float(max(crop.size))
         crop = crop.resize((int(crop.size[0] * ratio), int(crop.size[1] * ratio)), Image.LANCZOS)
@@ -234,13 +237,17 @@ def main():
     if subprocess.run(['pgrep', '-x', 'aline'], capture_output=True).stdout.strip():
         raise DriverError('已有 aline 进程在运行，请先退出以免截到错误窗口')
 
-    work = Path(tempfile.mkdtemp(prefix='aline-theme-preview-'))
+    work = Path(tempfile.mkdtemp(prefix='aline-preview-', dir='/tmp'))
     document = work / 'theme-preview.md'
     shutil.copyfile(FIXTURE, document)
     cua = Cua(evidence)
     source = InputSource(work)
     stderr_path = work / 'app.stderr'
-    env = dict(os.environ, ALINE_M2_EVIDENCE_DIR=str(work), ALINE_M1_READONLY_EVIDENCE_DIR=str(work))
+    config = work / 'Library/Application Support/Aline'
+    config.mkdir(parents=True)
+    (config / 'settings.toml').write_text('[general]\nlanguage = "zh-CN"\n[appearance]\nmode = "light"\n')
+    (config / 'workspace-preferences.toml').write_text('version = 1\nsidebar_visible = false\n')
+    env = dict(os.environ, HOME=str(work), ALINE_M2_EVIDENCE_DIR=str(work), ALINE_M1_READONLY_EVIDENCE_DIR=str(work))
     app = subprocess.Popen([str(APP_BINARY)], cwd=str(ROOT), env=env,
                            stdout=open(work / 'app.stdout', 'wb'), stderr=open(stderr_path, 'wb'),
                            start_new_session=True)
@@ -259,7 +266,7 @@ def main():
             if index:
                 seen = len(appearance_lines(stderr_path))
                 cua.call('hotkey', {'pid': app.pid, 'window_id': main_id, 'keys': ['cmd', 'alt', 'a'],
-                                    'delivery_mode': 'foreground'}, f'推进外观 {index}/11')
+                                    'delivery_mode': 'foreground'}, f'推进外观 {index}/{len(APPEARANCES)-1}')
                 deadline = time.monotonic() + 8.0
                 while len(appearance_lines(stderr_path)) == seen and time.monotonic() < deadline:
                     time.sleep(0.2)
@@ -269,7 +276,7 @@ def main():
             lines = appearance_lines(stderr_path)
             parsed = parse_appearance(lines[-1]) if lines else None
             if index == 0:
-                # 初始状态不输出日志；回绕一周后由第 13 次推进的记录补验并补上 palette_bg。
+                # 初始状态不输出日志；回绕一周后由最后一次推进的记录补验并补上 palette_bg。
                 parsed = (family, mode, '0', None)
             elif not parsed or (parsed[0], parsed[1]) != (family, mode):
                 raise DriverError(f'外观记录与期望 {family}/{mode} 不符：{lines[-1:]}')
@@ -287,7 +294,7 @@ def main():
                 'bytes': dest.stat().st_size, 'sha256': sha256(dest), 'palette_bg': parsed[3],
                 'theme_generation': int(parsed[2]), 'scrollbar_clean': scrollbar_clean(crop)})
             print(f'{family}/{mode}: {crop.size[0]}x{crop.size[1]} {dest.stat().st_size} bytes')
-        # 回绕：再推进一次必须回到 GitHub/Light，证明起始截图确为该组合。
+        # 回绕：再推进一次必须回到 Aline/Light，证明起始截图确为该组合。
         seen = len(appearance_lines(stderr_path))
         cua.call('hotkey', {'pid': app.pid, 'window_id': main_id, 'keys': ['cmd', 'alt', 'a'],
                             'delivery_mode': 'foreground'}, '回绕推进外观')
@@ -296,8 +303,8 @@ def main():
             time.sleep(0.2)
         lines = appearance_lines(stderr_path)
         wrapped = parse_appearance(lines[-1]) if len(lines) > seen else None
-        if not wrapped or (wrapped[0], wrapped[1]) != ('GitHub', 'Light'):
-            raise DriverError(f'回绕后外观不是 GitHub/Light：{lines[-1:]}')
+        if not wrapped or (wrapped[0], wrapped[1]) != APPEARANCES[0]:
+            raise DriverError(f'回绕后外观不是 Aline/Light：{lines[-1:]}')
         entries[0]['palette_bg'] = wrapped[3]
         appearances.insert(0, lines[-1])
     finally:
@@ -317,12 +324,12 @@ def main():
         write_text(evidence / 'appearance.txt', '\n'.join(appearances) + '\n')
         shutil.rmtree(work, ignore_errors=True)
 
-    if len(entries) != 12:
-        failures.append(f'只生成 {len(entries)} 张，期望 12 张')
+    if len(entries) != len(APPEARANCES):
+        failures.append(f'只生成 {len(entries)} 张，期望 {len(APPEARANCES)} 张')
     if len({e['sha256'] for e in entries}) != len(entries):
         failures.append('存在字节完全相同的预览')
     if len({e['palette_bg'] for e in entries}) != len(entries):
-        failures.append('12 组合的 palette_bg 并非互不相同')
+        failures.append('各组合的 palette_bg 并非互不相同')
     if len({(e['width'], e['height']) for e in entries}) != 1:
         failures.append('预览尺寸不一致')
     for e in entries:

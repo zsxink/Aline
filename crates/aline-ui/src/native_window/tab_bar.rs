@@ -1,6 +1,6 @@
 //! 标签栏与标签列表面板：装配、关闭与揭示。
 //!
-//! 布局取自 UI §4.1 与 `docs/prototype/legacy` 的 `.tabs`：整行 36px，左侧
+//! 布局取自 UI §4.1 与 `docs/prototype/modern` 的标签区：整行 36px，左侧
 //! 标签区横向滚动并隐藏滚动条，右侧新建与列表按钮固定。GPUI 在只开 x 轴时
 //! 把纵向滚轮增量映射为横向，因此标签区照常滚动，不额外拦截滚轮。
 //!
@@ -98,7 +98,7 @@ impl NativeDocumentWindow {
     ) -> Div {
         let theme = &self.appearance;
         let border = rgb(theme.chrome("border", tokens::BORDER));
-        let canvas = rgb(theme.chrome("window", tokens::SURFACE));
+        let canvas = rgb(theme.chrome("tabBar", tokens::SURFACE));
         let text = rgb(theme.chrome("text", tokens::TEXT));
 
         let mut strip = div()
@@ -123,10 +123,8 @@ impl NativeDocumentWindow {
             .flex_row()
             .items_center()
             .gap(px(2.0))
-            .px(px(6.0))
-            .bg(canvas)
-            .border_l_1()
-            .border_color(border)
+            .pl(px(4.0))
+            .pr(px(10.0))
             .child(self.tab_bar_button(
                 "tab-new",
                 "M5 12h14M12 5v14",
@@ -154,6 +152,8 @@ impl NativeDocumentWindow {
             .flex()
             .flex_row()
             .items_stretch()
+            .pl(px(12.0))
+            .rounded_t(px(12.0))
             .bg(canvas)
             .border_b_1()
             .border_color(border)
@@ -164,7 +164,7 @@ impl NativeDocumentWindow {
             .child(actions)
     }
 
-    /// 单个标签：顶部强调线、名称、修改标识与关闭控件。
+    /// 单个标签：文件图标、名称、修改标识与关闭控件，底线只标识当前标签。
     fn render_tab(
         &self,
         view: &TabView,
@@ -172,11 +172,10 @@ impl NativeDocumentWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = &self.appearance;
-        let border = rgb(theme.chrome("border", tokens::BORDER));
         let text = rgb(theme.chrome("text", tokens::TEXT));
         let muted = rgb(theme.chrome("muted", tokens::SECONDARY));
         let accent = rgb(theme.chrome("accent", tokens::ACCENT));
-        let surface = rgb(theme.chrome("surface", tokens::SURFACE));
+        let hover = rgb(theme.chrome("hover", tokens::NOTICE_SURFACE));
         let id = view.id();
         let group = format!("tab-{}", id.value());
         let close_label = self
@@ -186,6 +185,7 @@ impl NativeDocumentWindow {
             .map(SharedString::from)
             .unwrap_or_else(|_| SharedString::from(CLOSE_MARK));
 
+        let accessible = SharedString::from(label.accessible());
         let title = SharedString::from(label.title().to_owned());
         let title = if label.keep_two_ends() {
             div()
@@ -202,6 +202,7 @@ impl NativeDocumentWindow {
             .text_color(accent)
             .child(DIRTY_MARK);
 
+        let close_hover = rgba((theme.chrome("text", tokens::TEXT) << 8) | 0x17);
         let close = div()
             .id(("tab-close", id.value()))
             .role(Role::Button)
@@ -215,15 +216,12 @@ impl NativeDocumentWindow {
             .justify_center()
             .rounded_full()
             .cursor_pointer()
-            .text_size(px(14.0))
-            .text_color(muted)
             .opacity(if view.active() { 1.0 } else { 0.0 })
             .group_hover(group.clone(), |style| style.opacity(1.0))
-            .hover(|style| style.bg(rgba(tokens::HOVER)).text_color(muted))
-            .focus(|style| style.opacity(1.0).border_color(rgb(tokens::ACCENT)))
+            .hover(move |style| style.bg(close_hover))
+            .focus(move |style| style.opacity(1.0).border_color(accent))
             .border_1()
             .border_color(rgba(tokens::TRANSPARENT_BORDER))
-            .when(view.active(), |button| button.text_color(text))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.close_tab_from_strip(id, window, cx);
                 cx.stop_propagation();
@@ -236,43 +234,55 @@ impl NativeDocumentWindow {
                     }
                 }),
             )
-            .child(CLOSE_MARK);
+            .child(
+                icon("M6 6L18 18M18 6L6 18")
+                    .size(px(13.0))
+                    .text_color(if view.active() { accent } else { muted }),
+            );
 
         div()
             .id(("tab", id.value()))
             .group(group)
             .role(Role::Tab)
             .aria_selected(view.active())
-            .aria_label(SharedString::from(label.accessible()))
+            .aria_label(accessible.clone())
+            .tooltip(move |_, cx| super::toolbar_icons::tooltip(accessible.clone(), cx))
             .when(view.modified(), |tab| {
                 tab.aria_description(self.copy.tab_modified.clone())
             })
             .focusable()
             .tab_stop(true)
-            .focus(|style| {
-                style
-                    .bg(rgba(tokens::ACCENT_SOFT))
-                    .border_color(rgb(tokens::ACCENT))
-            })
+            .focus(move |style| style.border_color(accent))
             .border_1()
             .border_color(rgba(tokens::TRANSPARENT_BORDER))
             .cursor_pointer()
             .flex_none()
-            .min_w(px(140.0))
+            .min_w(px(116.0))
             .max_w(px(220.0))
             .flex()
             .flex_col()
-            .when(view.active(), |tab| tab.bg(surface))
-            .hover(|style| style.bg(rgba(tokens::HOVER)))
-            .h(px(TAB_BAR_HEIGHT))
+            .relative()
+            .text_color(muted)
+            .when(view.active(), |tab| {
+                tab.text_color(text).font_weight(gpui::FontWeight::SEMIBOLD)
+            })
+            .hover(move |style| style.bg(hover).text_color(text))
+            .h_full()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.activate_tab_from_strip(id, window, cx);
             }))
-            .child(div().flex_none().h(px(2.0)).w_full().bg(if view.active() {
-                accent
-            } else {
-                rgba(tokens::TRANSPARENT_BORDER)
-            }))
+            .when(view.active(), |tab| {
+                tab.child(
+                    div()
+                        .absolute()
+                        .left(px(8.))
+                        .right(px(5.))
+                        .bottom(px(-1.))
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(accent),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -281,10 +291,13 @@ impl NativeDocumentWindow {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .pl(px(12.0))
-                    .pr(px(6.0))
-                    .border_r_1()
-                    .border_color(border)
+                    .pl(px(9.0))
+                    .pr(px(5.0))
+                    .child(
+                        icon("M5 3H14L19 8V21H5ZM14 3V8H19")
+                            .size(px(14.0))
+                            .text_color(if view.active() { accent } else { muted }),
+                    )
                     .child(div().flex_1().min_w_0().child(title))
                     .when(view.modified(), |row| row.child(dirty))
                     .child(close),
@@ -305,6 +318,9 @@ impl NativeDocumentWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = &self.appearance;
+        let accent = theme.chrome("accent", tokens::ACCENT);
+        let muted = theme.chrome("muted", tokens::SECONDARY);
+        let hover = rgb(theme.chrome("hover", tokens::NOTICE_SURFACE));
         div()
             .id(id)
             .role(Role::Button)
@@ -313,28 +329,22 @@ impl NativeDocumentWindow {
             .focusable()
             .tab_stop(true)
             .cursor_pointer()
-            .size(px(34.0))
+            .size(px(27.0))
             .flex()
             .items_center()
             .justify_center()
             .rounded_md()
-            .text_size(px(14.0))
-            .text_color(rgb(theme.chrome("muted", tokens::SECONDARY)))
-            .focus(|style| style.border_color(rgb(tokens::ACCENT)))
+            .focus(move |style| style.border_color(rgb(accent)))
             .border_1()
             .border_color(rgba(tokens::TRANSPARENT_BORDER))
-            .hover(|style| style.bg(rgba(tokens::HOVER)))
-            .when(active, |button| {
-                button
-                    .bg(rgba(tokens::ACCENT_SOFT))
-                    .text_color(rgb(tokens::ACCENT))
-            })
+            .hover(move |style| style.bg(hover))
+            .when(active, |button| button.bg(rgba((accent << 8) | 0x21)))
             .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-            .child(icon(glyph).text_color(rgb(if active {
-                theme.chrome("accent", tokens::ACCENT)
-            } else {
-                theme.chrome("muted", tokens::SECONDARY)
-            })))
+            .child(
+                icon(glyph)
+                    .size(px(15.))
+                    .text_color(rgb(if active { accent } else { muted })),
+            )
     }
 
     /// 标签列表面板：顶部全部关闭与分隔线，下面只滚动条目。
@@ -354,6 +364,8 @@ impl NativeDocumentWindow {
         let text = rgb(theme.chrome("text", tokens::TEXT));
         let muted = rgb(theme.chrome("muted", tokens::SECONDARY));
         let accent = rgb(theme.chrome("accent", tokens::ACCENT));
+        let hover = rgb(theme.chrome("hover", tokens::NOTICE_SURFACE));
+        let tint = rgba((theme.chrome("accent", tokens::ACCENT) << 8) | 0x21);
         let close_all_enabled = !views.is_empty();
 
         let close_all = div()
@@ -369,7 +381,7 @@ impl NativeDocumentWindow {
             .when(close_all_enabled, |button| {
                 button
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(tokens::HOVER)))
+                    .hover(move |style| style.bg(hover))
                     .focus(|style| style.border_color(accent))
                     .border_1()
                     .border_color(rgba(tokens::TRANSPARENT_BORDER))
@@ -432,11 +444,9 @@ impl NativeDocumentWindow {
                 .px(px(8.0))
                 .py(px(4.0))
                 .rounded_sm()
-                .when(view.active(), |row| {
-                    row.bg(rgba(tokens::ACCENT_SOFT)).text_color(accent)
-                })
+                .when(view.active(), |row| row.bg(tint).text_color(accent))
                 .when(!view.active(), |row| row.text_color(text))
-                .hover(|style| style.bg(rgba(tokens::HOVER)))
+                .hover(move |style| style.bg(hover))
                 .border_1()
                 .border_color(rgba(tokens::TRANSPARENT_BORDER))
                 .focus(|style| style.border_color(accent))

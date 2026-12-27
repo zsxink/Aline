@@ -1,5 +1,6 @@
 //! 根据原生窗口的逻辑宽度排布设置页。导航与内容复用窗口持有的分区顺序和滚动句柄。
 
+use aline_app_core::Section;
 use gpui::{AnyElement, Context, FontWeight, ObjectFit, div, img, prelude::*, px, rgb};
 
 use super::{
@@ -25,20 +26,20 @@ impl SettingsLayout {
         if width <= 760.0 {
             return Self {
                 compact: true,
-                navigation: 60.,
-                gutter: 18.,
-                top: 22.,
+                navigation: 56.,
+                gutter: 16.,
+                top: 18.,
             };
         }
-        let navigation = 232.;
-        let gutter = (width * 0.06)
+        let navigation = (width * 0.18).clamp(210., 254.);
+        let gutter = ((width - navigation) * 0.05)
             .clamp(24., 82.)
-            .max((width - navigation - 790.) / 2.);
+            .max((width - navigation - 716.) / 2.);
         Self {
             compact: false,
             navigation,
             gutter,
-            top: 32.,
+            top: 24.,
         }
     }
 }
@@ -61,6 +62,59 @@ impl PreferenceSection {
 }
 
 impl NativeDocumentWindow {
+    /// 每个分区对应滚动容器的一个直接子元素，导航序号不受子控件数量影响。
+    pub(super) fn settings_section(
+        &self,
+        section: PreferenceSection,
+        content: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let reset = match section {
+            PreferenceSection::General => Some(Section::General),
+            PreferenceSection::Appearance => Some(Section::Appearance),
+            PreferenceSection::Editor => Some(Section::Editor),
+            PreferenceSection::Images => Some(Section::Images),
+            PreferenceSection::Advanced => None,
+            PreferenceSection::Plugins => Some(Section::Plugins),
+            PreferenceSection::Mermaid => Some(Section::Diagram),
+            PreferenceSection::Export => Some(Section::Export),
+            PreferenceSection::Math => Some(Section::Formula),
+            PreferenceSection::Highlight => Some(Section::Highlight),
+        };
+        div()
+            .id(section.title())
+            .pb(px(26.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .mb(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(19.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(label(&self.copy.translator, section.title())),
+                    )
+                    .when_some(reset, |heading, key| {
+                        heading.child(self.reset_button(key, cx))
+                    }),
+            )
+            .child(
+                div()
+                    .when(section != PreferenceSection::Appearance, |group| {
+                        group
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
+                            .px(px(15.))
+                            .py(px(6.))
+                    })
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn settings_navigation(
         &self,
         layout: SettingsLayout,
@@ -72,113 +126,6 @@ impl NativeDocumentWindow {
         let muted = rgb(self.appearance.chrome("muted", tokens::SECONDARY));
         let accent = rgb(self.appearance.chrome("accent", tokens::ACCENT));
         let compact = layout.compact;
-        div()
-            .id("settings-navigation")
-            .w(px(layout.navigation))
-            .flex_none()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(self.appearance.chrome("window", tokens::SURFACE)))
-            .border_r_1()
-            .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
-            .px(px(if compact { 8. } else { 10. }))
-            .pb(px(20.))
-            .gap(px(3.))
-            .overflow_y_scroll()
-            .track_scroll(&page.navigation)
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(58.))
-                    .items_center()
-                    .gap(px(10.))
-                    .when(compact, |brand| brand.justify_center())
-                    .when(!compact, |brand| brand.px(px(14.)))
-                    .child(
-                        img(self.brand.clone())
-                            .size(px(26.))
-                            .object_fit(ObjectFit::Contain),
-                    )
-                    .when(!compact, |brand| {
-                        brand
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.copy.title.clone())
-                    }),
-            )
-            .children(
-                sections
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .map(|(index, section)| {
-                        let group = match index {
-                            0 => Some("settings.application_group"),
-                            6 => Some("settings.plugin_group"),
-                            _ => None,
-                        };
-                        let key = section.title();
-                        let name = text(key);
-                        let selected = page.active_section == section;
-                        let color = if selected { accent } else { muted };
-                        let button = settings_control(
-                            &self.appearance,
-                            key,
-                            name.clone(),
-                            Some(selected),
-                            cx.listener(move |this, _, _, cx| {
-                                if let Some(page) = &mut this.preferences.page {
-                                    page.active_section = section;
-                                    page.sections.scroll_to_top_of_item(index);
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .w_full()
-                        .h(px(37.))
-                        .gap(px(10.))
-                        .text_size(px(13.))
-                        .text_color(color)
-                        .when(compact, |button| {
-                            button
-                                .px_0()
-                                .justify_center()
-                                .tooltip(move |_, cx| tooltip(name.clone(), cx))
-                        })
-                        .child(icon(section.icon_path()).text_color(color))
-                        .when(!compact, |button| button.child(text(key)))
-                        .when(selected, |button| button.font_weight(FontWeight::SEMIBOLD));
-                        div()
-                            .flex_none()
-                            .when(index == 6, |row| {
-                                row.mt(px(if compact { 10. } else { 14. }))
-                            })
-                            .when_some(group.filter(|_| !compact), |row, key| {
-                                row.child(
-                                    div()
-                                        .px_3()
-                                        .pt(px(10.))
-                                        .pb(px(5.))
-                                        .text_size(px(11.))
-                                        .text_color(muted)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(text(key)),
-                                )
-                            })
-                            .child(button)
-                    }),
-            )
-            .into_any_element()
-    }
-
-    pub(super) fn settings_header(
-        &self,
-        page: &SettingsPage,
-        layout: SettingsLayout,
-    ) -> AnyElement {
-        let text = |key| label(&self.copy.translator, key);
-        let muted = rgb(self.appearance.chrome("muted", tokens::SECONDARY));
         let button = |id, key, path, action: &'static dyn gpui::Action| {
             let name = text(key);
             settings_control(
@@ -190,22 +137,18 @@ impl NativeDocumentWindow {
                     window.dispatch_action(action.boxed_clone(), cx);
                 },
             )
-            .size(px(32.))
-            .px_0()
-            .justify_center()
+            .h(px(30.))
+            .gap(px(10.))
+            .text_color(muted)
+            .when(compact, |b| b.px_0().justify_center())
             .flex_none()
-            .tooltip(move |_, cx| tooltip(name.clone(), cx))
-            .child(icon(path).text_color(muted))
+            .when(compact, |b| {
+                let name = name.clone();
+                b.tooltip(move |_, cx| tooltip(name.clone(), cx))
+            })
+            .child(icon(path).size(px(15.)).text_color(muted))
+            .when(!compact, |b| b.child(name))
         };
-        let section = div()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(self.appearance.chrome("text", tokens::TEXT)))
-            .child(text(page.active_section.title()));
         let shortcuts = button(
             "settings-shortcuts",
             "settings.shortcuts",
@@ -218,32 +161,177 @@ impl NativeDocumentWindow {
             "M21 12A9 9 0 1 1 3 12A9 9 0 1 1 21 12ZM12 11V16M12 8V8.3",
             &ShowAbout,
         );
-        let close = button(
+
+        div()
+            .id("settings-navigation")
+            .w(px(layout.navigation))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(self.appearance.chrome("sidebar", tokens::SURFACE)))
+            .px(px(if compact { 8. } else { 10. }))
+            .pb(px(8.))
+            .gap(px(2.))
+            .child(
+                div()
+                    .id("settings-navigation-items")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .overflow_y_scroll()
+                    .track_scroll(&page.navigation)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .h(px(36.))
+                            .items_center()
+                            .gap(px(10.))
+                            .when(compact, |brand| brand.justify_center())
+                            .when(!compact, |brand| brand.px(px(8.)))
+                            .child(
+                                img(self.brand.clone())
+                                    .size(px(23.))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .when(!compact, |brand| {
+                                brand
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(15.))
+                                    .child(self.copy.title.clone())
+                                    .child(text("settings.menu"))
+                            }),
+                    )
+                    .children(
+                        sections
+                            .iter()
+                            .copied()
+                            .enumerate()
+                            .map(|(index, section)| {
+                                let group = match index {
+                                    0 => Some("settings.application_group"),
+                                    6 => Some("settings.plugin_group"),
+                                    _ => None,
+                                };
+                                let key = section.title();
+                                let name = text(key);
+                                let selected = page.active_section == section;
+                                let color = if selected {
+                                    accent
+                                } else {
+                                    rgb(self.appearance.chrome("text", tokens::TEXT))
+                                };
+                                let button = settings_control(
+                                    &self.appearance,
+                                    key,
+                                    name.clone(),
+                                    Some(selected),
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Some(page) = &mut this.preferences.page {
+                                            page.active_section = section;
+                                            page.sections.scroll_to_top_of_item(index);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .w_full()
+                                .h(px(32.))
+                                .gap(px(10.))
+                                .text_size(px(12.5))
+                                .text_color(color)
+                                .when(compact, |button| {
+                                    button
+                                        .px_0()
+                                        .justify_center()
+                                        .tooltip(move |_, cx| tooltip(name.clone(), cx))
+                                })
+                                .child(
+                                    icon(section.icon_path())
+                                        .size(px(15.))
+                                        .text_color(if selected { accent } else { muted }),
+                                )
+                                .when(!compact, |button| button.child(text(key)))
+                                .when(selected, |button| button.font_weight(FontWeight::SEMIBOLD));
+                                div()
+                                    .flex_none()
+                                    .when(index == 6, |row| {
+                                        row.mt(px(if compact { 10. } else { 14. }))
+                                    })
+                                    .when_some(group.filter(|_| !compact), |row, key| {
+                                        row.child(
+                                            div()
+                                                .px_3()
+                                                .pt(px(10.))
+                                                .pb(px(5.))
+                                                .text_size(px(11.))
+                                                .text_color(muted)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(text(key)),
+                                        )
+                                    })
+                                    .child(button)
+                            }),
+                    ),
+            )
+            .child(shortcuts)
+            .child(about)
+            .into_any_element()
+    }
+
+    pub(super) fn settings_header(
+        &self,
+        page: &SettingsPage,
+        layout: SettingsLayout,
+    ) -> AnyElement {
+        let text = |key| label(&self.copy.translator, key);
+        let muted = rgb(self.appearance.chrome("muted", tokens::SECONDARY));
+        let section = div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(self.appearance.chrome("text", tokens::TEXT)))
+            .child(text(page.active_section.title()));
+        let close = settings_control(
+            &self.appearance,
             "close-preferences",
-            "settings.back",
-            "M6 6L18 18M18 6L6 18",
-            &ClosePreferences,
+            text("settings.back"),
+            None,
+            |_, window, cx| window.dispatch_action(Box::new(ClosePreferences), cx),
         )
+        .gap(px(5.))
+        .text_color(muted)
+        .child(icon("M15 6L9 12L15 18").size(px(13.)).text_color(muted))
+        .child(text("settings.back"))
         .track_focus(&page.focus);
         div()
             .flex()
             .items_center()
             .flex_none()
-            .h(px(44.))
+            .h(px(36.))
             .gap_2()
             .px(px(if layout.compact { 16. } else { 20. }))
             .border_b_1()
             .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
             .text_color(muted)
             .text_size(px(12.))
-            .child(text("settings.menu"))
+            .child(text(match page.active_section {
+                PreferenceSection::Mermaid
+                | PreferenceSection::Math
+                | PreferenceSection::Export
+                | PreferenceSection::Highlight => "settings.plugin_group",
+                _ => "settings.application_group",
+            }))
             .child(icon("M9 6L15 12L9 18").size(px(13.)).text_color(muted))
             .child(section)
             .when(self.preferences.writing(), |row| {
                 row.child(text("settings.saving"))
             })
-            .child(shortcuts)
-            .child(about)
             .child(close)
             .into_any_element()
     }
@@ -260,13 +348,13 @@ mod tests {
         assert!(narrow.compact);
         assert_eq!(
             (narrow.navigation, narrow.gutter, narrow.top),
-            (60., 18., 22.)
+            (56., 16., 18.)
         );
         let regular = SettingsLayout::for_window(761.);
         assert!(!regular.compact);
-        assert_eq!((regular.navigation, regular.top), (232., 32.));
+        assert_eq!((regular.navigation, regular.top), (210., 24.));
         let wide = SettingsLayout::for_window(1600.);
-        assert_eq!(1600. - wide.navigation - 2. * wide.gutter, 790.);
+        assert_eq!(1600. - wide.navigation - 2. * wide.gutter, 716.);
     }
 
     #[test]

@@ -181,7 +181,73 @@ impl CodePalette {
     }
 }
 
-// 代码配色来自原型的 12 个组合，正式主题包接入后由有效主题资源提供。
+// 调试采样时使用的五家族配色；正式绘制由有效主题资源提供。
+pub(super) const ALINE_LIGHT: CodePalette = CodePalette {
+    background: 0xF4F7F5,
+    color: 0x444A48,
+    border: 0xE2E8E4,
+    line_number_color: 0x68726E,
+    line_number_background: 0xF4F7F5,
+    comment: 0x68726E,
+    keyword: 0x267561,
+    string: 0x1A7F5A,
+    number: 0x087EA4,
+    function: 0x7C3AED,
+    operator: 0x444A48,
+    punctuation: 0x444A48,
+    tag: 0x267561,
+    attribute: 0x7C3AED,
+    variable: 0x444A48,
+    inserted: 0x1A7F37,
+    deleted: 0xCF222E,
+    type_name: 0x267561,
+    macro_name: 0x267561,
+};
+
+pub(super) const ALINE_DARK: CodePalette = CodePalette {
+    background: 0x2D3232,
+    color: 0xD6D9D7,
+    border: 0x3A4140,
+    line_number_color: 0xA4ABA8,
+    line_number_background: 0x2D3232,
+    comment: 0xA4ABA8,
+    keyword: 0x8BD4BD,
+    string: 0x86D9AC,
+    number: 0x79C9E8,
+    function: 0xB694FF,
+    operator: 0xD6D9D7,
+    punctuation: 0xD6D9D7,
+    tag: 0x8BD4BD,
+    attribute: 0xB694FF,
+    variable: 0xD6D9D7,
+    inserted: 0x6BC98D,
+    deleted: 0xFF8585,
+    type_name: 0x8BD4BD,
+    macro_name: 0x8BD4BD,
+};
+
+pub(super) const ALINE_SEPIA: CodePalette = CodePalette {
+    background: 0xF2EDDF,
+    color: 0x565045,
+    border: 0xE5DECE,
+    line_number_color: 0x726958,
+    line_number_background: 0xF2EDDF,
+    comment: 0x726958,
+    keyword: 0x466D53,
+    string: 0x1A7F5A,
+    number: 0x087EA4,
+    function: 0x7C3AED,
+    operator: 0x565045,
+    punctuation: 0x565045,
+    tag: 0x466D53,
+    attribute: 0x7C3AED,
+    variable: 0x565045,
+    inserted: 0x1A7F37,
+    deleted: 0xCF222E,
+    type_name: 0x466D53,
+    macro_name: 0x466D53,
+};
+
 pub(super) const GITHUB_LIGHT: CodePalette = CodePalette {
     background: 0xF6F8FA,
     color: 0x1F2328,

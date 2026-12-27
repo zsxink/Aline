@@ -20,7 +20,7 @@ pub const WORKSPACE_PREFERENCES_VERSION: u32 = 1;
 pub const WORKSPACE_PREFERENCES_MAX_BYTES: usize = 64 * 1024;
 
 /// 侧栏默认宽度取原型 250px，仅作为测量起点；范围与最小宽度仍待 V-09 冻结。
-const DEFAULT_SIDEBAR_WIDTH: f32 = 250.0;
+const DEFAULT_SIDEBAR_WIDTH: f32 = 230.0;
 
 /// 侧栏当前显示文件树还是当前文档大纲。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -644,7 +644,7 @@ mod tests {
         assert_eq!(preferences.last_root(), None);
         assert_eq!(
             preferences.sidebar(),
-            sidebar(true, 250.0, SidebarView::Files)
+            sidebar(true, 230.0, SidebarView::Files)
         );
         assert!(preferences.issues().is_empty());
     }
@@ -692,7 +692,7 @@ mod tests {
     fn missing_fields_fall_back_without_issues() {
         let parsed = WorkspacePreferences::parse("version = 1\n");
         assert_eq!(parsed.last_root(), None);
-        assert_eq!(parsed.sidebar(), sidebar(true, 250.0, SidebarView::Files));
+        assert_eq!(parsed.sidebar(), sidebar(true, 230.0, SidebarView::Files));
         assert!(parsed.issues().is_empty());
 
         let parsed = WorkspacePreferences::parse("sidebar_width = 300.0\n");
@@ -714,7 +714,7 @@ sidebar_view = "grid"
 "#,
         );
         assert_eq!(parsed.last_root(), Some(Path::new("/tmp/kept")));
-        assert_eq!(parsed.sidebar(), sidebar(true, 250.0, SidebarView::Files));
+        assert_eq!(parsed.sidebar(), sidebar(true, 230.0, SidebarView::Files));
         let fields: Vec<_> = parsed.issues().iter().map(|issue| issue.field()).collect();
         assert_eq!(
             fields,
@@ -738,7 +738,7 @@ sidebar_view = "grid"
             "version = 99\nlast_root = \"/tmp/ignored\"\nsidebar_width = 400.0\n",
         );
         assert_eq!(parsed.last_root(), None);
-        assert_eq!(parsed.sidebar(), sidebar(true, 250.0, SidebarView::Files));
+        assert_eq!(parsed.sidebar(), sidebar(true, 230.0, SidebarView::Files));
         assert_eq!(parsed.issues().len(), 1);
         assert_eq!(
             parsed.issues()[0].reason(),
@@ -750,7 +750,7 @@ sidebar_view = "grid"
     fn corrupt_toml_falls_back_to_defaults() {
         let parsed = WorkspacePreferences::parse("version = [not toml");
         assert_eq!(parsed.last_root(), None);
-        assert_eq!(parsed.sidebar(), sidebar(true, 250.0, SidebarView::Files));
+        assert_eq!(parsed.sidebar(), sidebar(true, 230.0, SidebarView::Files));
         assert_eq!(parsed.issues().len(), 1);
         assert_eq!(
             parsed.issues()[0].reason(),
@@ -776,7 +776,7 @@ sidebar_view = "grid"
             "sidebar_width = \"250\"\n",
         ] {
             let parsed = WorkspacePreferences::parse(source);
-            assert_eq!(parsed.sidebar().width(), 250.0, "{source}");
+            assert_eq!(parsed.sidebar().width(), 230.0, "{source}");
             assert_eq!(parsed.issues().len(), 1, "{source}");
             assert_eq!(
                 parsed.issues()[0].field(),

@@ -1,0 +1,79 @@
+{
+  "modes": {
+    "light": {
+      "codeBlock": {
+        "background": "#F4F7F5",
+        "color": "#444A48",
+        "border": "#E2E8E4",
+        "lineNumberColor": "#68726E",
+        "lineNumberBackground": "#F4F7F5"
+      },
+      "syntax": {
+        "comment": "#68726E",
+        "keyword": "#267561",
+        "string": "#1A7F5A",
+        "number": "#087EA4",
+        "function": "#7C3AED",
+        "operator": "#444A48",
+        "punctuation": "#444A48",
+        "tag": "#267561",
+        "attribute": "#7C3AED",
+        "variable": "#444A48",
+        "inserted": "#1A7F37",
+        "deleted": "#CF222E",
+        "type": "#267561",
+        "macro": "#267561"
+      }
+    },
+    "dark": {
+      "codeBlock": {
+        "background": "#2D3232",
+        "color": "#D6D9D7",
+        "border": "#3A4140",
+        "lineNumberColor": "#A4ABA8",
+        "lineNumberBackground": "#2D3232"
+      },
+      "syntax": {
+        "comment": "#A4ABA8",
+        "keyword": "#8BD4BD",
+        "string": "#86D9AC",
+        "number": "#79C9E8",
+        "function": "#B694FF",
+        "operator": "#D6D9D7",
+        "punctuation": "#D6D9D7",
+        "tag": "#8BD4BD",
+        "attribute": "#B694FF",
+        "variable": "#D6D9D7",
+        "inserted": "#6BC98D",
+        "deleted": "#FF8585",
+        "type": "#8BD4BD",
+        "macro": "#8BD4BD"
+      }
+    },
+    "sepia": {
+      "codeBlock": {
+        "background": "#F2EDDF",
+        "color": "#565045",
+        "border": "#E5DECE",
+        "lineNumberColor": "#726958",
+        "lineNumberBackground": "#F2EDDF"
+      },
+      "syntax": {
+        "comment": "#726958",
+        "keyword": "#466D53",
+        "string": "#1A7F5A",
+        "number": "#087EA4",
+        "function": "#7C3AED",
+        "operator": "#565045",
+        "punctuation": "#565045",
+        "tag": "#466D53",
+        "attribute": "#7C3AED",
+        "variable": "#565045",
+        "inserted": "#1A7F37",
+        "deleted": "#CF222E",
+        "type": "#466D53",
+        "macro": "#466D53"
+      }
+    }
+  }
+}

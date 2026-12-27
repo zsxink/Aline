@@ -7,7 +7,7 @@
 - 关闭高亮后代码表面、文字与行号回到当前内容主题普通代码样式，行号与换行
   保留；独立代码主题/模式保留暂停，重新启用按原配置恢复。
 - 固定/跟随矩阵：两维跟随则随应用外观变化，任一维固定则固定维不被应用
-  外观覆盖；逐次读取应用 stderr 的 `m4-app-appearance` 记录核对 12 种组合。
+  外观覆盖；逐次读取应用 stderr 的 `m4-app-appearance` 记录核对 15 种组合。
 - 表格增强开启时行下边界与表头列右边界出现可聚焦的“+”插入按钮；关闭后
   按钮消失。按钮复用 M3 表格核心命令，插入结果与 `plan_table_command`
   的期望文本逐字节一致。
@@ -48,6 +48,15 @@ CONTENT_BOTTOM = 630.0
 # 调色板常量来自 crates/aline-ui/src/native_window/code_palette.rs（原型
 # docs/prototype/legacy/themes/*/highlight.json）；这里是独立抄录的期望值。
 PALETTES = {
+    ("Aline", "Light"): {"background": (0xF4, 0xF7, 0xF5),
+                         "line_number": (0x68, 0x72, 0x6E),
+                         "keyword": (0x26, 0x75, 0x61)},
+    ("Aline", "Dark"): {"background": (0x2D, 0x32, 0x32),
+                        "line_number": (0xA4, 0xAB, 0xA8),
+                        "keyword": (0x8B, 0xD4, 0xBD)},
+    ("Aline", "Sepia"): {"background": (0xF2, 0xED, 0xDF),
+                         "line_number": (0x72, 0x69, 0x58),
+                         "keyword": (0x46, 0x6D, 0x53)},
     ("GitHub", "Light"): {"background": (0xF6, 0xF8, 0xFA),
                           "line_number": (0x59, 0x63, 0x6E),
                           "keyword": (0xCF, 0x22, 0x2E)},
@@ -86,15 +95,15 @@ PALETTES = {
                           "keyword": (0x33, 0x70, 0xFF)},
 }
 
-# 应用外观推进顺序（四家族 × 亮/暗/护眼），与 cycle_appearance 一致。
+# 应用外观推进顺序（五家族 × 亮/暗/护眼），与 cycle_appearance 一致。
 APPEARANCES = [
     (family, mode)
-    for family in ("GitHub", "Notion", "Vue", "Feishu")
+    for family in ("Aline", "GitHub", "Notion", "Vue", "Feishu")
     for mode in ("Light", "Dark", "Sepia")
 ]
 
-CONTENT_SURFACE = (0xF6, 0xF8, 0xFA)  # tokens::CODE_SURFACE（关闭高亮时）
-TABLE_BORDER = (0xD1, 0xD9, 0xE0)     # tokens::BORDER
+CONTENT_SURFACE = (0xF4, 0xF7, 0xF5)  # Aline 浅色正文的普通代码表面
+TABLE_BORDER = (0xE2, 0xE8, 0xE4)     # Aline 浅色表格边框
 BACKGROUND_TOLERANCE = 6
 TEXT_TOLERANCE = 40  # 字形核心会被显示层色彩管理轻微偏移
 
@@ -244,12 +253,16 @@ class App:
     """真实 aline 进程与日志；stderr 供逐次读取 debug 记录。"""
 
     def __init__(self, evidence):
-        self.directory = Path(tempfile.mkdtemp(prefix="aline-highlight-run-"))
+        self.directory = Path(tempfile.mkdtemp(prefix="aline-code-", dir="/tmp"))
         stdout_path = self.directory / "app.stdout"
         stderr_path = self.directory / "app.stderr"
         self._stdout = open(stdout_path, "wb")
         self._stderr = open(stderr_path, "wb")
-        env = dict(os.environ)
+        config = self.directory / "Library/Application Support/Aline"
+        config.mkdir(parents=True)
+        (config / "settings.toml").write_text('[general]\nlanguage = "zh-CN"\n[appearance]\nmode = "light"\n')
+        (config / "workspace-preferences.toml").write_text('version = 1\nsidebar_visible = false\n')
+        env = dict(os.environ, HOME=str(self.directory))
         env["ALINE_M2_EVIDENCE_DIR"] = str(evidence)
         env["ALINE_M1_READONLY_EVIDENCE_DIR"] = str(evidence)
         self.process = subprocess.Popen(
@@ -528,30 +541,35 @@ def open_fixture(driver, document, note):
 def run_code_phase(driver, evidence, report, app):
     scale, _ = window_scale(driver, capture(driver, "打开代码夹具"))
 
-    # 1) 默认：两维跟随，应用 GitHub/Light。
+    # 1) 默认：两维跟随，应用 Aline/Light。
     shot = latest_shot(driver)
-    base = code_report(shot, scale, PALETTES[("GitHub", "Light")])
+    base = code_report(shot, scale, PALETTES[("Aline", "Light")])
     write_json(evidence / "report-follow-light.json", base)
-    report.check("跟随/GitHub 亮：两个代码块表面存在",
+    report.check("跟随/Aline 亮：两个代码块表面存在",
                  len(base["rects"]) == 2, base["rects"])
-    report.check("跟随/GitHub 亮：rust 5 行、未知语言 1 行（换行保留）",
+    report.check("跟随/Aline 亮：rust 5 行、未知语言 1 行（换行保留）",
                  base["lines"] == EXPECTED_INK_LINES, base["lines"])
-    report.check("跟随/GitHub 亮：行号色与关键字色出现",
+    report.check("跟随/Aline 亮：行号色与关键字色出现",
                  min(base["gutter"], default=0) > 0
                  and next(iter(base["keyword"]), 0) > 20, base)
-    report.check("跟随/GitHub 亮：未知语言块无语法色（普通代码回退）",
+    report.check("跟随/Aline 亮：未知语言块无语法色（普通代码回退）",
                  bool(base["keyword"]) and base["keyword"][-1] == 0,
                  base["keyword"])
 
     # 2) 固定 Vue/Dark。
-    for step in range(3):
-        hotkey(driver, "cmd-alt-y", f"代码主题推进 {step + 1}/3（→Vue）")
+    for step in range(4):
+        hotkey(driver, "cmd-alt-y", f"代码主题推进 {step + 1}/4（→Vue）")
     for step in range(2):
         hotkey(driver, "cmd-alt-u", f"代码模式推进 {step + 1}/2（→暗）")
     shot = capture(driver, "固定 Vue/Dark")
     vue = code_report(shot, scale, PALETTES[("Vue", "Dark")])
     write_json(evidence / "report-fixed-vue-dark.json", vue)
-    light_keyword = count_color(shot, PALETTES[("GitHub", "Light")]["keyword"], scale)
+    # 界面强调色与亮色关键字相同，只检查实际代码区域。
+    image = shot_image(shot)
+    light_keyword = sum(
+        color_pixels(image, PALETTES[("Aline", "Light")]["keyword"], top, bottom,
+                     left, right, tolerance=TEXT_TOLERANCE)[0]
+        for top, bottom, left, right in vue["rects"])
     report.check("固定 Vue/Dark：两个代码块表面存在",
                  len(vue["rects"]) == 2, vue["rects"])
     report.check("固定 Vue/Dark：行号与换行保留（5/1 行）",
@@ -559,7 +577,7 @@ def run_code_phase(driver, evidence, report, app):
     report.check("固定 Vue/Dark：行号色与语法色出现",
                  min(vue["gutter"], default=0) > 0
                  and next(iter(vue["keyword"]), 0) > 20, vue)
-    report.check("固定 Vue/Dark：GitHub 亮关键字色消失", light_keyword == 0,
+    report.check("固定 Vue/Dark：Aline 亮关键字色消失", light_keyword == 0,
                  light_keyword)
 
     # 3) 关闭高亮：PL-02 回退内容主题普通代码。
@@ -568,7 +586,7 @@ def run_code_phase(driver, evidence, report, app):
     off_shot = capture(driver, "关闭高亮")
     off = code_report(off_shot, scale, {
         "background": CONTENT_SURFACE,
-        "line_number": PALETTES[("GitHub", "Light")]["line_number"],
+        "line_number": PALETTES[("Aline", "Light")]["line_number"],
         "keyword": PALETTES[("Vue", "Dark")]["keyword"],
     })
     write_json(evidence / "report-highlight-off.json", off)
@@ -598,15 +616,15 @@ def run_code_phase(driver, evidence, report, app):
 
     # 5) 固定/跟随矩阵：固定两维时应用外观变化不改代码底色。
     seen = len(app.stderr_lines())
-    for step in range(12):
-        hotkey(driver, "cmd-alt-a", f"固定两维下推进应用外观 {step + 1}/12")
+    for step in range(15):
+        hotkey(driver, "cmd-alt-a", f"固定两维下推进应用外观 {step + 1}/15")
     parsed = [item for item in map(parse_appearance, app.stderr_lines()[seen:])
               if item]
     fixed_bg = sorted(f"{item['palette_bg']:06X}" for item in parsed)
     visited = {(item["theme"], item["mode"]) for item in parsed}
-    report.check("固定两维：12 次应用外观变化都记到日志", len(parsed) == 12,
+    report.check("固定两维：15 次应用外观变化都记到日志", len(parsed) == 15,
                  len(parsed))
-    report.check("固定两维：12 种应用组合全部覆盖",
+    report.check("固定两维：15 种应用组合全部覆盖",
                  visited == set(APPEARANCES), sorted(visited))
     report.check("固定两维：代码底色恒为 Vue/Dark（18181C）",
                  set(fixed_bg) == {"18181C"}, fixed_bg)
@@ -622,8 +640,8 @@ def run_code_phase(driver, evidence, report, app):
     hotkey(driver, "cmd-alt-u", "代码模式回退一步（暗→护眼）")
     hotkey(driver, "cmd-alt-u", "代码模式回到随应用（护眼→随应用）")
     seen = len(app.stderr_lines())
-    for step in range(12):
-        hotkey(driver, "cmd-alt-a", f"两维跟随时推进应用外观 {step + 1}/12")
+    for step in range(15):
+        hotkey(driver, "cmd-alt-a", f"两维跟随时推进应用外观 {step + 1}/15")
     parsed = [item for item in map(parse_appearance, app.stderr_lines()[seen:])
               if item]
     mismatched = []
@@ -631,13 +649,13 @@ def run_code_phase(driver, evidence, report, app):
         expected = PALETTES.get((item["theme"], item["mode"]))
         if expected is None or rgb_of_packed(item["palette_bg"]) != expected["background"]:
             mismatched.append(item)
-    report.check("两维跟随：12 次应用外观都记到日志", len(parsed) == 12, len(parsed))
+    report.check("两维跟随：15 次应用外观都记到日志", len(parsed) == 15, len(parsed))
     report.check("两维跟随：代码底色逐项跟随应用家族/模式", not mismatched, mismatched)
 
-    # 跟随时推进到可判定的深色状态（应用外观当前回到 GitHub/Light，
-    # 再推进 7 次到 Vue/Dark）。
-    for step in range(7):
-        hotkey(driver, "cmd-alt-a", f"跟随时推进到 Vue/Dark {step + 1}/7")
+    # 跟随时推进到可判定的深色状态（应用外观当前回到 Aline/Light，
+    # 再推进 10 次到 Vue/Dark）。
+    for step in range(10):
+        hotkey(driver, "cmd-alt-a", f"跟随时推进到 Vue/Dark {step + 1}/10")
     shot = capture(driver, "两维跟随时应用外观 Vue/Dark")
     follow = code_report(shot, scale, PALETTES[("Vue", "Dark")])
     write_json(evidence / "report-follow-vue-dark.json", follow)
@@ -646,6 +664,7 @@ def run_code_phase(driver, evidence, report, app):
                  and next(iter(follow["keyword"]), 0) > 20, follow)
 
     # 混合：固定家族 + 跟随模式（应用当前 Vue/Dark，家族设为 GitHub）。
+    hotkey(driver, "cmd-alt-y", "固定代码主题到 Aline")
     hotkey(driver, "cmd-alt-y", "固定代码主题到 GitHub")
     seen = len(app.stderr_lines())
     for step in range(3):
@@ -684,6 +703,7 @@ def run_code_phase(driver, evidence, report, app):
         expected_bg is not None
         and len(surface_rects(shot_image(shot), expected_bg, scale)) == 2,
         {"palette_bg": f"{parsed[-1]['palette_bg']:06X}" if parsed else None})
+    hotkey(driver, "cmd-alt-a", "恢复 Aline 浅色以验证表格")
     return scale
 
 

@@ -32,7 +32,8 @@ macro_rules! documents {
     };
 }
 
-pub(super) const FAMILIES: [ThemeFamily; 4] = [
+pub(super) const FAMILIES: [ThemeFamily; 5] = [
+    ThemeFamily::Aline,
     ThemeFamily::GitHub,
     ThemeFamily::Notion,
     ThemeFamily::Vue,
@@ -41,6 +42,7 @@ pub(super) const FAMILIES: [ThemeFamily; 4] = [
 
 fn documents(family: ThemeFamily) -> ThemeDocuments<'static> {
     match family {
+        ThemeFamily::Aline => documents!("aline"),
         ThemeFamily::GitHub => documents!("github"),
         ThemeFamily::Notion => documents!("notion"),
         ThemeFamily::Vue => documents!("vue"),
@@ -64,7 +66,7 @@ pub(super) fn copy_files(family: ThemeFamily) -> Option<[(&'static str, &'static
 
 pub(super) struct ThemeLibrary {
     root: ThemeRoot,
-    families: [[Rc<ThemeStyles>; 3]; 4],
+    families: [[Rc<ThemeStyles>; 3]; FAMILIES.len()],
 }
 
 impl ThemeLibrary {
@@ -101,10 +103,11 @@ impl ThemeLibrary {
             return Rc::new(package.resolve(&self.root, mode));
         }
         let family_index = match family {
-            ThemeFamily::GitHub => 0,
-            ThemeFamily::Notion => 1,
-            ThemeFamily::Vue => 2,
-            ThemeFamily::Feishu => 3,
+            ThemeFamily::Aline => 0,
+            ThemeFamily::GitHub => 1,
+            ThemeFamily::Notion => 2,
+            ThemeFamily::Vue => 3,
+            ThemeFamily::Feishu => 4,
         };
         let mode_index = match mode {
             ThemeMode::Light => 0,
@@ -133,6 +136,9 @@ macro_rules! preview_png {
 /// 随应用分发的主题预览图，由真实应用窗口截取。
 pub(super) fn preview(family: ThemeFamily, mode: ThemeMode) -> Option<&'static [u8]> {
     match (family, mode) {
+        (ThemeFamily::Aline, ThemeMode::Light) => preview_png!("aline", "light"),
+        (ThemeFamily::Aline, ThemeMode::Dark) => preview_png!("aline", "dark"),
+        (ThemeFamily::Aline, ThemeMode::Sepia) => preview_png!("aline", "sepia"),
         (ThemeFamily::GitHub, ThemeMode::Light) => preview_png!("github", "light"),
         (ThemeFamily::GitHub, ThemeMode::Dark) => preview_png!("github", "dark"),
         (ThemeFamily::GitHub, ThemeMode::Sepia) => preview_png!("github", "sepia"),
@@ -163,7 +169,11 @@ mod tests {
                 let styles = library.styles(family, mode, None);
                 assert_eq!(
                     styles.markdown().number(&["typography", "bodySize"]),
-                    Some(16.0)
+                    Some(if family == ThemeFamily::Aline {
+                        15.5
+                    } else {
+                        16.0
+                    })
                 );
                 assert_eq!(
                     styles
@@ -171,10 +181,19 @@ mod tests {
                         .number(&["window", "backgroundOpacity"]),
                     Some(1.0)
                 );
-                assert!(backgrounds.insert(styles.markdown().color(&["colors", "background"])));
+                let canvas = styles.markdown().color(&["colors", "background"]);
+                let color = |key| styles.application().color(&["colors", key]);
+                assert_eq!(color("surface"), canvas);
+                assert_eq!(color("tabBar"), canvas);
+                assert_eq!(color("statusBar"), canvas);
+                assert_eq!(color("toolbar"), color("sidebar"));
+                assert_eq!(color("window"), color("sidebar"));
+                assert_ne!(color("window"), canvas);
+                assert_ne!(color("selection"), color("hover"));
+                assert!(backgrounds.insert((color("window"), canvas)));
             }
         }
-        assert_eq!(backgrounds.len(), 12);
+        assert_eq!(backgrounds.len(), 15);
         Ok(())
     }
 
@@ -209,7 +228,7 @@ mod tests {
 
     /// 2026-12-03 用户裁决：把当前随应用视觉默认值作为暂定基线冻结。
     ///
-    /// 覆盖默认家族 GitHub（受保护根与最终回退）的三模式关键叶值。浅色六色
+    /// 覆盖GitHub 继承根的三模式关键叶值。浅色六色
     /// 另有 PRD 已确认测试；本测试把 dark/sepia 与排版数值一并锁入暂定基线。
     /// 这些值未经 V-09 视觉金样，改动必须同步更新本测试、任务记录与验证计划。
     #[test]
@@ -242,16 +261,16 @@ mod tests {
 
         // 界面表面色，顺序为白天 / 夜间 / 护眼。
         let application_colors: [(&str, [u32; 3]); 12] = [
-            ("window", [0xFF_FF_FF, 0x0D_11_17, 0xF7_F1_E3]),
+            ("window", [0xF2F4F7, 0x080D13, 0xEFE8D9]),
             ("surface", [0xFF_FF_FF, 0x0D_11_17, 0xF7_F1_E3]),
-            ("toolbar", [0xFF_FF_FF, 0x16_1B_22, 0xEE_E8_DA]),
-            ("statusBar", [0xFF_FF_FF, 0x16_1B_22, 0xEE_E8_DA]),
+            ("toolbar", [0xF2F4F7, 0x080D13, 0xEFE8D9]),
+            ("statusBar", [0xFFFFFF, 0x0D1117, 0xF7F1E3]),
             ("text", [0x1F_23_28, 0xF0_F6_FC, 0x30_2F_2B]),
             ("muted", [0x59_63_6E, 0x91_98_A1, 0x6B_66_5B]),
             ("accent", [0x09_69_DA, 0x79_C0_FF, 0x956D32]),
             ("border", [0xD1_D9_E0, 0x3D_44_4D, 0xDE_D7_C8]),
-            ("selection", [0xF6_F8_FA, 0x16_1B_22, 0xEE_E8_DA]),
-            ("hover", [0xF6_F8_FA, 0x16_1B_22, 0xEE_E8_DA]),
+            ("selection", [0xCFDFF3, 0x192836, 0xE2D6C0]),
+            ("hover", [0xE3E5E9, 0x181D23, 0xE2DBCD]),
             ("focus", [0x09_69_DA, 0x79_C0_FF, 0x956D32]),
             ("danger", [0xCF_22_2E, 0xFF_7B_72, 0xCF_22_2E]),
         ];
@@ -371,21 +390,45 @@ mod tests {
         Ok(())
     }
 
-    /// 2026-12-03 用户裁决：四家族三模式的表面色作为暂定基线冻结。
+    /// 原生布局更新后，五家族三模式的画布和窗口底色分别校验。
     ///
     /// 只锁背景、正文、强调色与窗口底色；其余叶值由继承与互异测试覆盖。
     #[test]
     fn bundled_family_surfaces_match_tentative_baseline() -> Result<(), ThemeError> {
         let library = ThemeLibrary::load()?;
         // 家族、模式、内容背景、内容正文、界面强调、窗口底色。
-        let cases: [(ThemeFamily, ThemeMode, u32, u32, u32, u32); 12] = [
+        let cases: [(ThemeFamily, ThemeMode, u32, u32, u32, u32); 15] = [
+            (
+                ThemeFamily::Aline,
+                ThemeMode::Light,
+                0xFFFFFF,
+                0x444A48,
+                0x267561,
+                0xF1F2F1,
+            ),
+            (
+                ThemeFamily::Aline,
+                ThemeMode::Dark,
+                0x252829,
+                0xD6D9D7,
+                0x8BD4BD,
+                0x1C1E1F,
+            ),
+            (
+                ThemeFamily::Aline,
+                ThemeMode::Sepia,
+                0xFAF5E9,
+                0x565045,
+                0x466D53,
+                0xEEE7D9,
+            ),
             (
                 ThemeFamily::GitHub,
                 ThemeMode::Light,
                 0xFF_FF_FF,
                 0x1F_23_28,
                 0x09_69_DA,
-                0xFF_FF_FF,
+                0xF2F4F7,
             ),
             (
                 ThemeFamily::GitHub,
@@ -393,7 +436,7 @@ mod tests {
                 0x0D_11_17,
                 0xF0_F6_FC,
                 0x79_C0_FF,
-                0x0D_11_17,
+                0x080D13,
             ),
             (
                 ThemeFamily::GitHub,
@@ -401,7 +444,7 @@ mod tests {
                 0xF7_F1_E3,
                 0x30_2F_2B,
                 0x956D32,
-                0xF7_F1_E3,
+                0xEFE8D9,
             ),
             (
                 ThemeFamily::Notion,
@@ -409,7 +452,7 @@ mod tests {
                 0xFD_FC_FA,
                 0x20_21_24,
                 0x2E_67_D1,
-                0xFD_FC_FA,
+                0xF2F1EE,
             ),
             (
                 ThemeFamily::Notion,
@@ -417,7 +460,7 @@ mod tests {
                 0x20_20_1E,
                 0xE9_E9_E7,
                 0x8A_B4_F8,
-                0x20_20_1E,
+                0x191917,
             ),
             (
                 ThemeFamily::Notion,
@@ -425,7 +468,7 @@ mod tests {
                 0xFA_F4_E7,
                 0x31_2D_25,
                 0x86_56_23,
-                0xFA_F4_E7,
+                0xF1EADB,
             ),
             (
                 ThemeFamily::Vue,
@@ -433,7 +476,7 @@ mod tests {
                 0xFB_FD_FC,
                 0x243B32,
                 0x16_76_54,
-                0xFB_FD_FC,
+                0xEEF3F0,
             ),
             (
                 ThemeFamily::Vue,
@@ -441,7 +484,7 @@ mod tests {
                 0x12_1F_1A,
                 0xD7_EC_E0,
                 0x72_D5_A3,
-                0x12_1F_1A,
+                0x0E1814,
             ),
             (
                 ThemeFamily::Vue,
@@ -449,7 +492,7 @@ mod tests {
                 0xF4_F2_E3,
                 0x27_37_2E,
                 0x32_66_48,
-                0xF4_F2_E3,
+                0xEBEADA,
             ),
             (
                 ThemeFamily::Feishu,
@@ -457,7 +500,7 @@ mod tests {
                 0xFB_FC_FF,
                 0x1F_26_33,
                 0x24_5B_DB,
-                0xFB_FC_FF,
+                0xEFF2F8,
             ),
             (
                 ThemeFamily::Feishu,
@@ -465,7 +508,7 @@ mod tests {
                 0x14_1A_27,
                 0xE4_EA_F7,
                 0x91_AE_FF,
-                0x14_1A_27,
+                0x0E1420,
             ),
             (
                 ThemeFamily::Feishu,
@@ -473,7 +516,7 @@ mod tests {
                 0xF6_F0_E6,
                 0x30_2F_33,
                 0x61_50_8C,
-                0xF6_F0_E6,
+                0xECE7DE,
             ),
         ];
         for (family, mode, background, body, accent, window) in cases {
@@ -523,6 +566,6 @@ mod tests {
                 assert!(seen.insert(bytes));
             }
         }
-        assert_eq!(seen.len(), 12);
+        assert_eq!(seen.len(), 15);
     }
 }

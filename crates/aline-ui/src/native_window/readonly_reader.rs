@@ -431,15 +431,6 @@ pub(super) fn heading_metrics(level: u8) -> (f32, f32) {
     }
 }
 
-/// 原型 light.css 在标题文本与分隔线间留白，主题的段后距在分隔线下方。
-fn heading_rule_padding(level: Option<u8>) -> Option<f32> {
-    match level {
-        Some(1) => Some(12.0),
-        Some(2) => Some(9.0),
-        _ => None,
-    }
-}
-
 /// 仅紧凑显示块间普通换行。引用定义、额外空行、文档首尾和输入占位仍保留完整行高。
 fn is_block_separator(parsed: &Parsed, row: &ContentRow) -> bool {
     let snapshot = parsed.snapshot();
@@ -2528,26 +2519,18 @@ impl ReaderSurface {
                 .into_any_element(),
         };
         let last_row = row + 1 == self.index.row_count(EditorMode::Visual);
-        let left_padding = metrics.padding_x
-            + if quote {
-                self.theme
-                    .content_number(&["spacing", "quotePadding"], QUOTE_PADDING)
-            } else {
-                0.0
-            }
-            + LIST_INDENT * f32::from(list_depth);
+        // 外层留白不参与引用背景和竖线绘制，引用与正文共用同一列边界。
+        let left_padding = if quote {
+            self.theme
+                .content_number(&["spacing", "quotePadding"], QUOTE_PADDING)
+        } else {
+            0.
+        } + LIST_INDENT * f32::from(list_depth);
         let content = div()
             .relative()
             .w_full()
-            .max_w(px(metrics.column_width))
-            .pr(px(metrics.padding_x))
+            .max_w(px(metrics.text_width))
             .pl(px(left_padding))
-            .pt(px(if row == 0 { metrics.padding_top } else { top }))
-            .pb(px(if last_row {
-                metrics.padding_bottom
-            } else {
-                bottom
-            }))
             .min_h(px(line_height))
             .font(text_appearance.font)
             .text_align(text_appearance.alignment)
@@ -2593,16 +2576,6 @@ impl ReaderSurface {
                 )
             })
             .child(block)
-            .when_some(heading_rule_padding(heading), |content, padding| {
-                // 用内层满宽子元素跟随正文边界，避免穿过左右留白或覆盖引用的边框色。
-                content.child(
-                    div()
-                        .w_full()
-                        .pt(px(padding))
-                        .border_b_1()
-                        .border_color(rgb(self.theme.content(&["rule", "color"], tokens::BORDER))),
-                )
-            })
             .when_some(
                 preview.as_ref().and_then(|_| assets.witness(row)),
                 |content, witness| witness.observe(content),
@@ -2611,7 +2584,17 @@ impl ReaderSurface {
         let element_id =
             SharedString::from(format!("reader-row-{}-{source_start}", self.generation));
         let click_prepared = geometry.as_ref().map(|(_, prepared)| prepared.clone());
-        let outer = div().w_full().flex().justify_center().child(content);
+        let outer = div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .pt(px(if row == 0 { metrics.padding_top } else { top }))
+            .pb(px(if last_row {
+                metrics.padding_bottom
+            } else {
+                bottom
+            }))
+            .child(content);
         let geometry =
             geometry.map(|(projection, prepared)| RowGeometry::Reading(projection, prepared));
         let outer = self.measured_row(outer, row, token, geometry, text_bounds, document_id);
@@ -3004,7 +2987,7 @@ impl ReaderSurface {
                             },
                             move |rail, (), window, _| {
                                 // 列表宽度变化时 gpui list 会把所有行重建为无高度提示的
-                                // 未测量行，而布局键可能不变（例如内容列已达 880 上限）。
+                                // 未测量行，而布局键可能不变（例如内容列已达宽度上限）。
                                 // 这里按实际视口宽度补一次统一高度；绘制阶段排在同帧列表
                                 // 之后，本轮滚动条与后续翻页直接使用恢复后的总高度。
                                 hints.apply(&rail_list, height_hint);
@@ -3023,10 +3006,13 @@ impl ReaderSurface {
                                         .clamp(0.0, 1.0);
                                 let top = (height - thumb_height) * fraction;
                                 let thumb = Bounds::new(
-                                    point(rail.left() + px(3.0), rail.top() + px(top)),
-                                    size(px(6.0), px(thumb_height)),
+                                    point(rail.left() + px(4.0), rail.top() + px(top)),
+                                    size(px(4.0), px(thumb_height)),
                                 );
-                                window.paint_quad(fill(thumb, rgb(thumb_color)));
+                                window.paint_quad(
+                                    fill(thumb, rgba((thumb_color << 8) | 0x68))
+                                        .corner_radii(px(2.)),
+                                );
                             },
                         )
                         .size_full(),
@@ -4015,14 +4001,6 @@ mod tests {
         assert_eq!(heading_metrics(2), (24.0, 32.4));
         assert_eq!(heading_metrics(6), (14.0, 18.9));
         assert!(heading_metrics(2).0 > heading_metrics(3).0);
-    }
-
-    #[test]
-    fn heading_rules_follow_inner_padding_from_the_prototype() {
-        assert_eq!(heading_rule_padding(Some(1)), Some(12.0));
-        assert_eq!(heading_rule_padding(Some(2)), Some(9.0));
-        assert_eq!(heading_rule_padding(Some(3)), None);
-        assert_eq!(heading_rule_padding(None), None);
     }
 
     #[test]

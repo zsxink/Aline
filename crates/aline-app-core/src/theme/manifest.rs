@@ -102,7 +102,11 @@ impl ThemeManifest {
     }
 }
 
-pub(super) fn parse(bytes: &[u8], origin: ThemeOrigin) -> Result<ThemeManifest, ThemeError> {
+pub(super) fn parse(
+    bytes: &[u8],
+    origin: ThemeOrigin,
+    existing: bool,
+) -> Result<ThemeManifest, ThemeError> {
     let manifest = json::parse(bytes, FILE)?;
     if required(&manifest, "schemaVersion", "")?.as_u64() != Some(1) {
         return Err(error("/schemaVersion", Kind::UnsupportedSchema));
@@ -131,7 +135,9 @@ pub(super) fn parse(bytes: &[u8], origin: ThemeOrigin) -> Result<ThemeManifest, 
         return Err(error("/id", Kind::UnsupportedValue));
     }
     let matching_origin = match origin {
-        ThemeOrigin::Installed => ThemeFamily::parse(id).is_none(),
+        ThemeOrigin::Installed => {
+            ThemeFamily::parse(id).is_none() || (existing && id == ThemeFamily::Aline.token())
+        }
         ThemeOrigin::Bundled(family) | ThemeOrigin::BuiltinCopy(family) => family.token() == id,
     };
     if !matching_origin {

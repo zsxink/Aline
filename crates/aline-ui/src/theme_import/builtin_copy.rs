@@ -41,7 +41,9 @@ pub(crate) fn ensure_builtin_copy(
     let package = validate_files(
         &files,
         Some(family.token()),
-        ThemeOrigin::BuiltinCopy(family),
+        |documents| {
+            aline_app_core::theme::ThemePackage::parse(documents, ThemeOrigin::BuiltinCopy(family))
+        },
         renderer,
         &|| {
             if cancelled() {

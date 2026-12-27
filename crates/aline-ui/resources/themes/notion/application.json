@@ -2,20 +2,20 @@
   "modes": {
     "light": {
       "colors": {
-        "window": "#FDFCFA",
+        "window": "#F2F1EE",
         "surface": "#FDFCFA",
         "menu": "#FDFCFA",
         "input": "#FDFCFA",
-        "sidebar": "#FDFCFA",
-        "toolbar": "#FDFCFA",
+        "sidebar": "#F2F1EE",
+        "toolbar": "#F2F1EE",
         "tabBar": "#FDFCFA",
         "statusBar": "#FDFCFA",
         "text": "#202124",
         "muted": "#686965",
         "accent": "#2E67D1",
         "border": "#E7E7E5",
-        "selection": "#F1F1EF",
-        "hover": "#F1F1EF",
+        "selection": "#D5DCEA",
+        "hover": "#E3E2E0",
         "focus": "#2E67D1",
         "danger": "#CF222E"
       },
@@ -34,11 +34,11 @@
         },
         "folderOpen": {
           "style": "outline",
-          "color": "#2E67D1"
+          "color": "#686965"
         },
         "markdownFile": {
           "style": "outline",
-          "color": "#2E67D1"
+          "color": "#686965"
         },
         "imageFile": {
           "style": "outline",
@@ -52,20 +52,20 @@
     },
     "dark": {
       "colors": {
-        "window": "#20201E",
+        "window": "#191917",
         "surface": "#20201E",
         "menu": "#20201E",
         "input": "#20201E",
-        "sidebar": "#292927",
-        "toolbar": "#292927",
-        "tabBar": "#292927",
-        "statusBar": "#292927",
+        "sidebar": "#191917",
+        "toolbar": "#191917",
+        "tabBar": "#20201E",
+        "statusBar": "#20201E",
         "text": "#E9E9E7",
         "muted": "#A0A09D",
         "accent": "#8AB4F8",
         "border": "#373735",
-        "selection": "#292927",
-        "hover": "#292927",
+        "selection": "#2A3039",
+        "hover": "#282826",
         "focus": "#8AB4F8",
         "danger": "#FF7B72"
       },
@@ -84,11 +84,11 @@
         },
         "folderOpen": {
           "style": "outline",
-          "color": "#8AB4F8"
+          "color": "#A0A09D"
         },
         "markdownFile": {
           "style": "outline",
-          "color": "#8AB4F8"
+          "color": "#A0A09D"
         },
         "imageFile": {
           "style": "outline",
@@ -102,20 +102,20 @@
     },
     "sepia": {
       "colors": {
-        "window": "#FAF4E7",
+        "window": "#F1EADB",
         "surface": "#FAF4E7",
         "menu": "#FAF4E7",
         "input": "#FAF4E7",
-        "sidebar": "#F0E8D9",
-        "toolbar": "#F0E8D9",
-        "tabBar": "#F0E8D9",
-        "statusBar": "#F0E8D9",
+        "sidebar": "#F1EADB",
+        "toolbar": "#F1EADB",
+        "tabBar": "#FAF4E7",
+        "statusBar": "#FAF4E7",
         "text": "#312D25",
         "muted": "#6D6454",
         "accent": "#865623",
         "border": "#E6D9C1",
-        "selection": "#F0E8D9",
-        "hover": "#F0E8D9",
+        "selection": "#E1D4BF",
+        "hover": "#E4DDCE",
         "focus": "#865623",
         "danger": "#CF222E"
       },
@@ -134,11 +134,11 @@
         },
         "folderOpen": {
           "style": "outline",
-          "color": "#865623"
+          "color": "#6D6454"
         },
         "markdownFile": {
           "style": "outline",
-          "color": "#865623"
+          "color": "#6D6454"
         },
         "imageFile": {
           "style": "outline",

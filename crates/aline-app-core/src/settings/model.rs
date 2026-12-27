@@ -48,6 +48,8 @@ impl LanguagePreference {
 /// 内置内容主题家族。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThemeFamily {
+    /// Aline 默认主题。
+    Aline,
     /// GitHub。
     GitHub,
     /// Notion。
@@ -62,6 +64,7 @@ impl ThemeFamily {
     /// 内部持久化标识。
     pub const fn token(self) -> &'static str {
         match self {
+            Self::Aline => "aline",
             Self::GitHub => "github",
             Self::Notion => "notion",
             Self::Vue => "vue",
@@ -72,6 +75,7 @@ impl ThemeFamily {
     /// 从持久化标识解析；未知标识返回 `None`。
     pub fn parse(token: &str) -> Option<Self> {
         match token {
+            "aline" => Some(Self::Aline),
             "github" => Some(Self::GitHub),
             "notion" => Some(Self::Notion),
             "vue" => Some(Self::Vue),
@@ -617,6 +621,7 @@ impl Settings {
             },
             appearance: EffectiveAppearance {
                 theme: if self.appearance.installed_theme.is_some() {
+                    // 显式选择的磁盘包失效时保留受保护的继承根，避免改写用户选择。
                     ThemeFamily::GitHub
                 } else {
                     self.appearance.theme.unwrap_or(defaults.appearance.theme)
@@ -793,7 +798,7 @@ impl Default for EffectiveSettings {
                 autosave: true,
             },
             appearance: EffectiveAppearance {
-                theme: ThemeFamily::GitHub,
+                theme: ThemeFamily::Aline,
                 mode: AppearanceMode::FollowSystem,
                 body_size: None,
                 line_height: None,

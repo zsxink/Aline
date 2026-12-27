@@ -14,7 +14,7 @@ use aline_plugin::{
 use aline_source::Cancellation;
 use gpui::{
     AnyElement, BackgroundExecutor, Context, Menu, MenuItem, SharedString, SvgRenderer, Task,
-    Window, div, prelude::*, rgb,
+    Window, div, prelude::*,
 };
 
 use super::{NativeDocumentWindow, tokens};
@@ -393,14 +393,7 @@ impl NativeDocumentWindow {
         use super::preferences::{label, settings_button};
         let translator = &self.copy.translator;
         let export = &self.document_export;
-        let section = div()
-            .id("export-preferences")
-            .mt_6()
-            .pt_5()
-            .border_t_1()
-            .border_color(rgb(self.appearance.chrome("border", tokens::BORDER)))
-            .child(div().text_xl().child(label(translator, "export.menu")));
-        section
+        div()
             .child(export_option_group(
                 &self.appearance,
                 "pdf-options",
@@ -442,7 +435,6 @@ impl NativeDocumentWindow {
                         },
                     ))),
             )
-            .child(self.reset_button(aline_app_core::Section::Export, cx))
             .into_any_element()
     }
 

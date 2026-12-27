@@ -43,7 +43,7 @@ fn defaults_follow_frozen_product_values() {
     assert_eq!(effective, EffectiveSettings::default());
     assert_eq!(effective.general.language, LanguagePreference::FollowSystem);
     assert!(effective.general.autosave);
-    assert_eq!(effective.appearance.theme, ThemeFamily::GitHub);
+    assert_eq!(effective.appearance.theme, ThemeFamily::Aline);
     assert_eq!(effective.appearance.mode, AppearanceMode::FollowSystem);
     assert!(effective.editor.body_wrap);
     assert!(effective.editor.source_wrap);
@@ -71,6 +71,37 @@ fn defaults_follow_frozen_product_values() {
         }
     }
     assert_eq!(settings.to_toml_string(), "");
+}
+
+#[test]
+fn explicit_family_survives_default_change_and_reset_restores_aline() {
+    for family in [
+        ThemeFamily::GitHub,
+        ThemeFamily::Notion,
+        ThemeFamily::Vue,
+        ThemeFamily::Feishu,
+        ThemeFamily::Aline,
+    ] {
+        let token = family.token();
+        let source =
+            format!("[appearance]\ntheme = \"{token}\"\n[highlight]\ncode_theme = \"{token}\"\n");
+        let mut settings = Settings::load(&source).settings;
+        assert_eq!(settings.effective().appearance.theme, family);
+        assert_eq!(
+            settings.effective().highlight.code_theme,
+            HighlightThemeChoice::Fixed(family)
+        );
+        assert_eq!(
+            Settings::load(&settings.to_toml_string()).settings,
+            settings
+        );
+        settings.reset_section(Section::Appearance);
+        assert_eq!(settings.effective().appearance.theme, ThemeFamily::Aline);
+        assert_eq!(
+            settings.effective().highlight.code_theme,
+            HighlightThemeChoice::Fixed(family)
+        );
+    }
 }
 
 #[test]

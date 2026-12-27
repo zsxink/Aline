@@ -39,19 +39,22 @@ fn root() -> Result<ThemeRoot, Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn complete_root_and_four_families_resolve_all_modes() -> Result<(), Box<dyn std::error::Error>> {
+fn complete_root_and_five_families_resolve_all_modes() -> Result<(), Box<dyn std::error::Error>> {
     let root = root()?;
     let families = [
+        ThemeFamily::Aline,
         ThemeFamily::GitHub,
         ThemeFamily::Notion,
         ThemeFamily::Vue,
         ThemeFamily::Feishu,
     ];
-    for (family, expected_font) in
-        families
-            .into_iter()
-            .zip(["GitHub Test", "Notion Test", "Vue Test", "Feishu Test"])
-    {
+    for (family, expected_font) in families.into_iter().zip([
+        "Aline Test",
+        "GitHub Test",
+        "Notion Test",
+        "Vue Test",
+        "Feishu Test",
+    ]) {
         let markdown =
             format!(r#"{{"common":{{"typography":{{"bodyFamilies":["{expected_font}"]}}}}}}"#);
         let package = ThemePackage::parse(
@@ -172,6 +175,31 @@ fn common_and_mode_merge_recursively_without_merging_arrays_or_duties()
             accepted
         );
     }
+    Ok(())
+}
+
+#[test]
+fn existing_aline_is_untrusted_and_new_imports_stay_reserved()
+-> Result<(), Box<dyn std::error::Error>> {
+    let aline = manifest("aline", "");
+    let docs = || minimal(aline.as_bytes());
+    let legacy = ThemePackage::parse_existing(docs(), ThemeOrigin::Installed)?;
+    assert_eq!(legacy.manifest().origin(), ThemeOrigin::Installed);
+    assert_eq!(
+        ThemePackage::parse(docs(), ThemeOrigin::Installed)
+            .err()
+            .ok_or("新导入未拒绝")?
+            .kind(),
+        ThemeErrorKind::IdConflict
+    );
+    let github = manifest("github", "");
+    assert_eq!(
+        ThemePackage::parse_existing(minimal(github.as_bytes()), ThemeOrigin::Installed)
+            .err()
+            .ok_or("旧保留身份未拒绝")?
+            .kind(),
+        ThemeErrorKind::IdConflict
+    );
     Ok(())
 }
 

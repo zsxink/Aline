@@ -1069,6 +1069,30 @@ mod tests {
     }
 
     #[test]
+    fn startup_preserves_existing_aline_as_installed() -> Result<(), Box<dyn std::error::Error>> {
+        let system_dir = TestDirectory::create()?;
+        let root = system_dir.0.join("Aline/themes");
+        prepare_install_root(&root).map_err(|error| format!("{error:?}"))?;
+        let existing = root.join("aline");
+        fs::create_dir_all(existing.join("previews"))?;
+        for (path, bytes) in
+            theme_assets::copy_files(aline_app_core::ThemeFamily::Aline).ok_or("缺失资源")?
+        {
+            fs::write(existing.join(path), bytes)?;
+        }
+        let renderer = SvgRenderer::new(Arc::new(()));
+        for intent in [ScanIntent::Startup, ScanIntent::Manual] {
+            let scan = scan_themes(&root, intent, &renderer, &Cancellation::new())
+                .map_err(|error| format!("{error:?}"))?;
+            assert!(!scan.seeded.contains("aline"));
+            assert!(
+                matches!(scan.entries.get("aline"), Some(ThemeDirectoryStatus::Available(package)) if package.manifest().origin() == ThemeOrigin::Installed)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn startup_seeds_only_missing_builtin_copies_and_requires_reselection()
     -> Result<(), Box<dyn std::error::Error>> {
         let system_dir = TestDirectory::create()?;
@@ -1087,7 +1111,9 @@ mod tests {
         let first = scan(ScanIntent::Startup)?;
         assert_eq!(
             first.seeded,
-            ["github", "notion", "feishu"].map(str::to_owned).into()
+            ["aline", "github", "notion", "feishu"]
+                .map(str::to_owned)
+                .into()
         );
         assert!(matches!(
             first.entries.get("vue"),

@@ -74,8 +74,14 @@ pub fn read_theme_directory(
     } else {
         origin
     };
-    let package = validate_files(&reader.files, Some(name), origin, renderer, &reader.check)
-        .map_err(ThemeDiscoveryError::Invalid)?;
+    let package = validate_files(
+        &reader.files,
+        Some(name),
+        |documents| ThemePackage::parse_existing(documents, origin),
+        renderer,
+        &reader.check,
+    )
+    .map_err(ThemeDiscoveryError::Invalid)?;
     if !same_root(root, &parent)
         || !same_child(&parent, name, &directory)
         || has_pending_marker(&directory).map_err(ThemeDiscoveryError::Disk)?

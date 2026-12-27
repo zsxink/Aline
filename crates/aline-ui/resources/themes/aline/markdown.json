@@ -1,0 +1,394 @@
+{
+  "common": {
+    "typography": {
+      "bodySize": 15.5,
+      "lineHeight": 1.85
+    },
+    "headings": {
+      "h1": {
+        "size": 31,
+        "marginAfter": 16
+      },
+      "h2": {
+        "size": 21,
+        "marginBefore": 21,
+        "marginAfter": 8
+      },
+      "h3": {
+        "size": 18
+      }
+    },
+    "spacing": {
+      "paragraphAfter": 12,
+      "quotePadding": 18
+    }
+  },
+  "modes": {
+    "light": {
+      "colors": {
+        "background": "#FFFFFF",
+        "body": "#444A48",
+        "muted": "#68726E",
+        "marker": "#267561",
+        "selection": "#DCEBE4",
+        "caret": "#267561",
+        "error": "#CF222E",
+        "errorBackground": "#F4F7F5"
+      },
+      "headings": {
+        "h1": {
+          "color": "#242927"
+        },
+        "h2": {
+          "color": "#242927"
+        },
+        "h3": {
+          "color": "#242927"
+        },
+        "h4": {
+          "color": "#242927"
+        },
+        "h5": {
+          "color": "#242927"
+        },
+        "h6": {
+          "color": "#68726E"
+        }
+      },
+      "inline": {
+        "strong": {
+          "color": "#242927"
+        },
+        "emphasis": {
+          "color": "#444A48"
+        },
+        "strike": {
+          "color": "#68726E"
+        },
+        "link": {
+          "color": "#267561"
+        },
+        "codeSpan": {
+          "background": "#F4F7F5",
+          "color": "#444A48"
+        }
+      },
+      "list": {
+        "markerColor": "#68726E"
+      },
+      "blockquote": {
+        "color": "#267561",
+        "background": "#FFFFFF",
+        "border": "#E2E8E4",
+        "lineColor": "#267561"
+      },
+      "task": {
+        "color": "#68726E",
+        "background": "#FFFFFF",
+        "border": "#E2E8E4",
+        "accent": "#267561"
+      },
+      "rule": {
+        "color": "#E2E8E4"
+      },
+      "image": {
+        "border": "#E2E8E4"
+      },
+      "callout": {
+        "note": {
+          "color": "#267561",
+          "background": "#FFFFFF",
+          "border": "#267561"
+        },
+        "tip": {
+          "color": "#1A7F37",
+          "background": "#FFFFFF",
+          "border": "#1A7F37"
+        },
+        "important": {
+          "color": "#8250DF",
+          "background": "#FFFFFF",
+          "border": "#8250DF"
+        },
+        "warning": {
+          "color": "#9A6700",
+          "background": "#FFFFFF",
+          "border": "#9A6700"
+        },
+        "caution": {
+          "color": "#CF222E",
+          "background": "#FFFFFF",
+          "border": "#CF222E"
+        }
+      },
+      "readOnlyBlock": {
+        "color": "#68726E",
+        "background": "#F4F7F5",
+        "border": "#E2E8E4"
+      },
+      "formula": {
+        "color": "#444A48",
+        "background": "#FFFFFF",
+        "border": "#E2E8E4"
+      },
+      "codeBlock": {
+        "background": "#F4F7F5",
+        "color": "#444A48",
+        "border": "#E2E8E4",
+        "lineNumberColor": "#68726E",
+        "lineNumberBackground": "#F4F7F5"
+      },
+      "table": {
+        "headerBackground": "#F4F7F5",
+        "headerColor": "#444A48",
+        "cellBackground": "#FFFFFF",
+        "alternateBackground": "#F4F7F5",
+        "border": "#E2E8E4"
+      }
+    },
+    "dark": {
+      "colors": {
+        "background": "#252829",
+        "body": "#D6D9D7",
+        "muted": "#A4ABA8",
+        "marker": "#8BD4BD",
+        "selection": "#30483F",
+        "caret": "#8BD4BD",
+        "error": "#FF7B72",
+        "errorBackground": "#2D3232"
+      },
+      "headings": {
+        "h1": {
+          "color": "#F2F3EF"
+        },
+        "h2": {
+          "color": "#F2F3EF"
+        },
+        "h3": {
+          "color": "#F2F3EF"
+        },
+        "h4": {
+          "color": "#F2F3EF"
+        },
+        "h5": {
+          "color": "#F2F3EF"
+        },
+        "h6": {
+          "color": "#A4ABA8"
+        }
+      },
+      "inline": {
+        "strong": {
+          "color": "#F2F3EF"
+        },
+        "emphasis": {
+          "color": "#D6D9D7"
+        },
+        "strike": {
+          "color": "#A4ABA8"
+        },
+        "link": {
+          "color": "#8BD4BD"
+        },
+        "codeSpan": {
+          "background": "#2D3232",
+          "color": "#D6D9D7"
+        }
+      },
+      "list": {
+        "markerColor": "#A4ABA8"
+      },
+      "blockquote": {
+        "color": "#8BD4BD",
+        "background": "#252829",
+        "border": "#3A4140",
+        "lineColor": "#8BD4BD"
+      },
+      "task": {
+        "color": "#A4ABA8",
+        "background": "#252829",
+        "border": "#3A4140",
+        "accent": "#8BD4BD"
+      },
+      "rule": {
+        "color": "#3A4140"
+      },
+      "image": {
+        "border": "#3A4140"
+      },
+      "callout": {
+        "note": {
+          "color": "#79C0FF",
+          "background": "#252829",
+          "border": "#79C0FF"
+        },
+        "tip": {
+          "color": "#7EE787",
+          "background": "#252829",
+          "border": "#7EE787"
+        },
+        "important": {
+          "color": "#D2A8FF",
+          "background": "#252829",
+          "border": "#D2A8FF"
+        },
+        "warning": {
+          "color": "#E3B341",
+          "background": "#252829",
+          "border": "#E3B341"
+        },
+        "caution": {
+          "color": "#FF7B72",
+          "background": "#252829",
+          "border": "#FF7B72"
+        }
+      },
+      "readOnlyBlock": {
+        "color": "#A4ABA8",
+        "background": "#2D3232",
+        "border": "#3A4140"
+      },
+      "formula": {
+        "color": "#D6D9D7",
+        "background": "#252829",
+        "border": "#3A4140"
+      },
+      "codeBlock": {
+        "background": "#2D3232",
+        "color": "#D6D9D7",
+        "border": "#3A4140",
+        "lineNumberColor": "#A4ABA8",
+        "lineNumberBackground": "#2D3232"
+      },
+      "table": {
+        "headerBackground": "#2D3232",
+        "headerColor": "#D6D9D7",
+        "cellBackground": "#252829",
+        "alternateBackground": "#2D3232",
+        "border": "#3A4140"
+      }
+    },
+    "sepia": {
+      "colors": {
+        "background": "#FAF5E9",
+        "body": "#565045",
+        "muted": "#726958",
+        "marker": "#466D53",
+        "selection": "#DFE6D4",
+        "caret": "#466D53",
+        "error": "#CF222E",
+        "errorBackground": "#F2EDDF"
+      },
+      "headings": {
+        "h1": {
+          "color": "#3A3429"
+        },
+        "h2": {
+          "color": "#3A3429"
+        },
+        "h3": {
+          "color": "#3A3429"
+        },
+        "h4": {
+          "color": "#3A3429"
+        },
+        "h5": {
+          "color": "#3A3429"
+        },
+        "h6": {
+          "color": "#726958"
+        }
+      },
+      "inline": {
+        "strong": {
+          "color": "#3A3429"
+        },
+        "emphasis": {
+          "color": "#565045"
+        },
+        "strike": {
+          "color": "#726958"
+        },
+        "link": {
+          "color": "#466D53"
+        },
+        "codeSpan": {
+          "background": "#F2EDDF",
+          "color": "#565045"
+        }
+      },
+      "list": {
+        "markerColor": "#726958"
+      },
+      "blockquote": {
+        "color": "#466D53",
+        "background": "#FAF5E9",
+        "border": "#E5DECE",
+        "lineColor": "#466D53"
+      },
+      "task": {
+        "color": "#726958",
+        "background": "#FAF5E9",
+        "border": "#E5DECE",
+        "accent": "#466D53"
+      },
+      "rule": {
+        "color": "#E5DECE"
+      },
+      "image": {
+        "border": "#E5DECE"
+      },
+      "callout": {
+        "note": {
+          "color": "#466D53",
+          "background": "#FAF5E9",
+          "border": "#466D53"
+        },
+        "tip": {
+          "color": "#1A7F37",
+          "background": "#FAF5E9",
+          "border": "#1A7F37"
+        },
+        "important": {
+          "color": "#8250DF",
+          "background": "#FAF5E9",
+          "border": "#8250DF"
+        },
+        "warning": {
+          "color": "#9A6700",
+          "background": "#FAF5E9",
+          "border": "#9A6700"
+        },
+        "caution": {
+          "color": "#CF222E",
+          "background": "#FAF5E9",
+          "border": "#CF222E"
+        }
+      },
+      "readOnlyBlock": {
+        "color": "#726958",
+        "background": "#F2EDDF",
+        "border": "#E5DECE"
+      },
+      "formula": {
+        "color": "#565045",
+        "background": "#FAF5E9",
+        "border": "#E5DECE"
+      },
+      "codeBlock": {
+        "background": "#F2EDDF",
+        "color": "#565045",
+        "border": "#E5DECE",
+        "lineNumberColor": "#726958",
+        "lineNumberBackground": "#F2EDDF"
+      },
+      "table": {
+        "headerBackground": "#F2EDDF",
+        "headerColor": "#565045",
+        "cellBackground": "#FAF5E9",
+        "alternateBackground": "#F2EDDF",
+        "border": "#E5DECE"
+      }
+    }
+  }
+}

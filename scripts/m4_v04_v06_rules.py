@@ -33,7 +33,7 @@ MODES = ("light", "dark", "sepia")
 RESERVED_FAMILIES = ("system-ui", "sans-serif", "monospace")
 
 # 保留内置身份：包 id 不得占用。
-RESERVED_IDS = ("github", "notion", "vue", "feishu")
+RESERVED_IDS = ("aline", "github", "notion", "vue", "feishu")
 
 # Windows 保留设备名（大小写不敏感，带扩展名同样拒绝）。
 DEVICE_NAMES = frozenset(

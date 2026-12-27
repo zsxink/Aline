@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Aline · 写作界面设计稿</title>
+<style>
+*{box-sizing:border-box}
+body{--shell:#f1f2f1;--paper:#fff;--ink:#242927;--text:#444a48;--muted:#707773;--line:#eaece9;--hover:#80878016;--accent:#267561;--tint:#dcebe4;--size:15.5px;--width:678px;margin:0;background:var(--shell);color:var(--text);font:12px -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;height:100dvh;display:flex;flex-direction:column}
+body.dark{--shell:#1c1e1f;--paper:#252829;--ink:#f2f3ef;--text:#d6d9d7;--muted:#a4aba8;--line:#373b3b;--hover:#ffffff10;--accent:#8bd4bd;--tint:#30483f;color-scheme:dark}
+button,input,select{font:inherit;color:inherit}button{border:none;background:none;cursor:pointer;border-radius:7px;height:27px;padding:0 7px;gap:7px;white-space:nowrap;justify-content:center;transition:background .15s}
+button:hover{background:var(--hover);color:var(--ink)}button:focus-visible,input:focus-visible{outline:2px solid var(--accent)}button:active{transform:scale(.97)}
+svg{height:15px;width:15px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+header,button,.row,footer,nav,.seg,.tabs,.tab{display:flex;align-items:center}
+header{height:38px;flex:none;padding:0 14px 0 20px;gap:3px}
+.lights{width:12px;height:12px;border-radius:50%;background:#ff6059;box-shadow:20px 0 #ffbd44,40px 0 #28c941;margin-right:55px}
+.grow{flex:1}.sep{width:1px;height:16px;background:var(--muted);opacity:.24;margin:0 8px}
+.seg{padding:3px;background:var(--hover);border-radius:9px}
+.seg button{height:25px;flex:1;font-size:12px;padding:0 12px;color:var(--muted)}
+.seg .on{background:var(--paper);box-shadow:0 1px 4px #182b2317;color:var(--ink);font-weight:550}
+#tools{display:flex;align-items:center;gap:2px}
+main{display:flex;flex:1;min-height:0;padding:0 6px 6px 0}
+aside{width:clamp(210px,18vw,254px);padding:0 13px 0 14px;display:flex;flex-direction:column;gap:10px}
+.brand{font-size:15px;font-weight:650;letter-spacing:-.4px;gap:8px;color:var(--ink);height:34px;padding-left:8px}
+.brand svg{width:25px;height:25px;color:var(--accent)}
+#tree{flex:1;overflow:auto}
+#tree button,#bottom{width:100%;justify-content:start;height:30px;font-size:12.5px;gap:9px}
+#tree button{overflow:hidden;text-overflow:ellipsis}#tree svg,#bottom svg{color:var(--muted);width:15px}
+#tree .active{color:var(--accent);background:var(--tint);font-weight:550}
+#tree .active svg,.tab.current svg{color:var(--accent)}
+#tree .leaf{padding-left:42px}
+#tree .folder{font-weight:500;margin-top:3px}
+#tree .folder svg:first-child{width:12px;margin-right:-4px}
+#bottom{color:var(--muted);margin-bottom:4px}
+section{flex:1;min-width:0;display:flex;flex-direction:column;background:var(--paper);border-radius:12px;box-shadow:0 1px 4px #15281b0a,0 0 0 1px #15281b07;overflow:hidden}
+nav{height:36px;padding:0 12px;flex:none;border-bottom:1px solid var(--line);color:var(--muted)}
+.tabs{flex:1;overflow:auto;scrollbar-width:none;height:100%;gap:3px}
+.tab{position:relative;flex:none;height:100%;padding:0 10px 0 14px;gap:5px}
+.tab button{padding:0}.tab button:first-child{gap:8px}.tab button:hover{background:none}.tab svg{width:15px}
+.tab .close{opacity:0;width:20px;height:20px;color:var(--muted)}.close svg{width:13px}.tab:hover .close,.current .close,.close:focus{opacity:1}
+.current{color:var(--ink);font-weight:550}.current:after{content:"";position:absolute;bottom:0;left:9px;right:6px;background:var(--accent);height:2px;border-radius:2px}
+#scroll{flex:1;overflow:auto;scrollbar-width:thin}
+article,pre{width:min(var(--width),86%);margin:clamp(30px,5.6vh,68px) auto 100px;font:var(--size)/var(--leading,1.85) -apple-system,"PingFang SC",sans-serif;letter-spacing:.025em;outline:none;overflow-wrap:anywhere;caret-color:var(--accent)}
+h1,h2,h3,strong,b{color:var(--ink)}h1{font-size:2.03em;line-height:1.35;letter-spacing:.01em;margin:0 0 19px;font-weight:680}
+h2{font-size:1.36em;margin:1.35em 0 .45em;line-height:1.5}p{margin:.85em 0}
+blockquote{margin:1.35em 0;padding:3px 0 3px 19px;border-left:3px solid var(--accent);color:var(--accent);font-family:"Songti SC",serif;font-weight:600}
+canvas{display:block;width:100%;aspect-ratio:3.85;border-radius:9px;margin:0 0 19px}.dark canvas{filter:brightness(.76)}
+mark{background:linear-gradient(transparent 53%,var(--tint) 53%);color:inherit}
+pre,code{font-family:Menlo,monospace;font-size:15px;white-space:pre-wrap}
+footer{height:29px;flex:none;padding:0 14px 0 21px;color:var(--muted);font-size:11.5px;gap:14px;font-variant-numeric:tabular-nums}
+footer svg{width:15px}footer button{padding:0 4px}
+#pop{background:var(--paper);color:var(--text);position:fixed;z-index:5;box-shadow:0 8px 30px #101d201c,0 0 0 1px #80858031;padding:7px;border-radius:12px;min-width:164px;max-height:80vh;overflow:auto}
+#pop button{width:100%;justify-content:start}#pop label{display:flex;justify-content:space-between;align-items:center;gap:16px;margin:14px}input{accent-color:var(--accent)}#pop strong{display:block;margin:10px 14px;font-size:15px}
+[hidden],.hide aside{display:none!important}.hide main{padding-left:9px}::selection{background:var(--tint)}
+@media(max-width:900px){.extra{display:none}header{gap:0;padding:0 8px}.lights{margin-left:8px;margin-right:46px}aside{width:210px}article,pre{width:88%}}
+@media(max-width:720px){aside{position:absolute;background:var(--shell);top:38px;left:0;bottom:0;z-index:3;width:236px;box-shadow:8px 8px 18px #0001}main{padding-left:8px}#tools,.lights,footer .extra{display:none}article{font-size:16px}footer{gap:6px}}
+</style>
+<link rel="stylesheet" href="preferences.css">
+<header><div class="lights"></div><button data-i="side" title="切换侧栏" onclick="document.body.classList.toggle('hide')"></button>
+<button data-i="new" title="新建文档" onclick="createDoc()"></button><i class="sep"></i><div class="row modes"><button id="visual" title="所见即所得" data-i="book" onclick="mode(false)"></button><button id="src" title="源码预览" data-i="code" onclick="mode(true)"></button></div>
+<div id="tools"><i class="sep"></i></div><i class="sep"></i>
+<button id="exportTool" data-i="share" title="导出" onclick="menu(this,[['打印 / 存为 PDF',()=>window.print()]])"></button>
+<button data-i="gear" title="设置" onclick="preferences(0)"></button><button id="theme" title="切换明暗外观" onclick="cycleMode()"></button></header>
+<main><aside>
+<div class="row brand"><img src="../../assets/app-icon/aline.png" width="23" height="23" alt="">Aline</div>
+<div class="seg"><button id="files" onclick="side(false)">文件</button><button id="outline" onclick="side(true)">大纲</button></div>
+<div id="tree"></div><button id="bottom" data-i="open" onclick="pick.click()">打开文件夹…</button><input hidden type="file" webkitdirectory id="pick">
+</aside>
+<section><nav><div class="tabs" id="tabs"></div><button data-i="plus" title="新建标签" onclick="createDoc()"></button><button data-i="down" title="已打开的标签" onclick="listTabs(this)"></button></nav>
+<div id="scroll"><article id="paper" contenteditable="true" spellcheck="false"></article><pre id="raw" hidden></pre></div>
+<footer><span id="count"></span><span id="lines"></span><span class="grow"></span><span id="modeLabel"></span><button onclick="preferences(1)" data-i="palette">主题</button></footer>
+</section></main><div id="pop" hidden></div>
+<style>@media print{header,aside,nav,footer{display:none}body,main,section,#scroll{display:block;height:auto;overflow:visible;background:white;box-shadow:none}}</style>
+<script>
+// 复用原生工具栏、文件树和设置导航的图标路径。
+const paths={
+ "bold": "M6 4H13A4 4 0 0 1 13 12H6ZM6 12H15A4 4 0 0 1 15 20H6Z",
+ "italic": "M10 4H19M5 20H14M15 4L9 20",
+ "strike": "M17 6C14 2 6 3 6 7Q6 9 9 10M4 12H20M15 14C22 18 12 24 6 18",
+ "code": "M7 7L2 12L7 17M17 7L22 12L17 17M14 4L10 20",
+ "link": "M10 8L13 5A4.5 4.5 0 0 1 19 11L16 14M8 10L5 13A4.5 4.5 0 0 0 11 19L14 16M9 15L15 9",
+ "more": "M5 12h.1M12 12h.1M19 12h.1M5 11v2M12 11v2M19 11v2",
+ "para": "M4 5H20M4 10H16M4 15H11M4 20H11M15 17L18 20L21 17",
+ "insert": "M3 12H15M9 6V18M16 16L19 19L22 16",
+ "share": "M12 3V15M7 10L12 15L17 10M3 15V20H21V15",
+ "side": "M3 4H21V20H3ZM9 4V20",
+ "folder": "M3 6Q3 4 5 4H10L13 7H19Q21 7 21 9V18Q21 20 19 20H5Q3 20 3 18Z",
+ "open": "M3 6Q3 4 5 4H10L13 7H19Q21 7 21 9V18Q21 20 19 20H5Q3 20 3 18Z",
+ "file": "M5 3H14L19 8V21H5ZM14 3V8H19",
+ "new": "M5 3H14L19 8V21H5ZM14 3V8H19M9 14H15M12 11V17",
+ "down": "M5 9L12 16L19 9",
+ "right": "M9 5L16 12L9 19",
+ "reset": "M21 5V10H16M3 19V14H8M21 10A9 9 0 0 0 4 8M3 14A9 9 0 0 0 20 16",
+ "gear": "M10 3H14L15 5L18 6L20 6L22 10L20 12L22 14L20 18L17 18L15 19L14 21H10L9 19L6 18L4 18L2 14L4 12L2 10L4 6L7 6L9 5ZM15 12A3 3 0 1 1 9 12A3 3 0 1 1 15 12Z",
+ "keyboard": "M2 5H22V19H2ZM6 9H7M10 9H11M14 9H15M18 9H19M6 12H7M10 12H11M14 12H15M18 12H19M8 15H16",
+ "about": "M21 12A9 9 0 1 1 3 12A9 9 0 1 1 21 12ZM12 11V16M12 8V8.3",
+ "close": "M6 6L18 18M18 6L6 18",
+ "plus": "M5 12h14M12 5v14",
+ "palette": "M12 3a9 9 0 1 0 0 18c2 0 2-2 1-3-1-2 0-3 2-3h2c6 0 5-12-5-12ZM7 11h.5M10 7h.5M15 7h.5M18 11h.5",
+ "General": "M3 7H7M11 7H21M3 17H13M17 17H21M7 5H11V9H7ZM13 15H17V19H13Z",
+ "Appearance": "M14 3A9 9 0 1 0 21 13A8 8 0 0 1 14 3Z",
+ "Editor": "M4 16L17 3L21 7L8 20L3 21ZM14 6L18 10",
+ "Images": "M3 4H21V20H3ZM3 16L8 11L13 16L17 12L21 16M15 8H16",
+ "Advanced": "M4 5H20M4 12H20M4 19H20M8 3V7M15 10V14M11 17V21",
+ "Plugins": "M8 3V8M16 3V8M5 8H19V12A7 7 0 0 1 5 12ZM12 19V22",
+ "Mermaid": "M8 3H16V8H8ZM4 16H10V21H4ZM14 16H20V21H14ZM12 8V12M7 16V12H17V16",
+ "Export": "M12 15V3M7 8L12 3L17 8M4 13V21H20V13",
+ "Math": "M19 6V4H5L13 12L5 20H19V18",
+ "Highlight": "M7 7L2 12L7 17M17 7L22 12L17 17M14 3L10 21",
+ "moon": "M14 3A9 9 0 1 0 21 13A8 8 0 0 1 14 3Z",
+ "sun": "M17 12A5 5 0 1 1 7 12A5 5 0 1 1 17 12M12 1V3M12 21V23M1 12H3M21 12H23M4 4L5.5 5.5M18.5 18.5L20 20M4 20L5.5 18.5M18.5 5.5L20 4",
+ "book": "M12 6Q7 3 2 5V20Q7 18 12 21Q17 18 22 20V5Q17 3 12 6V21"
+}
+const icon=k=>'<svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+paths[k]+'"/></svg>'
+document.querySelectorAll('[data-i]').forEach(b=>b.insertAdjacentHTML('afterbegin',icon(b.dataset.i)))
+function btn(parent,label,action,k,cls=''){
+ const b=document.createElement('button');b.className=cls;b.title=label;b.innerHTML=k?icon(k):'';b.onclick=()=>action(b);parent.append(b);return b
+}
+function menu(anchor,items){
+ pop.replaceChildren();pop.hidden=false
+ for(const [name,fn] of items)btn(pop,name,()=>{pop.hidden=true;fn()}).textContent=name
+ position(anchor)
+}
+function position(anchor){
+ const r=anchor.getBoundingClientRect()
+ pop.style.left=Math.max(6,Math.min(innerWidth-pop.offsetWidth-9,r.left))+'px'
+ pop.style.top=(r.bottom+pop.offsetHeight+8>innerHeight?Math.max(5,r.top-pop.offsetHeight-5):r.bottom+5)+'px'
+}
+document.addEventListener('pointerdown',e=>{if(!pop.contains(e.target))pop.hidden=true})
+document.onkeydown=e=>{if(e.key==='Escape')pop.hidden=true}
+function landscape(){
+ const c=paper.querySelector('canvas');if(!c)return
+ const g=c.getContext('2d'),w=c.width=1920,h=c.height=500
+ let seed=182
+ const rand=()=>((seed=seed*16807%2147483647)/2147483647)
+ let sky=g.createLinearGradient(0,0,0,415)
+ sky.addColorStop(0,'#adc6c7');sky.addColorStop(.55,'#f4e7cc');sky.addColorStop(1,'#dce1d3')
+ g.fillStyle=sky;g.fillRect(0,0,w,h)
+ g.fillStyle='#fff5ce';g.beginPath();g.arc(1270,125,56,0,7);g.fill()
+ function pine(x,y,s){
+ g.fillRect(x,y-s,1.5,s+4)
+ for(let a=1;a<15;a++){
+ const t=y-s+s*a/16,r=s*(.014+.009*a)
+ for(const d of [-1,1]){g.beginPath();g.moveTo(x,t-s*.095);g.lineTo(x+d*r*(.65+rand()*.65),t+s*.06);g.lineTo(x,t);g.fill()}
+ }}
+ const layers=[
+ ['#bcc4b9',170,130,34,0],['#9eafa8',220,400,45,0],['#829e99',267,850,48,0],
+ ['#648880',320,710,42,21],['#426962',394,260,58,42],['#204945',470,440,65,104]]
+ layers.forEach(([color,base,phase,amp,size],i)=>{
+ const ridge=[];let drift=0
+ for(let x=0;x<=w;x++){
+ drift=drift*.975+rand()*3-1.5
+ let u=x+phase
+ ridge.push(base+amp*(Math.sin(u/207)+.44*Math.sin(u/77)+.18*Math.cos(u/26))+.08*amp*Math.sin(u/13)+drift+(i>2?100-190*Math.abs(x/w-.53)*2:0))}
+ g.fillStyle=color;g.beginPath();g.moveTo(0,h);ridge.forEach((y,x)=>g.lineTo(x,y));g.lineTo(w,h);g.fill()
+ if(size)for(let x=0;x<w;x+=2+Math.floor(rand()*size/10))pine(x,ridge[x]+5,size*(.2+rand()*.85))
+ if(i<5){const mist=g.createLinearGradient(0,base-55,0,base+102);mist.addColorStop(0,'#f6f2df00');mist.addColorStop(1,'#f6f2dfb8');g.fillStyle=mist;g.fillRect(0,0,w,h)}
+ })
+ g.strokeStyle='#465957';g.lineWidth=2.6
+ for(const [x,y,s] of [[830,90,15],[883,70,11],[920,99,9],[782,112,8]]){
+ g.beginPath();g.moveTo(x-s,y-6);g.quadraticCurveTo(x-3,y-5,x,y+3);g.quadraticCurveTo(x+3,y-4,x+s,y-7);g.stroke()}
+ const data=g.getImageData(0,0,w,h)
+ for(let k=0;k<data.data.length;k+=4){let noise=(rand()-.5)*16;for(let j=0;j<3;j++)data.data[k+j]+=noise}
+ g.putImageData(data,0,0)
+}
+const groups=new Map([
+ ['写作手记',['在山里住了三天','黄昏的旧书店','沿江散步','冬日来信']],
+ ['旅行计划',['川西自驾路线','徒步装备清单','京都的秋天']],
+ ['阅读笔记',['瓦尔登湖','观看之道','山茶文具店']],
+ ['工作项目',['设计周报','十二月复盘']],['灵感收集',['随手记','选题清单']],['归档',['去年的夏天']]])
+const openGroups=new Set(['写作手记','旅行计划'])
+const docs=new Map()
+const samples=['巷口的路灯亮起来时，老板正把最后一摞书搬进屋里。我在门边找到一本旧地图集，扉页上夹着一张车票。','过了桥，沿着江边一直向西。风把芦苇吹向同一个方向，远处的渡船刚好靠岸。','今年的第一场雪比往年迟了两周。窗台上那盆水仙倒是准时开了。','成都出发，经过康定、新都桥，再沿着国道向理塘走。每天留出半天，随时可以停下来拍照。','轻量背包、防风外套、头灯、离线地图。出发前一天再检查一次天气和沿线的补给点。','清晨从出町柳沿着鸭川走到北山，下午去大原，傍晚回到城里吃一碗热面。','重读「声音」这一章。林间的鸟叫、火车的汽笛和远处的钟声，让一间小屋有了方位。','先看画，再读文字。把同一张照片放在两段不同的说明下，试着记下第一眼的感受。','很喜欢书里为不同的人挑选信纸和墨水的段落。一封信，从落笔前就已经开始了。','这周重新整理了文件树的层级，下一步用长文件名和窄窗口检查可读性。','这个月写完三篇短文，重新开始每周一次的长距离散步。','咖啡店靠窗的位置，下午三点有一小块阳光。','下次写一写那些夜里仍然亮灯的小店。','那年夏天，每天傍晚都能听见楼下卖西瓜的声音。']
+let opened=['在山里住了三天','川西自驾路线','瓦尔登湖'],active=opened[0],outlineMode=false,source=false,serial=0
+docs.set(active,'<h1>在山里住了三天</h1><canvas role="img" aria-label="清晨的群山与松林" contenteditable="false"></canvas><p>进山的那天，刚下过一场雨。车子沿着盘山公路往上走，手机信号一格一格地消失。到了最后一个弯，眼前忽然铺开一整片松林。</p><blockquote>山里的时间，是用光线的变化来计量的。</blockquote><h2>第一天，听雨</h2><p>住处是一间旧木屋。推开窗，屋檐下的水珠落在一只倒扣的铁桶上，声音很轻，隔一会儿又响一下。我把背包放在门边，烧了一壶水，坐下来听了很久。</p><p>原本打算趁这几天读完带来的两本书。直到天黑，我只翻了几页，倒是在笔记本上写下了<mark>十几种雨声</mark>。</p><h2>第二天，沿溪而上</h2><p>天蒙蒙亮，雾还浮在半山腰。沿溪的小路上全是湿漉漉的松针，走起来几乎没有声音。远处有只鸟叫了两声，山谷里又静下来。</p><h2>第三天，下山</h2><p>早晨收拾行李时，从外套口袋里摸到一枚松果。下山的车已经到了，我把它放在窗台上，留给下一位住客。</p>')
+for(const n of [...groups.values()].flat().slice(1))docs.set(n,'<h1>'+n+'</h1><p>'+samples.shift()+'</p>')
+const viewport=document.getElementById('scroll')
+function side(value){
+ outlineMode=value;files.classList.toggle('on',!value);outline.classList.toggle('on',value);tree.replaceChildren()
+ if(value){
+ const heads=paper.querySelectorAll('h1,h2,h3')
+ if(!active)return tree.textContent="暂无文档"
+ if(!heads.length)tree.textContent='暂无标题'
+ heads.forEach((el,i)=>{const b=btn(tree,el.textContent,()=>{if(source)mode(false);el.scrollIntoView({block:"start"});tree.querySelector('.active')?.classList.remove('active');b.classList.add('active')},null,i?'':'active');b.textContent=el.textContent;b.style.paddingLeft=(+el.tagName[1]*14)+'px'})
+ return}
+ for(const [group,names] of groups){
+ const expanded=openGroups.has(group)
+ const folder=btn(tree,group,()=>{expanded?openGroups.delete(group):openGroups.add(group);side(false)},expanded?'down':'right','folder')
+ folder.insertAdjacentHTML('beforeend',icon('folder'));folder.append(group)
+ if(expanded)for(const n of names)btn(tree,n,()=>{show(n);if(innerWidth<=720)document.body.classList.add('hide')},'file','leaf'+(active===n?' active':'')).append(n)
+ }}
+function show(n){
+ active=n;if(n&&!opened.includes(n))opened.push(n)
+ tabs.replaceChildren()
+ for(const name of opened){
+ const t=document.createElement('div');t.className='tab'+(name===active?' current':'');tabs.append(t)
+ btn(t,name,()=>show(name),'file').append(name)
+ btn(t,'关闭 '+name,()=>{opened=opened.filter(x=>x!==name);show(name===active?opened.at(-1):active)},'close','close')
+ }
+ tabs.querySelector('.current')?.scrollIntoView({block:'nearest',inline:'nearest'})
+ paper.innerHTML=docs.get(n)||'';landscape();viewport.scrollTop=0
+ if(!n){paper.innerHTML='<center style="margin-top:20vh"><h2>Aline</h2><button style="margin:auto;background:var(--tint);color:var(--accent)" onclick="createDoc()">＋ 新建文档</button></center>';paper.contentEditable=false}
+ else paper.contentEditable=true
+ mode(source&&!!n);side(outlineMode)
+}
+function createDoc(){const name='未命名文档 '+(++serial);docs.set(name,'<h1>未命名文档</h1><p><br></p>');source=false;show(name);paper.focus();getSelection().selectAllChildren(paper.firstChild)}
+function listTabs(b){menu(b,[...opened.map(n=>[n,()=>show(n)]),['全部关闭',()=>{opened=[];show()}]])}
+function markdown(){
+ return [...paper.childNodes].map(el=>{
+ if(el.nodeName==='CANVAS')return '![清晨的群山与松林](mountains.png)'
+ const prefix=({H1:'# ',H2:'## ',H3:'### ',BLOCKQUOTE:'> '})[el.nodeName]||''
+ return prefix+el.textContent
+ }).join('\n\n')
+}
+function stats(){
+ const text=markdown();count.textContent=active?text.replace(/\s/g,'').length+' 字':'';lines.textContent=active?text.split('\n').length+' 行':''
+}
+function mode(v){
+ source=v;visual.classList.toggle('on',!v);src.classList.toggle('on',v);src.disabled=!active
+ paper.hidden=v;raw.hidden=!v;raw.textContent=v?markdown():''
+ modeLabel.textContent=active?(v?'源码预览 · 只读':'所见即所得'):''
+ tools.querySelectorAll('button').forEach(b=>b.disabled=v||!active);tools.style.opacity=(v||!active) ? .4 : 1;stats()
+}
+paper.oninput=()=>{if(active){docs.set(active,paper.innerHTML);stats();if(outlineMode)side(true)}}
+function format(action,arg){paper.focus();document.execCommand(action,false,arg)}
+for(const [k,label,action] of [['bold','粗体','bold'],['italic','斜体','italic'],['strike','删除线','strikeThrough'],['code','行内代码','code'],['link','链接','link'],['para','段落','para'],['insert','插入','insert']]){
+ if(k==='para')tools.insertAdjacentHTML('beforeend','<i class="sep"></i>')
+ const item=btn(tools,label,b=>{
+ if(action==='para')return menu(b,[['正文','p'],['一级标题','h1'],['二级标题','h2'],['引用','blockquote']].map(([l,t])=>[l,()=>format('formatBlock',t)]))
+ if(action==='insert')return menu(b,[['无序列表',()=>format('insertUnorderedList')],['有序列表',()=>format('insertOrderedList')],['分隔线',()=>format('insertHorizontalRule')]])
+ if(action==='link'){const url=prompt('链接地址','https://');if(/^https?:\/\//i.test(url))format('createLink',url);return}
+ if(action==='code'){const el=document.createElement('code');el.textContent=getSelection().toString()||'code';format('insertHTML',el.outerHTML);return}
+ format(action)
+ },k,['strike','code','link'].includes(k)?'extra':'')
+ item.onmousedown=e=>e.preventDefault()
+ if(k==='bold')item.firstChild.style.strokeWidth=2
+}
+pick.onchange=async()=>{
+ const selected=[...pick.files].filter(f=>/\.md$/i.test(f.name));if(!selected.length)return
+ const folder=selected[0].webkitRelativePath.split('/')[0],names=[]
+ for(const f of selected.slice(0,50)){
+ const n=f.webkitRelativePath.slice(folder.length+1);const el=document.createElement('pre');el.textContent=await f.text();docs.set(n,el.outerHTML);names.push(n)}
+ groups.set(folder,names);openGroups.add(folder);side(false);show(names[0])
+}
+if(innerWidth<=720)document.body.classList.add('hide')
+show(active)
+if(location.hash==="#dark"){side(true)}
+if(location.hash==="#empty"){opened=[];show()}
+</script>
+<div id="prefs" hidden>
+ <div class="rail">
+  <div class="row brand"><img src="../../assets/app-icon/aline.png" width="23" height="23" alt="">Aline 设置</div>
+  <div id="anchors"></div>
+  <div id="help"></div>
+ </div>
+ <section>
+  <div class="row crumb"><span id="groupTitle"></span><span>›</span><b id="where"></b><i class="grow"></i><button id="back" onclick="leave()">返回编辑器</button></div>
+  <div id="panels"></div>
+ </section>
+</div>
+<dialog id="detail"></dialog>
+<script src="preferences.js"></script></html>
