@@ -1608,3 +1608,15 @@ M5 任务 6.5 要求删除入口接通平台回收站。实现新增 `app/src/pl
 **影响面。** 与 §54 的浮层实现无关：浮层的入队、到期定时器与通知调用都按预期执行，缺的是重绘这一步。直接后果之一是设置页内"删除当前自定义图表主题"的结果浮层没有上屏——该动作以先选中自定义图表主题为前置，而选中动作要写盘，写盘结算即冻结窗口；该缺口按[验证计划](./v1-validation-plan.md)登记，不在本轮补证。
 
 **处置。** 同 §55：本次不修，也不用浮层侧强制刷新掩盖；修复仍应落在设置发布路径恢复"标记 view 脏"的重绘语义。
+
+## 57. 2026-12-28 状态栏承接模式切换并移除外观文字标签
+
+用户 2026-12-28 要求：去掉顶部工具栏的源码/所见所得按钮；把右下方“可视化/源码”的显示改为按钮，按一下切换模式；“随系统”不需要显示。
+
+**入口收口。** 工具栏移除可视化/源码两个模式按钮及不再使用的 `mode_button`；模式切换继续保留在“视图”菜单与既有快捷键。状态栏右侧原模式文字改为可聚焦、可键盘激活的按钮，显示当前模式，点击在可视化与源码间切换，工具提示与无障碍说明指向将切换到的目标模式。按钮复用 `request_view` 与既有 `DocCore::switch_mode` 协议，保留组合期拒绝、焦点归还、只读状态与文本/历史不变语义；新增私有纯函数 `toggled_mode` 表达两种模式互换，不新增状态所有者、依赖或文案键。
+
+**隐藏外观标签。** 状态栏不再显示外观模式文字标签（包括默认“随系统”）；`render_quick_appearance` 只保留快速主题图标按钮，删除 `status_appearance_key` 及对应旧测试。快速主题面板仍提供随系统/浅色/暗色/护眼与家族选择，设置页外观分区仍是同一选择的展示入口。
+
+**同步。** `docs/ui-spec.md` §4.1/§5.4/§10.1/§10.2/§10.5/§11.2 与 `docs/prototype/modern/index.html` 同步更新；[OpenSpec 变更](../openspec/changes/archive/2026-12-28-status-mode-toggle/)已归档并同步 `ui/main-window-layout`、`ui/appearance-and-settings` 主规格。另修复 `check_ui_tokens` 检出的既有 M7 工具栏提示硬编码颜色：`toolbar_icons.rs` 的提示底色与文字改用 `tokens::TOOLTIP_SURFACE` 与 `tokens::INK_ON_DARK`，数值不变，并补 token 测试。
+
+**证据与缺口。** `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（1909 passed、0 failed、4 ignored，93 个测试二进制）、`scripts/check_ui_catalog.py` 与 `scripts/check_ui_tokens.py` 通过。隔离 `HOME` 的 macOS arm64、简体中文、960×640 点 debug 实窗经 cua-driver 无障碍树核对：工具栏不再含可视化/源码模式按钮；状态栏模式按钮初始为 `AXButton "可视化"`（help “源码”），激活后切到源码模式（按钮变为 `AXButton "源码"`、help “可视化”，仅可视化可用的行内格式按钮进入禁用说明），再次激活回到可视化；窗口树不出现“随系统”文字节点，快速主题按钮保留且可展开模式与家族选项。截屏接口本轮返回 `px_capture_unavailable`，只取得无障碍树与状态转换证据，未取得像素截图；其他平台、不同缩放与屏幕阅读器播报未测，不改变 V-09 整项结论。

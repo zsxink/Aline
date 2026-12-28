@@ -92,6 +92,12 @@ fn follow_system_content_mode_resolves_only_light_and_dark() {
 }
 
 #[test]
+fn status_mode_toggle_switches_between_visual_and_source() {
+    assert_eq!(super::toggled_mode(EditorMode::Visual), EditorMode::Source);
+    assert_eq!(super::toggled_mode(EditorMode::Source), EditorMode::Visual);
+}
+
+#[test]
 fn dialog_cancel_and_failure_restore_focus_without_creating_a_document()
 -> Result<(), Box<dyn Error>> {
     let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());

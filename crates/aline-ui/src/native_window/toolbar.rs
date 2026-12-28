@@ -276,23 +276,6 @@ impl NativeDocumentWindow {
                     .overflow_x_scroll()
                     .child(self.render_preview_controls(cx)),
             );
-        } else if let Some(mode) = mode {
-            row = row
-                .child(self.mode_button(
-                    "mode-visual",
-                    self.copy.visual_view.clone(),
-                    mode == EditorMode::Visual,
-                    EditorMode::Visual,
-                    cx,
-                ))
-                .child(self.mode_button(
-                    "mode-source",
-                    self.copy.source_view.clone(),
-                    mode == EditorMode::Source,
-                    EditorMode::Source,
-                    cx,
-                ))
-                .when(!tight, |row| row.child(divider()));
         }
         // 查找框内的选区属于输入框，命令不能借用背后的文档选区。
         let unavailable = self

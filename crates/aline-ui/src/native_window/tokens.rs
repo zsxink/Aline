@@ -26,6 +26,8 @@ mod palette {
     pub(super) const GRAY_500: u32 = 0x8C959F;
     // 自绘内容按底色亮度选择的对比墨色：浅底用深墨，深底用浅墨。
     pub(super) const BLACK: u32 = 0x000000;
+    // 悬浮提示的深色底；沿用 M7 工具栏提示的原值。
+    pub(super) const TOOLTIP_SURFACE: u32 = 0x20242BEB;
     // 窗口既有 RGBA 全透明边框，保留控件边框几何。
     pub(super) const TRANSPARENT: u32 = 0x00000000;
 }
@@ -52,6 +54,8 @@ pub(super) const SCROLLBAR_THUMB: u32 = palette::GRAY_500;
 pub(super) const INK_ON_LIGHT: u32 = palette::BLACK;
 /// 深底上的对比墨色。
 pub(super) const INK_ON_DARK: u32 = palette::WHITE;
+/// 悬浮提示的深色表面。
+pub(super) const TOOLTIP_SURFACE: u32 = palette::TOOLTIP_SURFACE;
 pub(super) const TRANSPARENT_BORDER: u32 = palette::TRANSPARENT;
 
 #[cfg(test)]
@@ -95,6 +99,11 @@ mod tests {
     fn contrast_ink_pair_is_dark_on_light_and_light_on_dark() {
         // 公式等自绘内容按底色亮度选墨色；数值沿用改写前的白/黑字面量。
         assert_eq!([INK_ON_LIGHT, INK_ON_DARK], [0x000000, 0xFFFFFF]);
+    }
+
+    #[test]
+    fn tooltip_surface_and_ink_keep_existing_values() {
+        assert_eq!([TOOLTIP_SURFACE, INK_ON_DARK], [0x20242BEB, 0xFFFFFF]);
     }
 }
 

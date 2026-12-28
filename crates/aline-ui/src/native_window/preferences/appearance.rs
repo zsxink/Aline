@@ -799,15 +799,12 @@ impl NativeDocumentWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let translator = &self.copy.translator;
-        let selected = status_appearance_key(self.preferences.settings());
         let name = label(translator, "theme.menu");
         let open = self.preferences.appearance_controls.quick.is_some();
         div()
             .id("appearance-status-controls")
             .flex()
             .items_center()
-            .gap_2()
-            .child(div().child(label(translator, selected)))
             .child(
                 super::settings_control(
                     &self.appearance,
@@ -1194,13 +1191,6 @@ fn format_typography_number(number: f64) -> String {
     }
 }
 
-/// 状态栏外观标签的文案键：与设置页标记为选中的是同一选择。
-///
-/// 跟随系统时显示“随系统”，不显示已解析的白天/夜间/护眼，避免两处状态不一致。
-fn status_appearance_key(settings: &aline_app_core::Settings) -> &'static str {
-    appearance_mode_key(settings.effective().appearance.mode)
-}
-
 fn theme_preview_label(translator: &aline_app_core::Translator, title: &str) -> SharedString {
     translator
         .t_with("theme.preview_named", &[("theme", title)])
@@ -1252,7 +1242,6 @@ fn theme_description(description: SharedString) -> gpui::Stateful<gpui::Div> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aline_app_core::Settings;
 
     #[test]
     fn switching_theme_preserves_unsent_typography_drafts() {
@@ -1274,25 +1263,6 @@ mod tests {
             for mode in ThemeMode::ALL {
                 assert!(controls.image(family, mode).is_some());
             }
-        }
-    }
-
-    #[test]
-    fn status_bar_label_shows_the_same_selection_as_the_settings_page() {
-        // 首次启动为跟随系统：状态栏显示“随系统”，不得显示已解析的白天。
-        let mut settings = Settings::default();
-        assert_eq!(
-            settings.effective().appearance.mode,
-            AppearanceMode::FollowSystem
-        );
-        assert_eq!(status_appearance_key(&settings), "settings.follow_system");
-        for (mode, key) in MODES {
-            settings.select_appearance_mode(mode);
-            assert_eq!(
-                status_appearance_key(&settings),
-                key,
-                "{mode:?} 的状态栏标签须与设置页一致",
-            );
         }
     }
 

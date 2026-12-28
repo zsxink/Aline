@@ -53,7 +53,7 @@ footer svg{width:15px}footer button{padding:0 4px}
 </style>
 <link rel="stylesheet" href="preferences.css">
 <header><div class="lights"></div><button data-i="side" title="切换侧栏" onclick="document.body.classList.toggle('hide')"></button>
-<button data-i="new" title="新建文档" onclick="createDoc()"></button><i class="sep"></i><div class="row modes"><button id="visual" title="所见即所得" data-i="book" onclick="mode(false)"></button><button id="src" title="源码预览" data-i="code" onclick="mode(true)"></button></div>
+<button data-i="new" title="新建文档" onclick="createDoc()"></button>
 <div id="tools"><i class="sep"></i></div><i class="sep"></i>
 <button id="exportTool" data-i="share" title="导出" onclick="menu(this,[['打印 / 存为 PDF',()=>window.print()]])"></button>
 <button data-i="gear" title="设置" onclick="preferences(0)"></button><button id="theme" title="切换明暗外观" onclick="cycleMode()"></button></header>
@@ -64,7 +64,7 @@ footer svg{width:15px}footer button{padding:0 4px}
 </aside>
 <section><nav><div class="tabs" id="tabs"></div><button data-i="plus" title="新建标签" onclick="createDoc()"></button><button data-i="down" title="已打开的标签" onclick="listTabs(this)"></button></nav>
 <div id="scroll"><article id="paper" contenteditable="true" spellcheck="false"></article><pre id="raw" hidden></pre></div>
-<footer><span id="count"></span><span id="lines"></span><span class="grow"></span><span id="modeLabel"></span><button onclick="preferences(1)" data-i="palette">主题</button></footer>
+<footer><span id="count"></span><span id="lines"></span><span class="grow"></span><button id="modeLabel" title="切换模式" onclick="mode(!source)"></button><button onclick="preferences(1)" data-i="palette">主题</button></footer>
 </section></main><div id="pop" hidden></div>
 <style>@media print{header,aside,nav,footer{display:none}body,main,section,#scroll{display:block;height:auto;overflow:visible;background:white;box-shadow:none}}</style>
 <script>
@@ -212,9 +212,10 @@ function stats(){
  const text=markdown();count.textContent=active?text.replace(/\s/g,'').length+' 字':'';lines.textContent=active?text.split('\n').length+' 行':''
 }
 function mode(v){
- source=v;visual.classList.toggle('on',!v);src.classList.toggle('on',v);src.disabled=!active
+ source=v
  paper.hidden=v;raw.hidden=!v;raw.textContent=v?markdown():''
- modeLabel.textContent=active?(v?'源码预览 · 只读':'所见即所得'):''
+ modeLabel.textContent=active?(v?'源码':'可视化'):''
+ modeLabel.disabled=!active
  tools.querySelectorAll('button').forEach(b=>b.disabled=v||!active);tools.style.opacity=(v||!active) ? .4 : 1;stats()
 }
 paper.oninput=()=>{if(active){docs.set(active,paper.innerHTML);stats();if(outlineMode)side(true)}}

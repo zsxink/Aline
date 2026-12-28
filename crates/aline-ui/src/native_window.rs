@@ -4146,6 +4146,14 @@ struct NativeDocumentWindow {
     toast_expiry_at: Option<Instant>,
 }
 
+/// 状态栏模式按钮的目标模式：两种视图互为切换目标。
+const fn toggled_mode(mode: EditorMode) -> EditorMode {
+    match mode {
+        EditorMode::Visual => EditorMode::Source,
+        EditorMode::Source => EditorMode::Visual,
+    }
+}
+
 impl NativeDocumentWindow {
     fn system_appearance_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let settings = self.preferences.settings().effective();
@@ -8017,50 +8025,37 @@ impl NativeDocumentWindow {
         self.move_window_focus(!backward, window, cx);
     }
 
-    /// 工具栏编辑模式按钮：线性图标、可聚焦、当前模式用强调色弱背景表达。
-    fn mode_button(
-        &self,
-        id: &'static str,
-        label: SharedString,
-        active: bool,
-        mode: EditorMode,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        // 颜色跟随有效主题的 application.colors；缺失时回退到 M1 白天值。
-        // chrome() 只返回 RGB，激活底色与悬停底色按 0x1A / 0x0D 的 alpha 叠加，
-        // 与白天 ACCENT_SOFT / HOVER 的量化一致（暗色下悬停叠加正文色而不是黑色）。
+    /// 状态栏编辑模式切换按钮：显示当前模式，点击在可视化与源码间切换。
+    fn status_mode_toggle(&self, mode: EditorMode, cx: &mut Context<Self>) -> AnyElement {
         let text = self.appearance.chrome("muted", tokens::SECONDARY);
         let accent = self.appearance.chrome("accent", tokens::ACCENT);
-        let accent_soft = (accent << 8) | 0x1A;
         let hover = (text << 8) | 0x0D;
+        let (label, tip) = match mode {
+            EditorMode::Visual => (self.copy.visual_view.clone(), self.copy.source_view.clone()),
+            EditorMode::Source => (self.copy.source_view.clone(), self.copy.visual_view.clone()),
+        };
+        let target = toggled_mode(mode);
         div()
-            .id(id)
+            .id("status-mode-toggle")
             .focusable()
             .tab_stop(true)
             .role(Role::Button)
             .aria_label(label.clone())
+            .aria_description(tip.clone())
             .focus(move |style| style.border_color(rgb(accent)))
             .cursor_pointer()
             .flex()
             .items_center()
-            .w(px(toolbar::BUTTON_WIDTH))
-            .h(px(toolbar::BUTTON_HEIGHT))
+            .h(px(24.))
+            .px(px(6.))
             .flex_none()
-            .justify_center()
             .rounded_md()
             .border_1()
             .border_color(rgba(tokens::TRANSPARENT_BORDER))
-            .text_size(px(13.0))
-            .when(active, |button| {
-                button.bg(rgba(accent_soft)).text_color(rgb(accent))
-            })
-            .when(!active, |button| {
-                button
-                    .text_color(rgb(text))
-                    .hover(|style| style.bg(rgba(hover)))
-            })
+            .text_color(rgb(text))
+            .hover(move |style| style.bg(rgba(hover)))
             .capture_any_mouse_down(cx.listener(|this, _: &gpui::MouseDownEvent, window, _cx| {
-                // 组合期间点击模式按钮属于拒绝路径。按钮可聚焦，按下时
+                // 组合期间点击模式切换按钮属于拒绝路径。按钮可聚焦，按下时
                 // GPUI 的自动焦点转移会移走输入框焦点，平台输入法随即
                 // 结束组合并丢掉 marked 草稿（继续输入会从零重新组合）。
                 // 捕获阶段取消默认焦点转移即可保留组合；点击照常冒泡到
@@ -8074,16 +8069,9 @@ impl NativeDocumentWindow {
                     window.prevent_default();
                 }
             }))
-            .on_click(cx.listener(move |this, _, window, cx| this.request_view(mode, window, cx)))
-            .tooltip(move |_, cx| toolbar_icons::tooltip(label.clone(), cx))
-            .child(
-                toolbar_icons::icon(match mode {
-                    EditorMode::Visual => "M12 6Q8 3 2 4V19Q8 18 12 21Q16 18 22 19V4Q16 3 12 6V21",
-                    EditorMode::Source => "M8 6L2 12L8 18M16 6L22 12L16 18M14 3L10 21",
-                })
-                .size(px(toolbar::ICON_SIZE))
-                .text_color(rgb(if active { accent } else { text })),
-            )
+            .on_click(cx.listener(move |this, _, window, cx| this.request_view(target, window, cx)))
+            .tooltip(move |_, cx| toolbar_icons::tooltip(tip.clone(), cx))
+            .child(label)
             .into_any_element()
     }
 
@@ -8923,20 +8911,18 @@ impl Render for NativeDocumentWindow {
                     preview_failure,
                 )))
         } else {
-            shell::status_row(&self.appearance)
+            let mut row = shell::status_row(&self.appearance)
                 .when(document_open, |row| match adopted {
                     Some((_, characters, lines)) => row
                         .child(div().child(characters.clone()))
                         .child(div().child(lines.clone())),
                     None => row.child(div().child(self.copy.statistics_pending.clone())),
                 })
-                .child(div().flex_1())
-                .children(mode.map(|mode| {
-                    div().child(match mode {
-                        EditorMode::Visual => self.copy.visual_view.clone(),
-                        EditorMode::Source => self.copy.source_view.clone(),
-                    })
-                }))
+                .child(div().flex_1());
+            if let Some(mode) = mode {
+                row = row.child(self.status_mode_toggle(mode, cx));
+            }
+            row
         };
         let status = status.child(self.render_quick_appearance(cx));
         let sidebar = self
