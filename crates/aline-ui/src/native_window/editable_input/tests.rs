@@ -606,6 +606,8 @@ fn input_recovery_rejects_stale_platform_coordinates_and_rebinds_commands() {
 #[test]
 fn input_settlement_keeps_save_and_close_feedback_until_user_acts() {
     // 输入类提示随下一次输入消失，保存/冲突/关闭类提示必须保留。
+    // `document.save_saved` 现由底部浮层承载，不再进提示条槽；此处保留断言
+    // 只作白名单兜底，不代表该键当前会被输入结算清除。
     for key in [
         "document.edit_refused",
         "document.input_dropped",

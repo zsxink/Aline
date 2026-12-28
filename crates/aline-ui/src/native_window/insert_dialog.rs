@@ -203,7 +203,7 @@ impl NativeDocumentWindow {
             return;
         }
         if self.has_unsettled_input() {
-            self.state.feedback = Some("document.edit_refused");
+            self.publish_feedback("document.edit_refused", cx);
             cx.notify();
             return;
         }
@@ -232,7 +232,7 @@ impl NativeDocumentWindow {
         let (identity, anchor) = match prepared {
             Ok(value) => value,
             Err(error) => {
-                self.state.feedback = Some(edit_error_key(error));
+                self.publish_feedback(edit_error_key(error), cx);
                 cx.notify();
                 return;
             }
@@ -273,7 +273,7 @@ impl NativeDocumentWindow {
             error: None,
             _subscriptions: subscriptions,
         });
-        self.state.feedback = None;
+        self.publish_feedback_opt(None, cx);
         text_field.update(cx, |field, cx| field.focus.focus(window, cx));
         cx.notify();
     }

@@ -304,7 +304,7 @@ impl NativeDocumentWindow {
                 .as_ref()
                 .is_some_and(|(panel, _)| panel.read(cx).is_composing(cx))
         {
-            self.state.feedback = Some("document.composition_pending");
+            self.publish_feedback("document.composition_pending", cx);
             cx.notify();
             return;
         }
@@ -1303,7 +1303,7 @@ impl NativeDocumentWindow {
         if self.preferences.writing() {
             // 写入在途时不能并发写盘；主题与外观类选择已由延迟重放覆盖，
             // 其余字段本次不写入，并明确告知用户稍后重试，不静默丢弃。
-            self.state.feedback = Some("settings.save_busy");
+            self.publish_feedback("settings.save_busy", cx);
             cx.notify();
             return;
         }
@@ -1317,7 +1317,7 @@ impl NativeDocumentWindow {
             .with_mut(|owner| owner.begin(self.preferences.generation, candidate.clone()));
         match begin {
             Err(SettingsBeginError::Busy) => {
-                self.state.feedback = Some("settings.save_busy");
+                self.publish_feedback("settings.save_busy", cx);
                 cx.notify();
             }
             Err(SettingsBeginError::NoStore) => {
@@ -1361,7 +1361,7 @@ impl NativeDocumentWindow {
                                 this.preferences.startup_issues.clear();
                                 this.publish_preferences(candidate, copy, window, cx);
                                 if is_settings_write_feedback(this.state.feedback) {
-                                    this.state.feedback = None;
+                                    this.publish_feedback_opt(None, cx);
                                 }
                             }
                             other => {
@@ -1429,7 +1429,7 @@ impl NativeDocumentWindow {
     ) {
         if self.preferences.writing() {
             self.preferences.defer(DeferredChoice::CodeTheme(choice));
-            self.state.feedback = Some("settings.saving");
+            self.publish_feedback("settings.saving", cx);
             cx.notify();
             return;
         }
@@ -1447,7 +1447,7 @@ impl NativeDocumentWindow {
     ) {
         if self.preferences.writing() {
             self.preferences.defer(DeferredChoice::CodeMode(choice));
-            self.state.feedback = Some("settings.saving");
+            self.publish_feedback("settings.saving", cx);
             cx.notify();
             return;
         }
@@ -1589,7 +1589,7 @@ impl NativeDocumentWindow {
     }
 
     fn setting_write_failed(&mut self, key: &'static str, cx: &mut Context<Self>) {
-        self.state.feedback = Some(key);
+        self.publish_feedback(key, cx);
         cx.notify();
     }
 }

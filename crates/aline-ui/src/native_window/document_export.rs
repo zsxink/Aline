@@ -17,7 +17,7 @@ use gpui::{
     Window, div, prelude::*,
 };
 
-use super::{NativeDocumentWindow, tokens};
+use super::{NativeDocumentWindow, toast, tokens};
 use crate::{
     CurrentSnapshot, DocumentId, PublicationKind, PublicationOutcome, WaitHandle, WorkingVersion,
     document::{RecoveryCloseJob, ResourceCleanupJob},
@@ -575,7 +575,7 @@ impl NativeDocumentWindow {
         else {
             // 图片标签与空窗没有可导出的正文。菜单项照 UI §10.5 保留，
             // 但必须给出明确说明，不能静默无反应。
-            self.state.feedback = Some("export.no_document");
+            self.publish_feedback("export.no_document", cx);
             cx.notify();
             return;
         };
@@ -588,16 +588,16 @@ impl NativeDocumentWindow {
             {
                 Ok(handle) => {
                     self.document_export.waiting = Some((id, handle, options));
-                    self.state.feedback = Some("export.waiting");
+                    self.publish_feedback("export.waiting", cx);
                 }
-                Err(_) => self.state.feedback = Some("export.failed"),
+                Err(_) => self.publish_feedback("export.failed", cx),
             }
             self.update_menu(cx);
             cx.notify();
         } else if let Ok(snapshot) = document.current_snapshot() {
             self.choose_document_output(snapshot, options, window, cx);
         } else {
-            self.state.feedback = Some("export.failed");
+            self.publish_feedback("export.failed", cx);
             cx.notify();
         }
     }
@@ -630,11 +630,14 @@ impl NativeDocumentWindow {
         } else {
             false
         };
-        self.state.feedback = Some(if cancelled {
-            "export.cancelled"
-        } else {
-            "export.cancel_failed"
-        });
+        self.publish_feedback(
+            if cancelled {
+                "export.cancelled"
+            } else {
+                "export.cancel_failed"
+            },
+            cx,
+        );
         self.update_menu(cx);
         cx.notify();
     }
@@ -662,7 +665,7 @@ impl NativeDocumentWindow {
                     .ok()
             });
         let Some(result) = result else {
-            self.state.feedback = Some("export.failed");
+            self.publish_feedback("export.failed", cx);
             return;
         };
         let snapshot = result.snapshot().clone();
@@ -677,7 +680,7 @@ impl NativeDocumentWindow {
                 if this.plugins.check_capability(CapabilityId::EXPORT).is_ok() {
                     this.choose_document_output(snapshot, options, window, cx);
                 } else {
-                    this.state.feedback = Some("export.cancelled");
+                    this.publish_feedback("export.cancelled", cx);
                     this.update_menu(cx);
                     cx.notify();
                 }
@@ -726,7 +729,7 @@ impl NativeDocumentWindow {
             .filter(|path| path.is_absolute())
             .map(PathBuf::from)
         else {
-            self.state.feedback = Some("export.failed");
+            self.publish_feedback("export.failed", cx);
             cx.notify();
             return;
         };
@@ -744,7 +747,7 @@ impl NativeDocumentWindow {
         let focus = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let executor = cx.background_executor().clone();
         let svg_renderer = cx.svg_renderer();
-        self.state.feedback = Some("export.preparing");
+        self.publish_feedback("export.preparing", cx);
         let cancellation = Cancellation::new();
         let preparatory_cancel = cancellation.clone();
         let preparation_origin = origin.clone();
@@ -778,7 +781,7 @@ impl NativeDocumentWindow {
                         this.document_export.preparation_lease = None;
                         this.document_export.preparing = false;
                         if this.state.feedback == Some("export.preparing") {
-                            this.state.feedback = None;
+                            this.publish_feedback_opt(None, cx);
                         }
                         this.update_menu(cx);
                         cx.notify();
@@ -830,14 +833,26 @@ impl NativeDocumentWindow {
                     .map(|document| document.core())
                     .filter(|core| core.document_id() == &id)
                     .map(|core| core.version());
-                if let Some(status) = this
+                let status = this
                     .document_export
-                    .settle(result, exported_version, current)
-                {
-                    if !cancellation.is_cancelled() && window.focused(cx).is_none() {
-                        focus.focus(window, cx);
+                    .settle(result, exported_version, current);
+                match this.document_export.detached_publication {
+                    // 原文档已关闭：回执独立成条，结果类入浮层后清掉单槽，
+                    // 横幅不再重复显示同一条结果。
+                    Some((detached, _)) if toast::carrier(detached) == toast::Carrier::Toast => {
+                        if let Some(text) = this.detached_export_feedback() {
+                            this.publish_toast_text(text, toast::duration(detached), cx);
+                        }
+                        this.document_export.detached_publication = None;
                     }
-                    this.state.feedback = Some(status);
+                    _ => {
+                        if let Some(status) = status {
+                            if !cancellation.is_cancelled() && window.focused(cx).is_none() {
+                                focus.focus(window, cx);
+                            }
+                            this.publish_feedback(status, cx);
+                        }
+                    }
                 }
                 this.update_menu(cx);
                 cx.notify();

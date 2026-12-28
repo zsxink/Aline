@@ -308,7 +308,7 @@ impl NativeDocumentWindow {
             Ok(Some(value)) => value,
             Ok(None) => {
                 self.format_preview = None;
-                self.state.feedback = Some("document.format_unchanged");
+                self.publish_feedback("document.format_unchanged", cx);
                 cx.notify();
                 return;
             }
@@ -321,7 +321,7 @@ impl NativeDocumentWindow {
             command,
             diff: diff.into(),
         });
-        self.state.feedback = None;
+        self.publish_feedback_opt(None, cx);
         cx.notify();
     }
 
@@ -452,7 +452,7 @@ impl NativeDocumentWindow {
                 | DocError::ClosedTarget
                 | DocError::Edit(EditRefusal::SelectionMismatch))
         ) {
-            self.state.feedback = Some("document.format_preview_expired");
+            self.publish_feedback("document.format_preview_expired", cx);
             cx.notify();
         } else {
             self.finish_markdown_command(outcome, window, cx);
@@ -467,7 +467,7 @@ impl NativeDocumentWindow {
     ) {
         match outcome {
             Ok(committed) => {
-                self.state.feedback = None;
+                self.publish_feedback_opt(None, cx);
                 if matches!(committed, Some(CommitOutcome::Committed { .. })) {
                     self.input_frame = None;
                     self.source_input_site = None;
@@ -482,7 +482,7 @@ impl NativeDocumentWindow {
                     self.refresh_find(cx);
                 }
             }
-            Err(error) => self.show_edit_refusal(error),
+            Err(error) => self.show_edit_refusal(error, cx),
         }
         cx.notify();
     }

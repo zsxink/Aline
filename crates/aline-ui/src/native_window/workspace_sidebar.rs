@@ -19,7 +19,8 @@ use super::text_field::{ChromeColors, TextField, TextFieldEvent};
 use super::toolbar_icons::{icon, tooltip};
 use super::{
     CloseWorkspace, Copy, Cut, NativeDocumentWindow, OpenFolder, OpenRequestSource, Paste,
-    PastePlain, Redo, SelectAll, ShowFilesView, ShowOutlineView, ToggleSidebar, Undo, tokens,
+    PastePlain, Redo, SelectAll, ShowFilesView, ShowOutlineView, ToggleSidebar, Undo, toast,
+    tokens,
 };
 use crate::application::workspace_preferences_owner::WorkspacePreferencesGlobal;
 use crate::workspace::{
@@ -161,7 +162,7 @@ impl SidebarCopy {
     }
 
     /// 把状态提示键解析为当前语言文案；未知键不显示。
-    fn message(&self, key: &str) -> Option<SharedString> {
+    pub(super) fn message(&self, key: &str) -> Option<SharedString> {
         Some(match key {
             "sidebar.create_done" => self.create_done.clone(),
             "sidebar.duplicate_done" => self.duplicate_done.clone(),
@@ -768,6 +769,38 @@ fn notice_for(state: DirectoryState) -> Option<DirectoryNotice> {
 }
 
 impl NativeDocumentWindow {
+    /// 侧栏提示写入口：结果类进底部浮层，其余留在侧栏反馈行。
+    ///
+    /// 侧栏反馈行是粘性的，承载失败与需要用户处理的信息；操作完成结果由
+    /// 浮层承载，写入时清掉反馈行，避免同一条结果在两处重复出现。
+    fn publish_sidebar_feedback(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        match toast::carrier(key) {
+            toast::Carrier::Toast => {
+                self.publish_sidebar_feedback_opt(None, cx);
+                self.publish_feedback(key, cx);
+            }
+            toast::Carrier::Banner => {
+                self.publish_sidebar_feedback(key, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// 侧栏提示写入口：可空键；`None` 表示清掉侧栏反馈行。
+    pub(super) fn publish_sidebar_feedback_opt(
+        &mut self,
+        key: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        match key {
+            Some(key) => self.publish_sidebar_feedback(key, cx),
+            None => {
+                self.publish_sidebar_feedback_opt(None, cx);
+                cx.notify();
+            }
+        }
+    }
+
     /// 工具栏侧栏开关；与菜单动作共用同一显隐状态。
     pub(super) fn toggle_sidebar(
         &mut self,
@@ -1042,7 +1075,7 @@ impl NativeDocumentWindow {
 
     /// 从文件树打开文件：与菜单、拖放和系统 URL 共用同一身份路由。
     fn open_sidebar_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_change_tab() {
+        if !self.can_change_tab(cx) {
             cx.notify();
             return;
         }
@@ -1117,7 +1150,7 @@ impl NativeDocumentWindow {
     ) {
         self.sidebar.preferences = startup_sidebar_preferences(workspace.sidebar());
         if let Some(key) = startup_feedback_key(workspace.issues()) {
-            self.state.feedback = Some(key);
+            self.publish_feedback(key, cx);
         }
         if let Some(root) = workspace.root() {
             self.set_workspace_root(Some(root.to_path_buf()), window, cx);
@@ -1171,7 +1204,7 @@ impl NativeDocumentWindow {
             .save_current()
             .is_err()
         {
-            self.state.feedback = Some("workspace.preference.write_failed");
+            self.publish_feedback("workspace.preference.write_failed", cx);
             cx.notify();
         }
     }
@@ -1589,7 +1622,7 @@ impl NativeDocumentWindow {
             .or_else(|| window.focused(cx));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        self.sidebar.feedback = None;
+        self.publish_sidebar_feedback_opt(None, cx);
         self.sidebar.menu = Some(SidebarFileMenu {
             target,
             position,
@@ -1705,11 +1738,11 @@ impl NativeDocumentWindow {
         } else {
             self.sidebar.files_focus.focus(window, cx);
         }
-        self.sidebar.feedback = None;
+        self.publish_sidebar_feedback_opt(None, cx);
         match action {
             FileMenuAction::NewFile | FileMenuAction::NewFolder => {
                 let Some(directory) = self.sidebar_target_directory(&menu.target) else {
-                    self.sidebar.feedback = Some("sidebar.error_no_path");
+                    self.publish_sidebar_feedback("sidebar.error_no_path", cx);
                     cx.notify();
                     return;
                 };
@@ -1722,12 +1755,12 @@ impl NativeDocumentWindow {
             }
             FileMenuAction::Duplicate => {
                 let Some(source) = self.sidebar_menu_path(&menu.target) else {
-                    self.sidebar.feedback = Some("sidebar.error_no_path");
+                    self.publish_sidebar_feedback("sidebar.error_no_path", cx);
                     cx.notify();
                     return;
                 };
                 let Some(root) = self.sidebar.tree.root().map(Path::to_path_buf) else {
-                    self.sidebar.feedback = Some("sidebar.error_no_path");
+                    self.publish_sidebar_feedback("sidebar.error_no_path", cx);
                     cx.notify();
                     return;
                 };
@@ -1745,12 +1778,12 @@ impl NativeDocumentWindow {
             }
             FileMenuAction::CopyPath | FileMenuAction::CopyAbsolutePath => {
                 let Some(path) = self.sidebar_menu_path(&menu.target) else {
-                    self.sidebar.feedback = Some("sidebar.error_no_path");
+                    self.publish_sidebar_feedback("sidebar.error_no_path", cx);
                     cx.notify();
                     return;
                 };
                 let Some(root) = self.sidebar.tree.root().map(Path::to_path_buf) else {
-                    self.sidebar.feedback = Some("sidebar.error_no_path");
+                    self.publish_sidebar_feedback("sidebar.error_no_path", cx);
                     cx.notify();
                     return;
                 };
@@ -1759,10 +1792,10 @@ impl NativeDocumentWindow {
                         let text =
                             path_text(&root, &path, action == FileMenuAction::CopyAbsolutePath);
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        self.sidebar.feedback = Some("sidebar.copy_path_done");
+                        self.publish_sidebar_feedback("sidebar.copy_path_done", cx);
                     }
                     Err(error) => {
-                        self.sidebar.feedback = Some(file_action_feedback(error));
+                        self.publish_sidebar_feedback(file_action_feedback(error), cx);
                     }
                 }
             }
@@ -1773,14 +1806,14 @@ impl NativeDocumentWindow {
             }
             FileMenuAction::Reveal => {
                 let Some(path) = self.sidebar_menu_path(&menu.target) else {
-                    self.sidebar.feedback = Some("sidebar.error_no_path");
+                    self.publish_sidebar_feedback("sidebar.error_no_path", cx);
                     cx.notify();
                     return;
                 };
                 match reveal_request(Some(&path)) {
                     Ok(path) => cx.reveal_path(&path),
                     Err(error) => {
-                        self.sidebar.feedback = Some(file_action_feedback(error));
+                        self.publish_sidebar_feedback(file_action_feedback(error), cx);
                     }
                 }
             }
@@ -1818,7 +1851,7 @@ impl NativeDocumentWindow {
         cx: &mut Context<Self>,
     ) {
         let Some(directory) = self.sidebar_selected_directory() else {
-            self.sidebar.feedback = Some("sidebar.error_no_path");
+            self.publish_sidebar_feedback("sidebar.error_no_path", cx);
             cx.notify();
             return;
         };
@@ -1885,7 +1918,7 @@ impl NativeDocumentWindow {
             return_focus,
             _subscriptions: subscriptions,
         });
-        self.sidebar.feedback = None;
+        self.publish_sidebar_feedback_opt(None, cx);
         field.update(cx, |field, cx| field.focus.focus(window, cx));
         cx.notify();
     }
@@ -2033,7 +2066,7 @@ impl NativeDocumentWindow {
                                 this.sidebar.files_focus.focus(window, cx);
                             }
                         }
-                        this.sidebar.feedback = Some(success);
+                        this.publish_sidebar_feedback(success, cx);
                         this.after_sidebar_file_success(path, window, cx);
                     }
                     Err(error) => {
@@ -2041,7 +2074,7 @@ impl NativeDocumentWindow {
                         if let Some(dialog) = this.sidebar.name_dialog.as_mut() {
                             dialog.error = Some(key);
                         } else {
-                            this.sidebar.feedback = Some(key);
+                            this.publish_sidebar_feedback(key, cx);
                         }
                     }
                 }

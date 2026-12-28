@@ -144,7 +144,7 @@ impl NativeDocumentWindow {
         if let Some(target) = self.selected_table_menu_target() {
             self.open_table_menu(target, point(px(16.0), px(48.0)), window, cx);
         } else {
-            self.state.feedback = Some("document.edit_refused");
+            self.publish_feedback("document.edit_refused", cx);
             cx.notify();
         }
     }
@@ -233,7 +233,7 @@ impl NativeDocumentWindow {
                 ))
             })
         else {
-            self.state.feedback = Some("document.edit_refused");
+            self.publish_feedback("document.edit_refused", cx);
             cx.notify();
             return;
         };

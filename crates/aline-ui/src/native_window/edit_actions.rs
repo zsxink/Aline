@@ -168,13 +168,13 @@ impl ProtectedSourceLocation {
 }
 
 impl NativeDocumentWindow {
-    pub(super) fn show_edit_refusal(&mut self, error: DocError) {
+    pub(super) fn show_edit_refusal(&mut self, error: DocError, cx: &mut Context<Self>) {
         self.protected_source_location = self
             .state
             .session_mut()
             .and_then(|session| session.document_mut())
             .and_then(|document| ProtectedSourceLocation::capture(document, &error));
-        self.state.feedback = Some(edit_error_key(error));
+        self.publish_feedback(edit_error_key(error), cx);
     }
 
     pub(super) fn locate_protected_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -192,7 +192,7 @@ impl NativeDocumentWindow {
             .and_then(|document| location.apply(document));
         match result {
             Ok(anchor) => {
-                self.state.feedback = None;
+                self.publish_feedback_opt(None, cx);
                 self.input_frame = None;
                 self.source_input_site = None;
                 self.visual_input_restore = None;
@@ -216,16 +216,16 @@ impl NativeDocumentWindow {
                                 if let Err(error) =
                                     reader.scroll_to_source(document, anchor.byte_offset())
                                 {
-                                    self.state.feedback = Some(layout_error_key(error));
+                                    self.publish_feedback(layout_error_key(error), cx);
                                 }
                             }
-                            Err(error) => self.state.feedback = Some(layout_error_key(error)),
+                            Err(error) => self.publish_feedback(layout_error_key(error), cx),
                         }
                     }
                 }
                 self.refresh_find(cx);
             }
-            Err(error) => self.state.feedback = Some(edit_error_key(error)),
+            Err(error) => self.publish_feedback(edit_error_key(error), cx),
         }
         cx.notify();
     }
@@ -259,7 +259,7 @@ impl NativeDocumentWindow {
                         .map(VisualInputRestore::new)
                 })
                 .flatten();
-            self.restore_visual_input();
+            self.restore_visual_input(cx);
             self.focus.focus(window, cx);
         }
         if self
@@ -276,7 +276,7 @@ impl NativeDocumentWindow {
         }
     }
 
-    fn restore_visual_input(&mut self) {
+    fn restore_visual_input(&mut self, cx: &mut Context<Self>) {
         let Some(restore) = self.visual_input_restore.take() else {
             return;
         };
@@ -295,7 +295,7 @@ impl NativeDocumentWindow {
             return;
         }
         if let Err(error) = restore.apply(document) {
-            self.state.feedback = Some(edit_error_key(error));
+            self.publish_feedback(edit_error_key(error), cx);
         }
     }
 
@@ -313,9 +313,9 @@ impl NativeDocumentWindow {
             now_millis,
         ) {
             Ok(effect) => {
-                self.state.feedback = None;
+                self.publish_feedback_opt(None, cx);
                 if let Some(key) = effect.notice {
-                    self.state.feedback = Some(key);
+                    self.publish_feedback(key, cx);
                 }
                 if let Some(text) = effect.clipboard
                     && let Some(item) =
@@ -329,7 +329,7 @@ impl NativeDocumentWindow {
                 }
             }
             Err(DocError::ClosedTarget | DocError::ReadOnly) => return,
-            Err(error) => self.show_edit_refusal(error),
+            Err(error) => self.show_edit_refusal(error, cx),
         }
         cx.notify();
     }
@@ -352,7 +352,7 @@ impl NativeDocumentWindow {
             return;
         };
         if let Some(notice) = drop_refusal(document) {
-            self.state.feedback = Some(notice);
+            self.publish_feedback(notice, cx);
             cx.notify();
             return;
         }
@@ -390,7 +390,7 @@ impl NativeDocumentWindow {
                 }
                 let now = u64::try_from(this.started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let (inserted, notice) = batch.insert(document, image_max_bytes(), now);
-                this.state.feedback = notice;
+                this.publish_feedback_opt(notice, cx);
                 if inserted {
                     this.refresh_after_edit(window, cx);
                     this.note_document_activity(window, cx);
@@ -419,7 +419,7 @@ impl NativeDocumentWindow {
         match self.state.queue_refresh() {
             Ok(Some(job)) => self.start_refresh(job, window, cx, delay),
             Ok(None) => {}
-            Err(_) => self.state.feedback = Some("document.refresh_failed"),
+            Err(_) => self.publish_feedback("document.refresh_failed", cx),
         }
     }
 
@@ -469,9 +469,9 @@ impl NativeDocumentWindow {
                 }
                 this.parse_task = None;
                 if let Some((reader, generation, previous)) = prepared {
-                    this.restore_visual_input();
+                    this.restore_visual_input(cx);
                     if this.state.feedback == Some("document.source_input_waiting") {
-                        this.state.feedback = None;
+                        this.publish_feedback_opt(None, cx);
                         if !this.preferences.is_open()
                             && this.find_panel.is_none()
                             && !this.state.close_flow_active()
@@ -484,7 +484,7 @@ impl NativeDocumentWindow {
                         && let Err(error) = reader
                             .scroll_to_source(document, document.core().current_selection().head())
                     {
-                        this.state.feedback = Some(layout_error_key(error));
+                        this.publish_feedback(layout_error_key(error), cx);
                     }
                     reader.schedule_height_hint(window, cx);
                     let old = this

@@ -530,7 +530,7 @@ impl NativeDocumentWindow {
             cx.notify();
             return;
         }
-        if !self.can_change_tab() {
+        if !self.can_change_tab(cx) {
             cx.notify();
             return;
         }

@@ -46,6 +46,7 @@ mod text_field;
 mod theme_assets;
 mod theme_host;
 mod theme_style;
+mod toast;
 mod tokens;
 mod toolbar;
 mod toolbar_icons;
@@ -94,10 +95,10 @@ use aline_markdown::{DiagnosticKind, ParseBudget, ParseConfig, Parsed};
 use aline_plugin::CapabilityId;
 use aline_source::StorageBudget;
 use gpui::{
-    App, Bounds, Context, Entity, ExternalPaths, FocusHandle, Global, Image, KeyBinding, Menu,
-    MenuItem, MouseButton, ObjectFit, PathPromptOptions, Role, ScrollHandle, SharedString,
-    Subscription, Task, Window, WindowAppearance, WindowBounds, WindowHandle, WindowOptions, div,
-    img, prelude::*, px, rgb, rgba, size,
+    AnyElement, App, Bounds, Context, Entity, ExternalPaths, FocusHandle, Global, Image,
+    KeyBinding, Menu, MenuItem, MouseButton, ObjectFit, PathPromptOptions, Role, ScrollHandle,
+    SharedString, Subscription, Task, Window, WindowAppearance, WindowBounds, WindowHandle,
+    WindowOptions, div, img, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::document::{
@@ -794,6 +795,32 @@ impl NativeOpenCoordinator {
         self.window
     }
 
+    /// 提示条写入口：只承载横幅类提示。
+    ///
+    /// 操作结果类提示由窗口侧写入口分流到底部浮层，不进本槽；误写会在
+    /// 调试构建里直接失败，避免同一结果既不出现在浮层又占住横幅。
+    pub(super) fn set_feedback(&mut self, key: &'static str) {
+        debug_assert_eq!(
+            toast::carrier(key),
+            toast::Carrier::Banner,
+            "结果类提示必须走窗口侧 publish_feedback"
+        );
+        self.feedback = Some(key);
+    }
+
+    /// 提示条写入口：可空键；`None` 表示清掉当前条目。
+    pub(super) fn set_feedback_opt(&mut self, key: Option<&'static str>) {
+        match key {
+            Some(key) => self.set_feedback(key),
+            None => self.clear_feedback(),
+        }
+    }
+
+    /// 清掉提示条当前条目；浮层按到期时间自行消失，不在此清除。
+    pub(super) fn clear_feedback(&mut self) {
+        self.feedback = None;
+    }
+
     /// 追加一批待打开路径；同一批保持输入顺序。
     pub(super) fn queue_open_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         self.pending_open_paths.extend(paths);
@@ -936,7 +963,7 @@ impl NativeOpenCoordinator {
         if self.tabs.close(id).is_none() {
             return false;
         }
-        self.feedback = None;
+        self.clear_feedback();
         true
     }
 
@@ -960,24 +987,24 @@ impl NativeOpenCoordinator {
     /// 标签、会话与活动身份在同一方法内一起更新，避免回执投到未插会话的新标签。
     pub(super) fn open_tab(&mut self) -> Option<SessionOwner> {
         if let Some(key) = self.tab_change_blocker() {
-            self.feedback = Some(key);
+            self.set_feedback(key);
             return None;
         }
         let (tab, owner) = match self.tabs.open_markdown() {
             Ok(opened) => opened,
             Err(_) => {
-                self.feedback = Some("document.tab_busy");
+                self.set_feedback("document.tab_busy");
                 return None;
             }
         };
         if self.sessions.insert(owner, self.new_tab_session()).is_err() {
             // 身份由标签宿主单调分配，正常路径不可达；仍回滚标签以保持“标签必有会话”。
             let _ = self.tabs.close(tab);
-            self.feedback = Some("document.tab_busy");
+            self.set_feedback("document.tab_busy");
             return None;
         }
         self.owner = owner;
-        self.feedback = None;
+        self.clear_feedback();
         Some(owner)
     }
 
@@ -994,7 +1021,7 @@ impl NativeOpenCoordinator {
         };
         let owner = entry.owner();
         if let Some(key) = self.tab_change_blocker() {
-            self.feedback = Some(key);
+            self.set_feedback(key);
             return false;
         }
         if !self.tabs.activate(id) {
@@ -1003,7 +1030,7 @@ impl NativeOpenCoordinator {
         if let Some(owner) = owner {
             self.owner = owner;
         }
-        self.feedback = None;
+        self.clear_feedback();
         true
     }
 
@@ -1038,17 +1065,17 @@ impl NativeOpenCoordinator {
     /// 返回 `None` 表示标签变更被拒绝（在途打开、组合或保存），反馈已选定。
     pub(super) fn open_image_tab(&mut self, path: PathBuf) -> Option<TabId> {
         if let Some(key) = self.tab_change_blocker() {
-            self.feedback = Some(key);
+            self.set_feedback(key);
             return None;
         }
         let tab = match self.tabs.open_image(path) {
             Ok(tab) => tab,
             Err(_) => {
-                self.feedback = Some("document.tab_busy");
+                self.set_feedback("document.tab_busy");
                 return None;
             }
         };
-        self.feedback = None;
+        self.clear_feedback();
         Some(tab)
     }
 
@@ -1298,7 +1325,7 @@ impl NativeOpenCoordinator {
         {
             let _ = self.activate_tab(tab);
         }
-        self.feedback = save_stop_feedback(stopped.reason());
+        self.set_feedback_opt(save_stop_feedback(stopped.reason()));
     }
 
     /// 标记挂起的关闭保存已交给写盘；选择目标等阶段仍为未开始。
@@ -1750,7 +1777,7 @@ impl NativeOpenCoordinator {
     /// 请求保存指定文档；返回 Some(job) 时窗口负责后台执行。
     pub(super) fn request_save_at(&mut self, owner: SessionOwner) -> Option<SaveJob> {
         if !matches!(self.save_host, SaveHost::Idle) {
-            self.feedback = Some("document.save_busy");
+            self.set_feedback("document.save_busy");
             return None;
         }
         let Some(document) = self
@@ -1758,7 +1785,7 @@ impl NativeOpenCoordinator {
             .session_mut(owner)
             .and_then(|session| session.document_mut())
         else {
-            self.feedback = Some("document.save_unavailable");
+            self.set_feedback("document.save_unavailable");
             return None;
         };
         match document.request_save_command() {
@@ -1768,16 +1795,16 @@ impl NativeOpenCoordinator {
                     automatic: false,
                 };
                 // 成功进入执行即清除旧错误提示，避免过期反馈留在通知区。
-                self.feedback = None;
+                self.clear_feedback();
                 Some(job)
             }
             SaveCommand::Wait(handle) => {
                 self.save_host = SaveHost::Waiting(handle);
-                self.feedback = Some("document.save_waiting");
+                self.set_feedback("document.save_waiting");
                 None
             }
             SaveCommand::Rejected(rejection) => {
-                self.feedback = Some(save_rejection_key(rejection));
+                self.set_feedback(save_rejection_key(rejection));
                 None
             }
         }
@@ -1803,7 +1830,7 @@ impl NativeOpenCoordinator {
                     automatic: true,
                 };
                 // 与手工保存一致：进入执行即清除旧错误提示。
-                self.feedback = None;
+                self.clear_feedback();
                 Some(job)
             }
             SaveCommand::Wait(handle) => {
@@ -1866,7 +1893,7 @@ impl NativeOpenCoordinator {
                 .and_then(|session| session.document_mut())
                 .filter(|document| document.core().document_id() == &document_id)
                 .map(|document| document.edit_core()?.request_cancel_wait(handle));
-            self.feedback = Some(if matches!(result, Some(Ok(()))) {
+            self.set_feedback(if matches!(result, Some(Ok(()))) {
                 "document.save_cancelled"
             } else {
                 "document.save_failed"
@@ -1875,7 +1902,7 @@ impl NativeOpenCoordinator {
         }
         if matches!(self.save_host, SaveHost::ReadyTarget(_)) {
             self.save_host = SaveHost::Idle;
-            self.feedback = Some("document.save_cancelled");
+            self.set_feedback("document.save_cancelled");
             return true;
         }
         if matches!(self.save_host, SaveHost::Running { .. }) {
@@ -1892,7 +1919,7 @@ impl NativeOpenCoordinator {
             }
             document.cancel_association();
             self.save_host = SaveHost::Idle;
-            self.feedback = Some("document.save_cancelled");
+            self.set_feedback("document.save_cancelled");
             return true;
         }
         let SaveHost::Waiting(handle) = self.save_host else {
@@ -1906,7 +1933,7 @@ impl NativeOpenCoordinator {
             && document.association_wait_matches(handle)
         {
             document.cancel_association();
-            self.feedback = Some("document.save_cancelled");
+            self.set_feedback("document.save_cancelled");
             return true;
         }
         let result = match self
@@ -1918,11 +1945,11 @@ impl NativeOpenCoordinator {
         };
         match result {
             Ok(()) => {
-                self.feedback = Some("document.save_cancelled");
+                self.set_feedback("document.save_cancelled");
                 true
             }
             Err(_) => {
-                self.feedback = Some("document.save_failed");
+                self.set_feedback("document.save_failed");
                 false
             }
         }
@@ -1959,11 +1986,11 @@ impl NativeOpenCoordinator {
             if matches!(result, Some(Ok(_))) {
                 let kind = request.kind;
                 self.save_host = SaveHost::ReadyTarget(request);
-                self.feedback = None;
+                self.clear_feedback();
                 return Some(SaveIntent::ChooseTarget(kind));
             }
             self.save_host = SaveHost::Idle;
-            self.feedback = Some("document.save_failed");
+            self.set_feedback("document.save_failed");
             return None;
         }
         let SaveHost::Waiting(handle) = self.save_host else {
@@ -1979,7 +2006,7 @@ impl NativeOpenCoordinator {
             Some(_) => None,
             None => {
                 self.save_host = SaveHost::Idle;
-                self.feedback = Some("document.save_failed");
+                self.set_feedback("document.save_failed");
                 return None;
             }
         };
@@ -1992,18 +2019,18 @@ impl NativeOpenCoordinator {
                         owner: self.owner,
                         automatic: false,
                     };
-                    self.feedback = None;
+                    self.clear_feedback();
                     Some(SaveIntent::Migrate(job))
                 }
                 AssociationCommand::Save(command) => self.apply_save_command(command),
                 AssociationCommand::Wait(_) => {
                     self.save_host = SaveHost::Idle;
-                    self.feedback = Some("document.save_failed");
+                    self.set_feedback("document.save_failed");
                     None
                 }
                 AssociationCommand::Rejected(rejection) => {
                     self.save_host = SaveHost::Idle;
-                    self.feedback = Some(save_rejection_key(rejection));
+                    self.set_feedback(save_rejection_key(rejection));
                     None
                 }
             };
@@ -2013,7 +2040,7 @@ impl NativeOpenCoordinator {
             .and_then(|session| session.document_mut())
         else {
             self.save_host = SaveHost::Idle;
-            self.feedback = Some("document.save_failed");
+            self.set_feedback("document.save_failed");
             return None;
         };
         match document.finish_save_wait_command(handle, outcome, now_millis) {
@@ -2022,18 +2049,18 @@ impl NativeOpenCoordinator {
                     owner: self.owner,
                     automatic: false,
                 };
-                self.feedback = None;
+                self.clear_feedback();
                 Some(SaveIntent::Save(job))
             }
             // 自然结束后不可能再次进入等待；按内部失败落回空闲。
             SaveCommand::Wait(_) => {
                 self.save_host = SaveHost::Idle;
-                self.feedback = Some("document.save_failed");
+                self.set_feedback("document.save_failed");
                 None
             }
             SaveCommand::Rejected(rejection) => {
                 self.save_host = SaveHost::Idle;
-                self.feedback = Some(save_rejection_key(rejection));
+                self.set_feedback(save_rejection_key(rejection));
                 None
             }
         }
@@ -2142,7 +2169,7 @@ impl NativeOpenCoordinator {
             });
         let plan = target_dialog_plan(current, home);
         if plan.is_none() {
-            self.feedback = Some("document.save_target_failed");
+            self.set_feedback("document.save_target_failed");
         }
         plan
     }
@@ -2172,16 +2199,16 @@ impl NativeOpenCoordinator {
             feedback,
         } = runtime;
         if let Some(key) = feedback {
-            self.feedback = Some(key);
+            self.set_feedback(key);
         }
         let config = config?;
         let store = config.store.clone();
         let Some(session) = self.session_mut() else {
-            self.feedback = Some("document.recovery_disabled");
+            self.set_feedback("document.recovery_disabled");
             return None;
         };
         if session.configure_recovery(Some(config.clone())).is_err() {
-            self.feedback = Some("document.recovery_disabled");
+            self.set_feedback("document.recovery_disabled");
             return None;
         }
         session.configure_temp_root(temp_root.clone());
@@ -2196,14 +2223,14 @@ impl NativeOpenCoordinator {
         let installed = self.panel.install_scan(generation, scan);
         // 扫描成功本身静默；只在面板给出反馈键时覆盖，避免清掉启动期的工作区诊断。
         if installed && let Some(key) = self.panel.feedback_key() {
-            self.feedback = Some(key);
+            self.set_feedback(key);
         }
         installed
     }
 
     /// 启动扫描失败：提示一次，不自动循环重扫；是否重试由应用级所有者裁决。
     pub(super) fn startup_scan_failed(&mut self) {
-        self.feedback = Some("document.recovery_scan_failed");
+        self.set_feedback("document.recovery_scan_failed");
     }
 
     /// 手工保存入口：无目标时请求选择器，待重试迁移优先重试。
@@ -2211,14 +2238,14 @@ impl NativeOpenCoordinator {
     /// 无目标且组合未结束时等待平台自然结束，再打开目标选择器。
     pub(super) fn request_save_intent(&mut self) -> Option<SaveIntent> {
         if !matches!(self.save_host, SaveHost::Idle) {
-            self.feedback = Some("document.save_busy");
+            self.set_feedback("document.save_busy");
             return None;
         }
         let Some(document) = self
             .session_mut()
             .and_then(|session| session.document_mut())
         else {
-            self.feedback = Some("document.save_unavailable");
+            self.set_feedback("document.save_unavailable");
             return None;
         };
         if document.core().composition().is_some() && document.save_target_required() {
@@ -2233,14 +2260,14 @@ impl NativeOpenCoordinator {
     /// 组合未结束时仅登记可取消等待，平台自然结束后才请求位置选择器。
     pub(super) fn request_save_as_intent(&mut self) -> Option<SaveIntent> {
         if !matches!(self.save_host, SaveHost::Idle) {
-            self.feedback = Some("document.save_busy");
+            self.set_feedback("document.save_busy");
             return None;
         }
         let Some(document) = self
             .session_mut()
             .and_then(|session| session.document_mut())
         else {
-            self.feedback = Some("document.save_unavailable");
+            self.set_feedback("document.save_unavailable");
             return None;
         };
         if document.core().composition().is_some() {
@@ -2270,9 +2297,9 @@ impl NativeOpenCoordinator {
         {
             Ok(handle) => {
                 self.save_host = SaveHost::WaitingTarget { handle, request };
-                self.feedback = Some("document.save_waiting");
+                self.set_feedback("document.save_waiting");
             }
-            Err(_) => self.feedback = Some("document.save_failed"),
+            Err(_) => self.set_feedback("document.save_failed"),
         }
         None
     }
@@ -2331,11 +2358,11 @@ impl NativeOpenCoordinator {
             {
                 Ok(handle) => {
                     self.save_host = SaveHost::WaitingTarget { handle, request };
-                    self.feedback = Some("document.save_waiting");
+                    self.set_feedback("document.save_waiting");
                 }
                 Err(_) => {
                     self.save_host = SaveHost::Idle;
-                    self.feedback = Some("document.save_failed");
+                    self.set_feedback("document.save_failed");
                 }
             }
             return None;
@@ -2382,16 +2409,16 @@ impl NativeOpenCoordinator {
                     owner: self.owner,
                     automatic: false,
                 };
-                self.feedback = None;
+                self.clear_feedback();
                 Some(SaveIntent::Save(job))
             }
             SaveCommand::Wait(handle) => {
                 self.save_host = SaveHost::Waiting(handle);
-                self.feedback = Some("document.save_waiting");
+                self.set_feedback("document.save_waiting");
                 None
             }
             SaveCommand::Rejected(rejection) => {
-                self.feedback = Some(save_rejection_key(rejection));
+                self.set_feedback(save_rejection_key(rejection));
                 None
             }
         }
@@ -2403,7 +2430,7 @@ impl NativeOpenCoordinator {
             .session_mut()
             .and_then(|session| session.document_mut())
         else {
-            self.feedback = Some("document.save_unavailable");
+            self.set_feedback("document.save_unavailable");
             return None;
         };
         match document.retry_association() {
@@ -2412,7 +2439,7 @@ impl NativeOpenCoordinator {
                     owner: self.owner,
                     automatic: false,
                 };
-                self.feedback = None;
+                self.clear_feedback();
                 Some(SaveIntent::Migrate(job))
             }
             Ok(AssociationStep::Write(job)) => {
@@ -2420,16 +2447,16 @@ impl NativeOpenCoordinator {
                     owner: self.owner,
                     automatic: false,
                 };
-                self.feedback = None;
+                self.clear_feedback();
                 Some(SaveIntent::Save(job))
             }
             Ok(AssociationStep::Settled(outcome)) => {
                 self.save_host = SaveHost::Idle;
-                self.feedback = association_outcome_key(outcome);
+                self.set_feedback_opt(association_outcome_key(outcome));
                 None
             }
             Err(rejection) => {
-                self.feedback = Some(save_rejection_key(rejection));
+                self.set_feedback(save_rejection_key(rejection));
                 None
             }
         }
@@ -2444,11 +2471,11 @@ impl NativeOpenCoordinator {
     ) -> Option<SaveIntent> {
         let target = match selection {
             Err(()) => {
-                self.feedback = Some("document.save_target_failed");
+                self.set_feedback("document.save_target_failed");
                 return None;
             }
             Ok(None) => {
-                self.feedback = Some("document.save_cancelled");
+                self.set_feedback("document.save_cancelled");
                 return None;
             }
             Ok(Some(path)) => path,
@@ -2457,7 +2484,7 @@ impl NativeOpenCoordinator {
             .session_mut()
             .and_then(|session| session.document_mut())
         else {
-            self.feedback = Some("document.save_unavailable");
+            self.set_feedback("document.save_unavailable");
             return None;
         };
         match document.begin_association_save(kind, target, now_millis) {
@@ -2466,17 +2493,17 @@ impl NativeOpenCoordinator {
                     owner: self.owner,
                     automatic: false,
                 };
-                self.feedback = None;
+                self.clear_feedback();
                 Some(SaveIntent::Migrate(job))
             }
             AssociationCommand::Wait(handle) => {
                 self.save_host = SaveHost::Waiting(handle);
-                self.feedback = Some("document.save_waiting");
+                self.set_feedback("document.save_waiting");
                 None
             }
             AssociationCommand::Save(command) => self.apply_save_command(command),
             AssociationCommand::Rejected(rejection) => {
-                self.feedback = Some(save_rejection_key(rejection));
+                self.set_feedback(save_rejection_key(rejection));
                 None
             }
         }
@@ -2502,7 +2529,7 @@ impl NativeOpenCoordinator {
                     owner: self.owner,
                     automatic: false,
                 };
-                self.feedback = None;
+                self.clear_feedback();
                 Some(SaveIntent::Save(job))
             }
             AssociationStep::Settled(AssociationOutcome::Stale) => {
@@ -2512,7 +2539,7 @@ impl NativeOpenCoordinator {
             }
             AssociationStep::Settled(outcome) => {
                 self.save_host = SaveHost::Idle;
-                self.feedback = association_outcome_key(outcome);
+                self.set_feedback_opt(association_outcome_key(outcome));
                 None
             }
         }
@@ -2547,7 +2574,7 @@ impl NativeOpenCoordinator {
             .and_then(|session| session.document_mut())
         else {
             if intent != ExternalCheckIntent::Focus {
-                self.feedback = Some("document.save_unavailable");
+                self.set_feedback("document.save_unavailable");
             }
             return None;
         };
@@ -2555,13 +2582,13 @@ impl NativeOpenCoordinator {
             ExternalCheckCommand::Run(job) => {
                 self.external_checking = true;
                 if intent != ExternalCheckIntent::Focus {
-                    self.feedback = None;
+                    self.clear_feedback();
                 }
                 Some(job)
             }
             ExternalCheckCommand::Rejected(rejection) => {
                 if intent != ExternalCheckIntent::Focus {
-                    self.feedback = Some(external_rejection_key(rejection));
+                    self.set_feedback(external_rejection_key(rejection));
                 }
                 None
             }
@@ -2654,7 +2681,7 @@ impl NativeOpenCoordinator {
             .and_then(|session| session.document())
             .is_some_and(|document| document.core().composition().is_some());
         if composing {
-            self.feedback = Some("document.composition_pending");
+            self.set_feedback("document.composition_pending");
         }
         composing
     }
@@ -2668,7 +2695,7 @@ impl NativeOpenCoordinator {
             .request_open()?;
         self.invalidate_target_selection();
         self.queued = None;
-        self.feedback = None;
+        self.clear_feedback();
         self.return_focus = false;
         Ok(request)
     }
@@ -2823,7 +2850,7 @@ impl NativeOpenCoordinator {
     /// 成功与正常跳过保持静默；只有 Some 反馈键才写入通知区。
     pub(super) fn apply_recovery_feedback(&mut self, feedback: Option<&'static str>) {
         if let Some(key) = feedback {
-            self.feedback = Some(key);
+            self.set_feedback(key);
         }
     }
 
@@ -2838,7 +2865,7 @@ impl NativeOpenCoordinator {
                 if let Some(session) = self.session_mut()
                     && session.cancel_open(request)
                 {
-                    self.feedback = Some("open_error.dialog");
+                    self.set_feedback("open_error.dialog");
                     self.return_focus = !self.closed;
                 }
                 return None;
@@ -2848,13 +2875,13 @@ impl NativeOpenCoordinator {
         match session.accept_selection(request, selection) {
             Ok(job) => {
                 self.return_focus = !self.closed;
-                self.feedback = None;
+                self.clear_feedback();
                 self.queued = job;
                 self.take_next_read()
             }
             Err(OpenError::StaleRequest | OpenError::ClosedWindow) => None,
             Err(error) => {
-                self.feedback = Some(open_error_key(&error));
+                self.set_feedback(open_error_key(&error));
                 self.return_focus = !self.closed;
                 None
             }
@@ -2869,7 +2896,7 @@ impl NativeOpenCoordinator {
                 self.take_next_read()
             }
             Err(error) => {
-                self.feedback = Some(open_error_key(&error));
+                self.set_feedback(open_error_key(&error));
                 None
             }
         }
@@ -2906,15 +2933,15 @@ impl NativeOpenCoordinator {
         let prepared = match result {
             Ok((_, Some((prepared, reason)))) => {
                 self.queued_refresh = None;
-                self.feedback = reason;
+                self.set_feedback_opt(reason);
                 Some(prepared)
             }
             Ok((OpenDisposition::Failed(error), None)) => {
-                self.feedback = Some(open_error_key(&error));
+                self.set_feedback(open_error_key(&error));
                 None
             }
             Ok((OpenDisposition::RejectedUnresolvedDocument, None)) => {
-                self.feedback = Some(
+                self.set_feedback(
                     self.session()
                         .map_or("document.close_save_failed", |session| {
                             session.close_blocked_key()
@@ -2923,7 +2950,7 @@ impl NativeOpenCoordinator {
                 None
             }
             Err(key) => {
-                self.feedback = Some(key);
+                self.set_feedback(key);
                 None
             }
             Ok((_, None)) => None,
@@ -2957,11 +2984,11 @@ impl NativeOpenCoordinator {
         // 迟到完成也不得重开文档。
         self.panel.invalidate_restore();
         if unsettled_input {
-            self.feedback = Some("document.close_pending_changes");
+            self.set_feedback("document.close_pending_changes");
             return Err(());
         }
         let Some(session) = self.session_mut() else {
-            self.feedback = Some("document.close_save_failed");
+            self.set_feedback("document.close_save_failed");
             return Err(());
         };
         match session.close_document_with(before_close) {
@@ -2970,14 +2997,14 @@ impl NativeOpenCoordinator {
                 self.queued = None;
                 self.queued_refresh = None;
                 self.open_return_tab = None;
-                self.feedback = None;
+                self.clear_feedback();
                 self.return_focus = false;
                 Ok(value)
             }
             Err(crate::CloseDisposition::Refused) => {
                 // 拒绝原因决定用户能做什么：保存失败可重试，冲突需先处理，
                 // 不确定发布只能另存为；不能统一提示为「有未结算编辑」。
-                self.feedback = Some(
+                self.set_feedback(
                     self.session()
                         .map_or("document.close_save_failed", |session| {
                             session.close_blocked_key()
@@ -3012,7 +3039,7 @@ impl NativeOpenCoordinator {
                 if let Some(session) = self.session_mut()
                     && session.cancel_open(request)
                 {
-                    self.feedback = Some("open_error.preview_blocked");
+                    self.set_feedback("open_error.preview_blocked");
                     self.return_focus = !self.closed;
                 }
                 return DialogOutcome::Rejected;
@@ -3020,7 +3047,7 @@ impl NativeOpenCoordinator {
             if let Some(session) = self.session_mut()
                 && session.cancel_open(request)
             {
-                self.feedback = None;
+                self.clear_feedback();
                 self.return_focus = !self.closed;
                 return DialogOutcome::Preview(paths[0].clone());
             }
@@ -4113,6 +4140,10 @@ struct NativeDocumentWindow {
     tab_list_open: bool,
     /// 文件/大纲侧栏：偏好、树、扫描队列、揭示与拖宽锚点。
     sidebar: workspace_sidebar::WorkspaceSidebar,
+    /// 操作结果浮层队列；与提示条槽互不影响，各自消长。
+    toasts: toast::ToastQueue,
+    /// 已安排的浮层到期时刻；用于避免重复安排定时器。
+    toast_expiry_at: Option<Instant>,
 }
 
 impl NativeDocumentWindow {
@@ -4179,11 +4210,11 @@ impl NativeDocumentWindow {
         if let Some(image_settings) = preferences::image_settings(&settings.images.directory) {
             state.publish_image_settings(image_settings);
         }
-        state.feedback = match fonts.status() {
+        state.set_feedback_opt(match fonts.status() {
             FontStatus::RegisterFailed | FontStatus::Rejected => Some("font.register_failed"),
             FontStatus::FamilyMissing => Some("font.family_missing"),
             FontStatus::System | FontStatus::Active => None,
-        };
+        });
         let content_plugins = code_palette::ContentPluginConfig {
             plugins: settings.plugins,
             highlight: settings.highlight,
@@ -4288,12 +4319,14 @@ impl NativeDocumentWindow {
             tab_reveal: tab_bar::TabReveal::default(),
             tab_list_open: false,
             sidebar: workspace_sidebar::WorkspaceSidebar::new(sidebar_focus, sidebar_subscriptions),
+            toasts: toast::ToastQueue::new(),
+            toast_expiry_at: None,
         };
         state.apply_workspace_startup(&workspace, window, cx);
         let initial_notice = initial_open.first_notice();
         state.state.queue_open_paths(initial_open.paths);
         if let Some(notice) = initial_notice {
-            state.state.feedback = Some(notice);
+            state.publish_feedback(notice, cx);
         }
         if state.probe.is_some() {
             cx.spawn_in(window, async move |weak, cx| {
@@ -4460,7 +4493,7 @@ impl NativeDocumentWindow {
         match self.state.request_open() {
             Ok(request) => Some(request),
             Err(error) => {
-                self.state.feedback = Some(open_error_key(&error));
+                self.publish_feedback(open_error_key(&error), cx);
                 cx.notify();
                 None
             }
@@ -4487,14 +4520,14 @@ impl NativeDocumentWindow {
             InitialOpen::default(),
         ) {
             eprintln!("m5-new-window open failed: {error}");
-            self.state.feedback = Some("startup.window_failed");
+            self.publish_feedback("startup.window_failed", cx);
             cx.notify();
         }
     }
 
     /// 新建空标签；切换与新建共用未结算输入检查，避免切走时丢键。
     fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_change_tab() {
+        if !self.can_change_tab(cx) {
             cx.notify();
             return;
         }
@@ -4515,7 +4548,7 @@ impl NativeDocumentWindow {
 
     /// 循环切换相邻标签；单标签时没有目标，保持原状。
     fn switch_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_change_tab() {
+        if !self.can_change_tab(cx) {
             cx.notify();
             return;
         }
@@ -4530,9 +4563,9 @@ impl NativeDocumentWindow {
     }
 
     /// 标签切换前置检查：在途输入先落定，拒绝时给出统一反馈。
-    fn can_change_tab(&mut self) -> bool {
+    fn can_change_tab(&mut self, cx: &mut Context<Self>) -> bool {
         if self.has_unsettled_input() {
-            self.state.feedback = Some("document.tab_busy");
+            self.publish_feedback("document.tab_busy", cx);
             return false;
         }
         true
@@ -4547,11 +4580,11 @@ impl NativeDocumentWindow {
 
     fn new_document(&mut self, _: &NewDocument, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.save_busy() {
-            self.state.feedback = Some("document.save_busy");
+            self.publish_feedback("document.save_busy", cx);
             cx.notify();
             return;
         }
-        if !self.can_change_tab() {
+        if !self.can_change_tab(cx) {
             cx.notify();
             return;
         }
@@ -4577,7 +4610,7 @@ impl NativeDocumentWindow {
     }
 
     fn open_document(&mut self, _: &OpenDocument, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_change_tab() {
+        if !self.can_change_tab(cx) {
             cx.notify();
             return;
         }
@@ -4726,7 +4759,7 @@ impl NativeDocumentWindow {
                 }
                 OpenRoute::DuplicateOfEarlier => {}
                 OpenRoute::Pending => {
-                    self.state.feedback = Some("document.tab_busy");
+                    self.publish_feedback("document.tab_busy", cx);
                     rejected = Some("open-target-pending");
                     cx.notify();
                 }
@@ -4767,7 +4800,7 @@ impl NativeDocumentWindow {
     ) -> bool {
         // 重复打开活动标签只应定位窗口，不能清掉该标签正在组合的输入。
         if self.state.active_tab() != Some(tab) {
-            if !self.can_change_tab() || !self.state.activate_tab(tab) {
+            if !self.can_change_tab(cx) || !self.state.activate_tab(tab) {
                 cx.notify();
                 return false;
             }
@@ -4806,7 +4839,7 @@ impl NativeDocumentWindow {
             Ok(tab) => Some((window_id, tab)),
             Err(error) => {
                 eprintln!("m5-external-open window failed: {error}");
-                self.state.feedback = Some("startup.window_failed");
+                self.publish_feedback("startup.window_failed", cx);
                 cx.notify();
                 None
             }
@@ -4819,7 +4852,7 @@ impl NativeDocumentWindow {
             return;
         }
         while let Some(path) = self.state.next_pending_open() {
-            if !self.can_change_tab() {
+            if !self.can_change_tab(cx) {
                 self.state.requeue_pending_open(path);
                 return;
             }
@@ -4876,7 +4909,7 @@ impl NativeDocumentWindow {
                 OpenRequestPayload::Inputs(_) => {
                     let resolved = crate::resolve_open_inputs(batch.inputs(), &cwd);
                     if let Some(rejected) = resolved.rejected().first() {
-                        self.state.feedback = Some(open_input_error_key(rejected.error()));
+                        self.publish_feedback(open_input_error_key(rejected.error()), cx);
                     }
                     if resolved.accepted().is_empty() {
                         let detail = resolved
@@ -4923,7 +4956,7 @@ impl NativeDocumentWindow {
             return;
         }
         let Some(generation) = self.next_reader_generation.checked_add(1) else {
-            self.state.feedback = Some("open_error.internal");
+            self.publish_feedback("open_error.internal", cx);
             cx.notify();
             return;
         };
@@ -4982,7 +5015,7 @@ impl NativeDocumentWindow {
                     self.refresh_after_source_resume(window, cx);
                     let resumed = self.resume_source_input();
                     if !resumed && self.state.feedback.is_none() {
-                        self.state.feedback = Some("document.source_input_waiting");
+                        self.publish_feedback("document.source_input_waiting", cx);
                     }
                 } else {
                     self.discard_active_suspended_source_input();
@@ -4993,7 +5026,7 @@ impl NativeDocumentWindow {
                 // 布局失败保留会话；提示错误而不是伪造空文档。
                 self.reader = None;
                 self.loaded_name = None;
-                self.state.feedback = Some(layout_error_key(error));
+                self.publish_feedback(layout_error_key(error), cx);
                 window.set_window_title(self.copy.title.as_ref());
                 self.refresh_find(cx);
             }
@@ -5539,7 +5572,7 @@ impl NativeDocumentWindow {
         let action = progress.action().clone();
         if !matches!(action, CloseFlowAction::Stopped(_)) {
             // 关闭序列的中间状态不再显示上一轮保存成功等旧反馈。
-            self.state.feedback = None;
+            self.publish_feedback_opt(None, cx);
         }
         let mut closed_any = false;
         let mut active_closed = false;
@@ -5774,7 +5807,7 @@ impl NativeDocumentWindow {
     /// 打开图片：建立或复用标签，随后按该标签的视口开始加载。
     fn open_image(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if !self.preview_enabled() {
-            self.state.feedback = Some("open_error.preview_blocked");
+            self.publish_feedback("open_error.preview_blocked", cx);
             self.update_menu(cx);
             cx.notify();
             return;
@@ -5817,7 +5850,7 @@ impl NativeDocumentWindow {
                             let _ = slot.accept_failed(request, PreviewFailure::Io);
                         }
                     }
-                    self.state.feedback = Some(PreviewFailure::Io.key());
+                    self.publish_feedback(PreviewFailure::Io.key(), cx);
                 }
             }
         }
@@ -5975,7 +6008,7 @@ impl NativeDocumentWindow {
     /// 失败后按当前文件版本重试该标签。
     fn retry_preview(&mut self, tab: TabId, window: &mut Window, cx: &mut Context<Self>) {
         if !self.preview_enabled() {
-            self.state.feedback = Some("open_error.preview_blocked");
+            self.publish_feedback("open_error.preview_blocked", cx);
             cx.notify();
             return;
         }
@@ -5986,7 +6019,7 @@ impl NativeDocumentWindow {
             return;
         };
         let Some(version) = file_version(&path) else {
-            self.state.feedback = Some(PreviewFailure::Io.key());
+            self.publish_feedback(PreviewFailure::Io.key(), cx);
             cx.notify();
             return;
         };
@@ -6035,7 +6068,7 @@ impl NativeDocumentWindow {
             PreviewControl::ZoomIn => {
                 let outcome = self.image_tabs.slot_mut(tab).and_then(PreviewSlot::zoom_in);
                 if outcome.is_some_and(|outcome| outcome.at_limit) {
-                    self.state.feedback = Some("preview.zoom_limit");
+                    self.publish_feedback("preview.zoom_limit", cx);
                 }
             }
             PreviewControl::ZoomOut => {
@@ -6044,7 +6077,7 @@ impl NativeDocumentWindow {
                     .slot_mut(tab)
                     .and_then(PreviewSlot::zoom_out);
                 if outcome.is_some_and(|outcome| outcome.at_limit) {
-                    self.state.feedback = Some("preview.zoom_limit");
+                    self.publish_feedback("preview.zoom_limit", cx);
                 }
             }
             PreviewControl::Retry => self.retry_preview(tab, window, cx),
@@ -6346,7 +6379,7 @@ impl NativeDocumentWindow {
                     PreviewEnable::Idle => {}
                     PreviewEnable::Failed(failure) => {
                         self.remove_image_runtime(outcome.tab);
-                        self.state.feedback = Some(failure.key());
+                        self.publish_feedback(failure.key(), cx);
                     }
                     PreviewEnable::Loading(request) => {
                         if let Some(version) = outcome.version {
@@ -6573,7 +6606,7 @@ impl NativeDocumentWindow {
                     this.feed_close_flow_save_outcome(owner, outcome, window, cx);
                 }
                 if taken {
-                    this.state.feedback = Some("document.save_target_taken");
+                    this.publish_feedback("document.save_target_taken", cx);
                 }
                 if let Some(focus) = this.dialog_return_focus.take().or(return_focus.clone()) {
                     focus.focus(window, cx);
@@ -6657,7 +6690,7 @@ impl NativeDocumentWindow {
                     .state
                     .external_check_finished(owner, completion, now_millis);
                 if let Some(key) = outcome.feedback {
-                    this.state.feedback = Some(key);
+                    this.publish_feedback(key, cx);
                 }
                 if active && outcome.refresh {
                     this.refresh_after_edit(window, cx);
@@ -7016,7 +7049,7 @@ impl NativeDocumentWindow {
                     this.loaded_name = Some(name);
                 }
                 if let Some(key) = settlement.feedback {
-                    this.state.feedback = Some(key);
+                    this.publish_feedback(key, cx);
                 }
                 // 首次关联成功后才创建恢复会话：宿主在此消费一次布防。
                 if active && this.state.take_recovery_pending_arm() {
@@ -7139,14 +7172,14 @@ impl NativeDocumentWindow {
                     self.state.panel.cancel_confirmation();
                     self.recovery_claim_refused(cx);
                 } else {
-                    self.state.feedback = self.state.panel.feedback_key();
+                    self.publish_feedback_opt(self.state.panel.feedback_key(), cx);
                     self.sync_recovery_claims(cx);
                     self.update_menu(cx);
                     cx.notify();
                 }
             }
             RecoveryPanelStep::Recovered(_) => {
-                self.state.feedback = self.state.panel.feedback_key();
+                self.publish_feedback_opt(self.state.panel.feedback_key(), cx);
                 self.sync_recovery_claims(cx);
                 self.update_menu(cx);
                 cx.notify();
@@ -7157,7 +7190,7 @@ impl NativeDocumentWindow {
     /// 认领被拒后的统一反馈：面板状态已回退，只报告并刷新界面。
     fn recovery_claim_refused(&mut self, cx: &mut Context<Self>) {
         self.sync_recovery_claims(cx);
-        self.state.feedback = Some("document.recovery_claimed");
+        self.publish_feedback("document.recovery_claimed", cx);
         self.update_menu(cx);
         cx.notify();
     }
@@ -7202,7 +7235,7 @@ impl NativeDocumentWindow {
                         this.open_recovered_document(document, restored, window, cx);
                     }
                     _ => {
-                        this.state.feedback = this.state.panel.feedback_key();
+                        this.publish_feedback_opt(this.state.panel.feedback_key(), cx);
                         this.update_menu(cx);
                         cx.notify();
                     }
@@ -7225,7 +7258,7 @@ impl NativeDocumentWindow {
                 this.recovery_panel_task = None;
                 this.state.panel.discard_finished(completion);
                 this.sync_recovery_claims(cx);
-                this.state.feedback = this.state.panel.feedback_key();
+                this.publish_feedback_opt(this.state.panel.feedback_key(), cx);
                 this.update_menu(cx);
                 cx.notify();
             });
@@ -7287,7 +7320,7 @@ impl NativeDocumentWindow {
                     window.set_window_title(name.as_ref());
                 }
                 self.refresh_find(cx);
-                self.state.feedback = Some("document.recovery_restored");
+                self.publish_feedback("document.recovery_restored", cx);
                 if let (Some(evidence), Some(adopted)) = (
                     &self.evidence,
                     self.state.session().and_then(|session| session.document()),
@@ -7310,7 +7343,7 @@ impl NativeDocumentWindow {
             Some(Ok((_, None))) => {}
             Some(Err(_)) | None => {
                 self.state.panel.restore_open_failed(document);
-                self.state.feedback = Some("document.recovery_restore_failed");
+                self.publish_feedback("document.recovery_restore_failed", cx);
             }
         }
         self.update_menu(cx);
@@ -7358,7 +7391,7 @@ impl NativeDocumentWindow {
         // 文档已替换或旧任务属于旧文档：两者都作废，晚到结果还会按身份再拒绝。
         self.invalidate_statistics();
         let Some(source) = source else {
-            self.state.feedback = Some("open_error.internal");
+            self.publish_feedback("open_error.internal", cx);
             return;
         };
         let work = cx
@@ -7380,7 +7413,7 @@ impl NativeDocumentWindow {
                     Ok((characters, lines)) => {
                         this.statistics = Some((expected.clone(), characters, lines));
                     }
-                    Err(_) => this.state.feedback = Some("open_error.internal"),
+                    Err(_) => this.publish_feedback("open_error.internal", cx),
                 }
                 this.statistics_task = None;
                 cx.notify();
@@ -7397,16 +7430,16 @@ impl NativeDocumentWindow {
         {
             let before = document.core().mode();
             match document.switch_mode(mode) {
-                Err(error) => self.state.feedback = Some(edit_error_key(error)),
+                Err(error) => self.publish_feedback(edit_error_key(error), cx),
                 Ok(ModeSwitchOutcome::Deferred) => {
-                    self.state.feedback = Some("document.composition_pending");
+                    self.publish_feedback("document.composition_pending", cx);
                 }
                 Ok(ModeSwitchOutcome::Ready) => {
                     if let Some(evidence) = &self.evidence {
                         evidence.borrow_mut().switching(before, mode);
                     }
                     if self.state.feedback == Some(LARGE_SOURCE_REASON_KEY) {
-                        self.state.feedback = None;
+                        self.publish_feedback_opt(None, cx);
                     }
                 }
             }
@@ -7464,7 +7497,7 @@ impl NativeDocumentWindow {
             reader.schedule_height_hint(window, cx);
         }
         if let Some(error) = error {
-            self.state.feedback = Some(layout_error_key(error));
+            self.publish_feedback(layout_error_key(error), cx);
         }
         cx.notify();
     }
@@ -7738,7 +7771,7 @@ impl NativeDocumentWindow {
                 .capture_any_mouse_down(|_, window, _| window.prevent_default())
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let _ = dismiss.update(cx, |this, cx| {
-                        this.state.feedback = Some("document.composition_pending");
+                        this.publish_feedback("document.composition_pending", cx);
                         cx.notify();
                     });
                 })
@@ -7815,7 +7848,7 @@ impl NativeDocumentWindow {
         // 此处兜底旧帧竞态（组合开始后、下一次重绘前，旧元素仍持有命中回调）。
         // 只给反馈，不记录 hit、不滚动、不改选区、不结束组合。
         if document.core().composition().is_some() {
-            self.state.feedback = Some("document.composition_pending");
+            self.publish_feedback("document.composition_pending", cx);
             cx.notify();
             return;
         }
@@ -7855,7 +7888,7 @@ impl NativeDocumentWindow {
                             cx.open_url(url);
                         }
                     }
-                    verdict => self.state.feedback = Some(verdict.message_key()),
+                    verdict => self.publish_feedback(verdict.message_key(), cx),
                 }
                 cx.notify();
                 return;
@@ -8420,6 +8453,103 @@ impl NativeDocumentWindow {
             ));
         Some(panel.child(buttons).into_any_element())
     }
+
+    /// 窗口侧提示写入口：按承载分类表分流。
+    ///
+    /// 操作结果类提示进入底部浮层并自行消失；其余提示进入顶部通知横幅，
+    /// 粘性可读。两个承载面互不影响：结果类不占用也不清掉横幅槽。
+    pub(super) fn publish_feedback(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        match toast::carrier(key) {
+            toast::Carrier::Toast => {
+                let text = self.resolve_feedback_text(key);
+                debug_assert!(
+                    text.is_some(),
+                    "结果类提示键 {key} 没有可解析的文案，浮层会渲染成空卡片"
+                );
+                if let Some(text) = text {
+                    self.publish_toast_text(text, toast::duration(key), cx);
+                }
+            }
+            toast::Carrier::Banner => self.state.set_feedback(key),
+        }
+        cx.notify();
+    }
+
+    /// 把已解析的文案推入浮层队列。
+    ///
+    /// 归属信息必须在调用前固定：导出版本与"先前文档"前缀只存在于结算现场。
+    pub(super) fn publish_toast_text(
+        &mut self,
+        text: SharedString,
+        duration: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        self.toasts.push(text, duration, Instant::now());
+        self.schedule_toast_expiry(cx);
+    }
+
+    /// 窗口侧提示写入口：可空键；`None` 表示清掉提示条当前条目。
+    ///
+    /// 浮层按到期时间自行消失，不随提示条一起清除。
+    pub(super) fn publish_feedback_opt(
+        &mut self,
+        key: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        match key {
+            Some(key) => self.publish_feedback(key, cx),
+            None => {
+                self.state.clear_feedback();
+                cx.notify();
+            }
+        }
+    }
+
+    /// 解析提示文案；导出类在此刻组合版本与草稿代次归属。
+    ///
+    /// 归属信息在入队时刻固定：导出版本只存在于单槽状态，切换标签即失效，
+    /// 渲染期再解析会让先前的浮层显示后一次导出的数值。
+    fn resolve_feedback_text(&self, key: &str) -> Option<SharedString> {
+        let message = self
+            .copy
+            .errors
+            .get(key)
+            .cloned()
+            .or_else(|| self.copy.sidebar.message(key))?;
+        Some(self.export_feedback(key, &message).unwrap_or(message))
+    }
+
+    /// 安排一次浮层到期重绘；已有定时器覆盖时不重复安排。
+    ///
+    /// 定时器只负责唤醒重绘，过期判定由队列按时刻完成，因此迟到的回调
+    /// 不会误删新条目。回调在丢弃已到期条目后**再安排一次**：不同时长的
+    /// 条目并存时，后一条必须有自己的到期时刻，否则会一直挂在屏上。
+    fn schedule_toast_expiry(&mut self, cx: &mut Context<Self>) {
+        let Some(expiry) = self.toasts.earliest_expiry() else {
+            return;
+        };
+        if self.toast_expiry_at.is_some_and(|at| at <= expiry) {
+            return;
+        }
+        self.toast_expiry_at = Some(expiry);
+        let delay = expiry.saturating_duration_since(Instant::now());
+        let timer = cx.background_executor().timer(delay);
+        cx.spawn(async move |weak, cx| {
+            timer.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.toast_expiry_at = None;
+                this.toasts.expire(Instant::now());
+                this.schedule_toast_expiry(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 渲染操作结果浮层；无可见条目时返回 `None`。
+    fn render_toasts(&self) -> Option<AnyElement> {
+        toast::render_toasts(&self.appearance, self.toasts.entries(), Instant::now())
+    }
 }
 
 impl Render for NativeDocumentWindow {
@@ -8457,6 +8587,7 @@ impl Render for NativeDocumentWindow {
                     ))
                 })
                 .child(div().flex_1().min_h_0().child(page))
+                .children(self.render_toasts())
                 .into_any_element();
         }
         self.prune_insert_dialog();
@@ -8497,7 +8628,7 @@ impl Render for NativeDocumentWindow {
             }
             match reader.prepare(document, window, metrics, &self.appearance) {
                 Ok(reset) => reader_reset = reset,
-                Err(error) => self.state.feedback = Some(layout_error_key(error)),
+                Err(error) => self.publish_feedback(layout_error_key(error), cx),
             }
         }
         if reader_reset && let Some(reader) = &self.reader {
@@ -9064,7 +9195,8 @@ impl Render for NativeDocumentWindow {
             .children(self.render_sidebar_menu(window, cx))
             .children(self.render_sidebar_name_dialog(cx))
             .children(self.render_tab_list(&tab_views, &tab_labels, area_width, cx))
-            .children(self.render_close_prompt(cx));
+            .children(self.render_close_prompt(cx))
+            .children(self.render_toasts());
         #[cfg(debug_assertions)]
         let root = root.on_action(cx.listener(|this, _: &ReportLayout, _, _| {
             if let Some(reader) = &this.reader {

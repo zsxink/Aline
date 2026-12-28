@@ -314,7 +314,7 @@ impl NativeDocumentWindow {
         cx: &mut Context<Self>,
     ) {
         let Some(selection) = self.themes.registry.select(id) else {
-            self.state.feedback = Some("theme.requested_unavailable");
+            self.publish_feedback("theme.requested_unavailable", cx);
             cx.notify();
             return;
         };
@@ -322,7 +322,7 @@ impl NativeDocumentWindow {
             // 写入在途时先记下这次选择，结算后重放，不静默丢弃用户的选择。
             self.preferences
                 .defer(DeferredChoice::InstalledTheme(id.to_owned()));
-            self.state.feedback = Some("settings.saving");
+            self.publish_feedback("settings.saving", cx);
             cx.notify();
             return;
         }
@@ -343,7 +343,7 @@ impl NativeDocumentWindow {
         cx: &mut Context<Self>,
     ) {
         let Some(selection) = self.themes.registry.select(id) else {
-            self.state.feedback = Some("theme.requested_unavailable");
+            self.publish_feedback("theme.requested_unavailable", cx);
             cx.notify();
             return;
         };
@@ -351,7 +351,7 @@ impl NativeDocumentWindow {
             // 写入在途时先记下这次选择，结算后重放，不静默丢弃用户的选择。
             self.preferences
                 .defer(DeferredChoice::InstalledCodeTheme(id.to_owned()));
-            self.state.feedback = Some("settings.saving");
+            self.publish_feedback("settings.saving", cx);
             cx.notify();
             return;
         }
@@ -398,7 +398,7 @@ impl NativeDocumentWindow {
                 ScanOutcome::Stale => None,
             };
             if notice.is_some() {
-                self.state.feedback = notice;
+                self.publish_feedback_opt(notice, cx);
             }
             self.update_menu(cx);
         }
@@ -560,7 +560,7 @@ impl NativeDocumentWindow {
                             (failure.key, false)
                         }
                     };
-                    this.state.feedback = Some(notice);
+                    this.publish_feedback(notice, cx);
                     if refresh {
                         this.start_theme_scan(ScanIntent::InstallSettlement, window, cx);
                     }
@@ -583,7 +583,7 @@ impl NativeDocumentWindow {
         {
             cx.open_with_system(root);
         } else {
-            self.state.feedback = Some("theme.directory_unavailable");
+            self.publish_feedback("theme.directory_unavailable", cx);
             cx.notify();
         }
     }

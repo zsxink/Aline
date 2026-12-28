@@ -30,7 +30,7 @@ impl NativeDocumentWindow {
         // 图片标签与空窗没有可查找的正文；此前会建立不渲染的面板并夺走焦点，
         // 键盘输入落空。按 catalog 的同一说明拒绝，菜单与快捷键行为一致。
         if !self.state.has_active_document() {
-            self.state.feedback = Some("find.no_document");
+            self.publish_feedback("find.no_document", cx);
             cx.notify();
             return;
         }
@@ -40,7 +40,7 @@ impl NativeDocumentWindow {
             .and_then(|session| session.document())
             .is_some_and(|doc| doc.core().composition().is_some());
         if composing {
-            self.state.feedback = Some("document.composition_pending");
+            self.publish_feedback("document.composition_pending", cx);
             cx.notify();
             return;
         }
@@ -50,7 +50,7 @@ impl NativeDocumentWindow {
         }
         let translator = self.copy.translator.clone();
         let Ok(copy) = FindCopy::new(&translator) else {
-            self.state.feedback = Some("find.failed");
+            self.publish_feedback("find.failed", cx);
             cx.notify();
             return;
         };
@@ -81,13 +81,13 @@ impl NativeDocumentWindow {
             FindEvent::Refresh => self.refresh_find(cx),
             FindEvent::Navigate(direction) => {
                 if let Err(error) = self.navigate_find(sender, direction, window, cx) {
-                    self.state.feedback = Some(find_error_key(error));
+                    self.publish_feedback(find_error_key(error), cx);
                     cx.notify();
                 }
             }
             FindEvent::Replace(scope) => {
                 if let Err(error) = self.start_find_replace(sender, scope, window, cx) {
-                    self.state.feedback = Some(find_error_key(error));
+                    self.publish_feedback(find_error_key(error), cx);
                     cx.notify();
                 }
             }
@@ -186,7 +186,7 @@ impl NativeDocumentWindow {
             Ok(true) => reader.schedule_height_hint(window, cx),
             Ok(false) => {}
             Err(error) => {
-                self.state.feedback = Some(layout_error_key(error));
+                self.publish_feedback(layout_error_key(error), cx);
                 cx.notify();
                 return Ok(());
             }
@@ -202,7 +202,7 @@ impl NativeDocumentWindow {
                 .switching(before, document.core().mode());
         }
         panel.update(cx, |panel, cx| panel.accept_target(&target, cx));
-        self.state.feedback = None;
+        self.publish_feedback_opt(None, cx);
         cx.notify();
         Ok(())
     }
@@ -248,17 +248,17 @@ impl NativeDocumentWindow {
                 this.find_replace_task = None;
                 match this.apply_find_replace(panel.read(cx), completion, cx) {
                     Ok(CommitOutcome::Committed { .. }) => {
-                        this.state.feedback = None;
+                        this.publish_feedback_opt(None, cx);
                         this.refresh_find(cx);
                         this.refresh_after_edit(window, cx);
                         this.note_document_activity(window, cx);
                     }
-                    Ok(CommitOutcome::Unchanged) => this.state.feedback = None,
+                    Ok(CommitOutcome::Unchanged) => this.publish_feedback_opt(None, cx),
                     Err(DocError::StaleResult | DocError::ClosedTarget) => return,
                     Err(error @ DocError::Edit(EditRefusal::ProtectedRange { .. })) => {
-                        this.show_edit_refusal(error)
+                        this.show_edit_refusal(error, cx)
                     }
-                    Err(error) => this.state.feedback = Some(find_error_key(error)),
+                    Err(error) => this.publish_feedback(find_error_key(error), cx),
                 }
                 cx.notify();
             });

@@ -256,7 +256,7 @@ impl NativeDocumentWindow {
     ) {
         if self.preferences.writing() {
             self.preferences.defer(DeferredChoice::AppearanceMode(mode));
-            self.state.feedback = Some("settings.saving");
+            self.publish_feedback("settings.saving", cx);
             cx.notify();
             return;
         }
@@ -784,7 +784,7 @@ impl NativeDocumentWindow {
     ) {
         if self.preferences.writing() {
             self.preferences.defer(DeferredChoice::ThemeFamily(family));
-            self.state.feedback = Some("settings.saving");
+            self.publish_feedback("settings.saving", cx);
             cx.notify();
             return;
         }

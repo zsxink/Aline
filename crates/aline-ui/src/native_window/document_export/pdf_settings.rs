@@ -165,7 +165,7 @@ impl NativeDocumentWindow {
             self.save_preferences(candidate, window, cx);
             return;
         } else {
-            self.state.feedback = Some("export.pdf_invalid_margins");
+            self.publish_feedback("export.pdf_invalid_margins", cx);
         }
         self.update_menu(cx);
         cx.notify();

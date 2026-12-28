@@ -1964,7 +1964,7 @@ impl NativeDocumentWindow {
                         .and_then(|session| session.document())
                         .is_some_and(ReadonlyDocument::is_editable)
                     {
-                        self.state.feedback = Some("document.input_dropped");
+                        self.publish_feedback("document.input_dropped", cx);
                         cx.notify();
                     }
                     return false;
@@ -2043,7 +2043,7 @@ impl NativeDocumentWindow {
                 composition,
             } => {
                 self.settle_after_input(Some(frame), changed, composition, window, cx);
-                self.state.feedback = Some("document.input_applied_after_failure");
+                self.publish_feedback("document.input_applied_after_failure", cx);
                 cx.notify();
                 InputExecution::Applied
             }
@@ -2061,7 +2061,7 @@ impl NativeDocumentWindow {
             // 核心受检入口的 StaleResult 不在此列，仍按编辑拒绝反馈。
             InputStep::StalePlatformOrigin => InputExecution::Rejected,
             InputStep::Rejected(error) => {
-                self.show_edit_refusal(error);
+                self.show_edit_refusal(error, cx);
                 cx.notify();
                 InputExecution::Rejected
             }
@@ -2099,7 +2099,7 @@ impl NativeDocumentWindow {
                 InputExecution::Started
             }
             Err(error) => {
-                self.show_edit_refusal(error);
+                self.show_edit_refusal(error, cx);
                 cx.notify();
                 InputExecution::Rejected
             }
@@ -2211,7 +2211,7 @@ impl NativeDocumentWindow {
                 self.settle_after_input(frame.as_ref(), changed, composition, window, cx);
                 self.drain_inputs(window, cx);
                 if dropped_trigger {
-                    self.state.feedback = Some("document.input_dropped");
+                    self.publish_feedback("document.input_dropped", cx);
                     cx.notify();
                 }
             }
@@ -2252,7 +2252,7 @@ impl NativeDocumentWindow {
     ) {
         // 输入结算只清输入类反馈；保存/冲突/关闭提示保留到用户处理。
         if self.state.feedback.is_some_and(input_feedback_cleared) {
-            self.state.feedback = None;
+            self.publish_feedback_opt(None, cx);
         }
         if changed {
             self.refresh_find(cx);
@@ -2401,7 +2401,7 @@ impl NativeDocumentWindow {
             };
             let Some(frame) = self.active_input_frame() else {
                 self.input_scheduler.clear();
-                self.state.feedback = Some("document.input_dropped");
+                self.publish_feedback("document.input_dropped", cx);
                 cx.notify();
                 return;
             };
@@ -2410,7 +2410,7 @@ impl NativeDocumentWindow {
                 InputExecution::Started => return,
                 InputExecution::Inactive => {
                     self.input_scheduler.clear();
-                    self.state.feedback = Some("document.input_dropped");
+                    self.publish_feedback("document.input_dropped", cx);
                     cx.notify();
                     return;
                 }
@@ -2481,11 +2481,14 @@ impl NativeDocumentWindow {
                     if !applied {
                         self.input_scheduler.clear();
                     }
-                    self.state.feedback = Some(if applied {
-                        "document.input_applied_after_failure"
-                    } else {
-                        "document.input_dropped"
-                    });
+                    self.publish_feedback(
+                        if applied {
+                            "document.input_applied_after_failure"
+                        } else {
+                            "document.input_dropped"
+                        },
+                        cx,
+                    );
                     cx.notify();
                     return;
                 }
@@ -2497,9 +2500,9 @@ impl NativeDocumentWindow {
                 FailureAction::Clear { document_gone } => {
                     if !document_gone {
                         if had_pending {
-                            self.state.feedback = Some("document.input_dropped");
+                            self.publish_feedback("document.input_dropped", cx);
                         } else {
-                            self.show_edit_refusal(error);
+                            self.show_edit_refusal(error, cx);
                         }
                         cx.notify();
                     }
@@ -2599,14 +2602,14 @@ impl NativeDocumentWindow {
         self.source_input_site = None;
         self.visual_input_restore = None;
         self.composing_input_frame = None;
-        self.state.feedback = None;
+        self.publish_feedback_opt(None, cx);
         if refresh {
             self.refresh_find(cx);
             self.refresh_after_edit(window, cx);
         }
         if self.input_scheduler.has_pending() {
             self.input_scheduler.clear();
-            self.state.feedback = Some("document.input_dropped");
+            self.publish_feedback("document.input_dropped", cx);
         }
         cx.notify();
     }
@@ -2668,7 +2671,7 @@ impl NativeDocumentWindow {
                 .and_then(|session| session.document())
                 .is_some_and(|doc| doc.core().composition().is_some())
         {
-            self.state.feedback = Some("document.composition_pending");
+            self.publish_feedback("document.composition_pending", cx);
             cx.notify();
             return;
         }

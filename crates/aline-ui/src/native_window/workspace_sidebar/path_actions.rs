@@ -165,7 +165,7 @@ impl NativeDocumentWindow {
     }
 
     fn path_feedback(&mut self, key: &'static str, cx: &mut Context<Self>) {
-        self.sidebar.feedback = Some(key);
+        self.publish_sidebar_feedback(key, cx);
         cx.notify();
     }
 

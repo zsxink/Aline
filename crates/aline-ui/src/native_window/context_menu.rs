@@ -574,19 +574,22 @@ impl NativeDocumentWindow {
                 match text {
                     Some(text) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        self.state.feedback = Some("image.copy_path_done");
+                        self.publish_feedback("image.copy_path_done", cx);
                     }
                     None => {
-                        self.state.feedback = Some(match classify_source(&destination) {
-                            SourceKind::DataUrl => "image.unavailable.inline",
-                            _ => "image.unavailable.unsupported",
-                        });
+                        self.publish_feedback(
+                            match classify_source(&destination) {
+                                SourceKind::DataUrl => "image.unavailable.inline",
+                                _ => "image.unavailable.unsupported",
+                            },
+                            cx,
+                        );
                     }
                 }
             }
             ImageAction::Reveal => match local_destination_path(&destination, &directory) {
                 Ok(path) if path.is_file() => cx.reveal_path(&path),
-                _ => self.state.feedback = Some("image.unavailable.missing"),
+                _ => self.publish_feedback("image.unavailable.missing", cx),
             },
             ImageAction::Copy | ImageAction::SaveAs => {
                 self.start_image_resource_task(destination, action, directory, window, cx);
@@ -623,9 +626,9 @@ impl NativeDocumentWindow {
                                 let image =
                                     Image::from_bytes(image_format(payload.format), payload.bytes);
                                 cx.write_to_clipboard(ClipboardItem::new_image(&image));
-                                this.state.feedback = Some("image.copy_done");
+                                this.publish_feedback("image.copy_done", cx);
                             }
-                            Err(_) => this.state.feedback = Some("image.copy_failed"),
+                            Err(_) => this.publish_feedback("image.copy_failed", cx),
                         }
                         cx.notify();
                     });
@@ -661,11 +664,14 @@ impl NativeDocumentWindow {
                         .await;
                     let _ = weak.update_in(cx, |this, _window, cx| {
                         this.image_save_task = None;
-                        this.state.feedback = Some(if saved {
-                            "image.save_done"
-                        } else {
-                            "image.save_failed"
-                        });
+                        this.publish_feedback(
+                            if saved {
+                                "image.save_done"
+                            } else {
+                                "image.save_failed"
+                            },
+                            cx,
+                        );
                         cx.notify();
                     });
                 }));

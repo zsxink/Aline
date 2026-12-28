@@ -5984,3 +5984,57 @@ fn quit_scope_finish_leaves_window_release_to_the_platform() -> Result<(), Box<d
     assert!(closing.closed, "整窗范围完成后窗口必须结算");
     Ok(())
 }
+
+#[test]
+fn result_class_feedback_never_enters_the_banner_slot() {
+    // 结果类提示由窗口侧写入口分流到底部浮层；协调器的横幅槽只装横幅类。
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    state.set_feedback("document.save_failed");
+    assert_eq!(state.feedback_key(), Some("document.save_failed"));
+    state.clear_feedback();
+    assert_eq!(state.feedback_key(), None);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "结果类提示必须走窗口侧 publish_feedback")]
+fn banner_slot_rejects_result_class_keys() {
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    state.set_feedback("document.save_saved");
+}
+
+#[test]
+fn save_settlement_carries_the_result_key_without_touching_the_banner_slot()
+-> Result<(), Box<dyn Error>> {
+    // 保存结算把结果键交给窗口侧分流，横幅槽保持为空，二者不互相占用。
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    let directory = WindowSaveDir::create("aline-window-save-slot")?;
+    let target = directory.0.join("notes.md");
+    std::fs::write(&target, b"x\n")?;
+    open_window_document(&mut state, &target, b"x\n")?;
+    let job = state.request_save().ok_or("首次保存应返回后台工作")?;
+    let completion = job.run();
+    let settlement = state.settle_save(state.owner(), completion);
+    assert_eq!(settlement.feedback, Some("document.save_saved"));
+    assert_eq!(state.feedback_key(), None, "结果键不得占用横幅槽");
+    Ok(())
+}
+
+#[test]
+fn every_result_class_key_resolves_to_a_message() -> Result<(), Box<dyn Error>> {
+    // 浮层按已解析文案绘制；键若解析不出文案，浮层会渲染成空卡片。
+    for locale in [aline_app_core::Locale::ZhCn, aline_app_core::Locale::En] {
+        let translator = aline_app_core::Translator::embedded(locale)?;
+        let copy = super::NativeWindowCopy::new(translator)?;
+        for key in super::toast::RESULT_KEYS {
+            let message = copy
+                .errors
+                .get(key)
+                .cloned()
+                .or_else(|| copy.sidebar.message(key))
+                .ok_or_else(|| format!("结果键 {key} 没有可解析的文案"))?;
+            assert!(!message.is_empty(), "结果键 {key} 的文案为空");
+        }
+    }
+    Ok(())
+}

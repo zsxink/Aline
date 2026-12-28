@@ -184,7 +184,7 @@ impl NativeDocumentWindow {
             .and_then(|session| session.document())
             .is_some_and(|document| document.core().document_id() == &output.snapshot.document)
         {
-            self.state.feedback = Some(status);
+            self.publish_feedback(status, cx);
         }
         cx.notify();
     }
@@ -215,7 +215,7 @@ impl NativeDocumentWindow {
             return;
         }
         let Some(output) = self.begin_diagram_output(key) else {
-            self.state.feedback = Some("diagram.no_asset");
+            self.publish_feedback("diagram.no_asset", cx);
             cx.notify();
             return;
         };

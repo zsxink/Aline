@@ -224,7 +224,7 @@ impl NativeDocumentWindow {
             let mut candidate = self.preferences.settings().clone();
             candidate.diagram.color = None;
             self.save_preferences(candidate, window, cx);
-            self.state.feedback = Some("diagram.deleted");
+            self.publish_feedback("diagram.deleted", cx);
             self.update_menu(cx);
             cx.notify();
         }
@@ -275,12 +275,11 @@ impl NativeDocumentWindow {
                     && this.plugins.mermaid_generation() == generation
                     && this.plugins.check_capability(CapabilityId::MERMAID).is_ok()
                 {
-                    this.state.feedback = Some(
-                        match result.and_then(|theme| this.diagram_settings.insert(theme)) {
-                            Ok(()) => "diagram.imported",
-                            Err(error) => error.key(),
-                        },
-                    );
+                    let key = match result.and_then(|theme| this.diagram_settings.insert(theme)) {
+                        Ok(()) => "diagram.imported",
+                        Err(error) => error.key(),
+                    };
+                    this.publish_feedback_opt(Some(key), cx);
                 }
                 this.update_menu(cx);
                 cx.notify();
