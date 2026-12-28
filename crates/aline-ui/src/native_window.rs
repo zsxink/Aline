@@ -4154,6 +4154,11 @@ const fn toggled_mode(mode: EditorMode) -> EditorMode {
     }
 }
 
+/// 只有窗口没有任何标签（包括未命名文档标签）时，画布才显示空状态页。
+const fn start_page_visible(tab_count: usize) -> bool {
+    tab_count == 0
+}
+
 impl NativeDocumentWindow {
     fn system_appearance_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let settings = self.preferences.settings().effective();
@@ -4332,6 +4337,7 @@ impl NativeDocumentWindow {
         };
         state.apply_workspace_startup(&workspace, window, cx);
         let initial_notice = initial_open.first_notice();
+        let start_untitled = initial_open.paths().is_empty();
         state.state.queue_open_paths(initial_open.paths);
         if let Some(notice) = initial_notice {
             state.publish_feedback(notice, cx);
@@ -4482,6 +4488,11 @@ impl NativeDocumentWindow {
             }
         })
         .detach();
+        // 常规启动且没有显式打开文件时，首个标签按「新建文档」进入未命名文档编辑器，
+        // 不再停留在只有空状态页、没有文档的悬浮标签。
+        if start_untitled {
+            state.new_document(&NewDocument, window, cx);
+        }
         state
     }
 
@@ -7281,6 +7292,14 @@ impl NativeDocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 启动/新建的未命名文档可能占着活动标签：恢复文档沿用普通打开的
+        // 目标规则，已有文档时另建临时标签，失败时回退原标签。
+        if !self.state.prepare_open_target() {
+            self.publish_feedback_opt(self.state.feedback_key(), cx);
+            self.update_menu(cx);
+            cx.notify();
+            return;
+        }
         self.invalidate_statistics();
         let generation = self.next_reader_generation.checked_add(1);
         let mut layout_timing = StageTiming::default();
@@ -7314,6 +7333,7 @@ impl NativeDocumentWindow {
                 // 文档接管活动文档标签；并存的图片标签保留各自的视口。
                 self.preview_drag = None;
                 self.state.panel.mark_restored(document);
+                self.state.open_return_tab = None;
                 reader.schedule_height_hint(window, cx);
                 self.reader = Some(reader);
                 self.next_reader_generation = generation;
@@ -7350,6 +7370,7 @@ impl NativeDocumentWindow {
             }
             Some(Ok((_, None))) => {}
             Some(Err(_)) | None => {
+                self.abandon_open_target(window, cx);
                 self.state.panel.restore_open_failed(document);
                 self.publish_feedback("document.recovery_restore_failed", cx);
             }
@@ -8810,13 +8831,11 @@ impl Render for NativeDocumentWindow {
         let format_preview = self.render_format_preview(cx);
         let formula_color = self.render_formula_color(cx);
         let pdf_margins = self.render_pdf_margins(cx);
-        let recovery_panel =
-            if recovery_panel::recovery_panel_visible(document_open, self.state.panel.is_visible())
-            {
-                self.render_recovery_panel(cx)
-            } else {
-                None
-            };
+        let recovery_panel = if self.state.panel.is_visible() {
+            self.render_recovery_panel(cx)
+        } else {
+            None
+        };
         let accent = self.appearance.chrome("accent", tokens::ACCENT);
         let muted = self.appearance.chrome("muted", tokens::SECONDARY);
         let selection = self.appearance.chrome("selection", tokens::SURFACE);
@@ -8847,6 +8866,33 @@ impl Render for NativeDocumentWindow {
                 cx.listener(|this, _, window, cx| this.open_document(&OpenDocument, window, cx)),
             )
             .child(self.copy.open.clone());
+        let new_button = div()
+            .id("new-document")
+            .focusable()
+            .tab_stop(true)
+            .role(Role::Button)
+            .aria_label(self.copy.new_document.clone())
+            .focus(move |style| style.border_color(rgb(accent)))
+            .cursor_pointer()
+            .px_4()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(rgba(tokens::TRANSPARENT_BORDER))
+            .bg(rgb(selection))
+            .text_color(rgb(accent))
+            .text_size(px(13.0))
+            .hover(move |style| style.border_color(rgb(accent)))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                    this.new_document(&NewDocument, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_click(
+                cx.listener(|this, _, window, cx| this.new_document(&NewDocument, window, cx)),
+            )
+            .child(self.copy.new_document.clone());
         let content_body = if preview_active {
             self.render_preview(cx)
         } else {
@@ -8855,6 +8901,9 @@ impl Render for NativeDocumentWindow {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .flex()
+                    .flex_col()
+                    .when_some(recovery_panel, |body, panel| body.child(panel))
                     .child(reader)
                     .into_any_element(),
                 None => {
@@ -8862,7 +8911,7 @@ impl Render for NativeDocumentWindow {
                     if let Some(panel) = recovery_panel {
                         body = body.child(panel);
                     }
-                    body.when(!document_open, |body| {
+                    body.when(start_page_visible(self.state.tab_count()), |body| {
                         body.child(
                             div()
                                 .flex_1()
@@ -8877,7 +8926,7 @@ impl Render for NativeDocumentWindow {
                                         .text_color(rgb(muted))
                                         .child(self.copy.empty.clone()),
                                 )
-                                .child(open_button),
+                                .child(div().flex().gap_2().child(open_button).child(new_button)),
                         )
                     })
                     .into_any_element()

@@ -98,6 +98,48 @@ fn status_mode_toggle_switches_between_visual_and_source() {
 }
 
 #[test]
+fn start_page_is_shown_only_when_no_document_tab_exists() {
+    assert!(super::start_page_visible(0));
+    assert!(!super::start_page_visible(1));
+    assert!(!super::start_page_visible(3));
+}
+
+#[test]
+fn untitled_document_start_is_editable_and_empty() -> Result<(), Box<dyn Error>> {
+    let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
+    assert_eq!(state.tab_count(), 1);
+    assert!(
+        state
+            .session()
+            .and_then(ReadonlySession::document)
+            .is_none()
+    );
+
+    let request = state.request_open()?;
+    let job = state
+        .accept_untitled(&request)
+        .ok_or("未命名文档应可发起")?;
+    let (next, prepared) = state.read_finished(job.read_with(&Files(b"")), false, |_| Ok(()));
+    assert!(next.is_none());
+    assert!(prepared.is_some(), "未命名文档应成功打开");
+
+    let document = state
+        .session()
+        .and_then(ReadonlySession::document)
+        .ok_or("未命名文档应进入编辑器")?;
+    assert_eq!(document.path(), Path::new(""));
+    assert!(document.is_editable());
+    assert_eq!(document.core().buffer_text()?, "");
+    assert_eq!(document.core().mode(), EditorMode::Visual);
+    let views = state.tab_views();
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].name(), None, "未命名标签使用占位名");
+    assert!(!views[0].modified());
+    assert!(views[0].active());
+    Ok(())
+}
+
+#[test]
 fn dialog_cancel_and_failure_restore_focus_without_creating_a_document()
 -> Result<(), Box<dyn Error>> {
     let mut state = super::NativeOpenCoordinator::for_test(super::open_limits());
@@ -4079,14 +4121,6 @@ fn recovery_panel_marks_restored_record_for_later_discard() -> Result<(), Box<dy
     assert_eq!(
         panel.entries()[0].status,
         RecoveryPanelEntryStatus::Restored
-    );
-    assert!(
-        !super::recovery_panel::recovery_panel_visible(true, panel.is_visible()),
-        "文档打开期间面板隐藏"
-    );
-    assert!(
-        super::recovery_panel::recovery_panel_visible(false, panel.is_visible()),
-        "文档关闭后恢复面板可见"
     );
 
     assert!(matches!(

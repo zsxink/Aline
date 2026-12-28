@@ -381,11 +381,6 @@ impl RecoveryClaims {
     }
 }
 
-/// 恢复面板仅在无文档接管内容区时显示；文档打开期间只保留状态。
-pub(super) const fn recovery_panel_visible(document_open: bool, panel_visible: bool) -> bool {
-    !document_open && panel_visible
-}
-
 /// 统计无法进入恢复列表的记录：不可恢复谱系每条计一，可恢复谱系中的
 /// 损坏/未知格式代也逐代报告。
 fn count_unrecoverable(scan: &RecoveryScan) -> usize {

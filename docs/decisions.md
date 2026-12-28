@@ -1620,3 +1620,17 @@ M5 任务 6.5 要求删除入口接通平台回收站。实现新增 `app/src/pl
 **同步。** `docs/ui-spec.md` §4.1/§5.4/§10.1/§10.2/§10.5/§11.2 与 `docs/prototype/modern/index.html` 同步更新；[OpenSpec 变更](../openspec/changes/archive/2026-12-28-status-mode-toggle/)已归档并同步 `ui/main-window-layout`、`ui/appearance-and-settings` 主规格。另修复 `check_ui_tokens` 检出的既有 M7 工具栏提示硬编码颜色：`toolbar_icons.rs` 的提示底色与文字改用 `tokens::TOOLTIP_SURFACE` 与 `tokens::INK_ON_DARK`，数值不变，并补 token 测试。
 
 **证据与缺口。** `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（1909 passed、0 failed、4 ignored，93 个测试二进制）、`scripts/check_ui_catalog.py` 与 `scripts/check_ui_tokens.py` 通过。隔离 `HOME` 的 macOS arm64、简体中文、960×640 点 debug 实窗经 cua-driver 无障碍树核对：工具栏不再含可视化/源码模式按钮；状态栏模式按钮初始为 `AXButton "可视化"`（help “源码”），激活后切到源码模式（按钮变为 `AXButton "源码"`、help “可视化”，仅可视化可用的行内格式按钮进入禁用说明），再次激活回到可视化；窗口树不出现“随系统”文字节点，快速主题按钮保留且可展开模式与家族选项。截屏接口本轮返回 `px_capture_unavailable`，只取得无障碍树与状态转换证据，未取得像素截图；其他平台、不同缩放与屏幕阅读器播报未测，不改变 V-09 整项结论。
+
+## 58. 2026-12-28 启动与新建文档直接进入未命名文档编辑器
+
+用户 2026-12-28 要求：启动时打开“未命名文档”，“新建文档”也是，要显示编辑器（未命名文档如何暂存、如何保存按常识）；“打开 Markdown 文档…”“新建文档”的功能页面按钮只在没有打开的文档标签页时显示。
+
+**启动与新建。** `NativeDocumentWindow::new` 完成状态装配后，`initial_open.paths()` 为空时调用既有 `new_document` 动作（`prepare_open_target` → `request_open` → `accept_untitled` → `start_read`），为预建的首个“未命名文档”标签打开可编辑空文档：`ReadonlyDocument` 路径为空、Visual 模式、0 字符 1 行。显式文件输入仍按原 `InitialOpen`/`open_initial_window` 路径，不额外建未命名标签。新建文档动作沿用同一未命名文档路径；不新增构造器、状态、依赖或文案键。未命名文档的暂存、每 10 秒恢复快照与首次保存路径选择仍按 SAFE-04/08、FILE-01 既有规则（未命名不自动选路径）。
+
+**空状态页。** 新增纯判断 `start_page_visible(tab_count)`（`tab_count == 0`）取代 `!document_open`：只有窗口没有任何标签时才显示空状态页，并加入与“打开 Markdown 文档…”并列的“新建文档”按钮（复用 `copy.new_document` 与 `new_document` 动作）；有任一标签（含未命名文档）时不再显示。最后标签关闭后仍回到该页。
+
+**恢复面板。** 启动未命名文档常驻后，原 `recovery_panel_visible(document_open, panel_visible)` 会藏掉异常恢复入口；改为仅按 `state.panel.is_visible()` 显示，有文档时在读者上方显示。`open_recovered_document` 先走 `prepare_open_target()`：已有文档/图片时另建临时标签，成功清 `open_return_tab`，失败 `abandon_open_target` 回退。
+
+**同步。** `docs/ui-spec.md` §4.1/§5.1、`docs/v1-prd.md` FILE-07/AC-07 与 `openspec/specs/ui/main-window-layout/spec.md` 已更新；OpenSpec 变更见 [2026-12-28-startup-untitled-document](../openspec/changes/2026-12-28-startup-untitled-document/)。
+
+**证据与缺口。** `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（1911 passed、0 failed、4 ignored，93 个测试二进制）与 `scripts/check_ui_catalog.py`、`scripts/check_ui_tokens.py` 通过。隔离 `HOME` 的 macOS arm64、简体中文、960×640 点 debug 实窗截屏确认：启动即为“未命名文档”标签、可编辑空文档与状态栏“0 字符 1 行”，不再显示空状态文案；关闭唯一标签后空状态页显示“打开 Markdown 文档…”与“新建文档”两个按钮。其他平台、不同缩放与屏幕阅读器未测，不改变 V-09 整项结论。
