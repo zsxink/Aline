@@ -39,6 +39,22 @@ pub(in crate::native_window) fn session(
     history: HistoryBudget,
     mode: EditorMode,
 ) -> Result<ReadonlySession, Box<dyn Error>> {
+    let mut state = reading_session(raw, history)?;
+    let doc = state.document_mut().ok_or("没有文档")?;
+    if mode == EditorMode::Visual {
+        let identity = doc.input_identity()?;
+        let current = doc.current_snapshot()?;
+        assert!(doc.open_visual_at(&identity, current.selection())?);
+    } else {
+        doc.switch_mode(mode)?;
+    }
+    Ok(state)
+}
+
+fn reading_session(
+    raw: &'static str,
+    history: HistoryBudget,
+) -> Result<ReadonlySession, Box<dyn Error>> {
     let mut state = ReadonlySession::new(
         ReadonlyOpenLimits::new(
             StorageBudget::new(4096),
@@ -53,14 +69,6 @@ pub(in crate::native_window) fn session(
         .accept_selection(&request, Some(vec!["test.md".into()]))?
         .ok_or("没有工作项")?;
     state.accept_open(job.read_with(&File(raw)));
-    let doc = state.document_mut().ok_or("没有文档")?;
-    if mode == EditorMode::Visual {
-        let identity = doc.input_identity()?;
-        let current = doc.current_snapshot()?;
-        assert!(doc.open_visual_at(&identity, current.selection())?);
-    } else {
-        doc.switch_mode(mode)?;
-    }
     Ok(state)
 }
 
@@ -2493,3 +2501,5 @@ fn core_stale_result_rejection_keeps_edit_refused_feedback() -> TestResult {
     ));
     Ok(())
 }
+
+mod containers;

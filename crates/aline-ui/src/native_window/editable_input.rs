@@ -60,6 +60,10 @@ use super::readonly_layout::ReaderIndex;
 use super::theme_style::{NativeTheme, TextAppearance};
 use super::{NativeDocumentWindow, PreparedLayout, SaveIntent, tokens};
 
+mod click;
+mod retarget;
+use click::InputClick;
+
 const MAX_INPUT_BYTES: usize = 64 * 1024;
 const MAPPING: MappingBudget = MappingBudget::new(MAX_INPUT_BYTES, MAX_INPUT_BYTES + 1);
 
@@ -143,7 +147,9 @@ impl InputSite {
                     .is_ok_and(|anchor| {
                         aline_edit::is_blank_input_anchor(parsed, &anchor, document.text_budget())
                     });
-            if range.start != bytes.start && !blank {
+            // 全文只有隐藏标记时，阅读索引仍保留 0..0 供布局恢复。零宽阅读行
+            // 只能绑定真实空行，空引用和列表由容器自身的非空范围接管。
+            if !blank && (bytes.is_empty() || range.start != bytes.start) {
                 return None;
             }
             range
@@ -574,16 +580,25 @@ impl InputView {
         identity: InputIdentity,
         current: &CurrentSnapshot,
     ) -> Option<Self> {
-        let range = current.text().src_range(site.source.clone()).ok()?;
+        Self::from_selection(site, identity, current.text(), current.selection())
+    }
+
+    fn from_selection(
+        site: InputSite,
+        identity: InputIdentity,
+        snapshot: &aline_buffer::TextSnapshot,
+        selection: &SrcSelection,
+    ) -> Option<Self> {
+        let range = snapshot.src_range(site.source.clone()).ok()?;
         let coordinates =
-            NativeInputCoordinates::new(identity.clone(), current.text(), &range, MAPPING).ok()?;
+            NativeInputCoordinates::new(identity.clone(), snapshot, &range, MAPPING).ok()?;
         let view = Self {
             site,
             identity,
             coordinates,
         };
         view.bound(&view.identity)?
-            .utf16_from_source_selection(current.selection())
+            .utf16_from_source_selection(selection)
             .ok()?;
         Some(view)
     }
@@ -1523,6 +1538,7 @@ enum InputFailure {
 pub(super) struct InputScheduler {
     document: Option<DocumentId>,
     active: Option<ActiveInput>,
+    retargeting: bool,
     pending: VecDeque<ScheduledInput>,
 }
 
@@ -1531,6 +1547,7 @@ impl InputScheduler {
         Self {
             document: None,
             active: None,
+            retargeting: false,
             pending: VecDeque::new(),
         }
     }
@@ -1543,10 +1560,9 @@ impl InputScheduler {
     ) -> InputSubmission {
         if self.document.as_ref() != Some(document) {
             self.document = Some(document.clone());
-            self.active = None;
-            self.pending.clear();
+            self.clear();
         }
-        if self.active.is_none() && self.pending.is_empty() {
+        if !self.is_active() && self.pending.is_empty() {
             return InputSubmission::Now(input);
         }
         self.enqueue(input);
@@ -1574,6 +1590,12 @@ impl InputScheduler {
         if !merged {
             self.pending.push_back(input);
         }
+    }
+
+    fn start_retarget(&mut self, document: &DocumentId) {
+        debug_assert!(!self.is_active() && !self.has_pending());
+        self.document = Some(document.clone());
+        self.retargeting = true;
     }
 
     pub(super) fn start_direct(&mut self, input: ScheduledInput) {
@@ -1629,11 +1651,12 @@ impl InputScheduler {
 
     pub(super) fn clear(&mut self) {
         self.active = None;
+        self.retargeting = false;
         self.pending.clear();
     }
 
     pub(super) fn is_active(&self) -> bool {
-        self.active.is_some()
+        self.retargeting || self.active.is_some()
     }
 
     pub(super) fn has_pending(&self) -> bool {
@@ -2118,7 +2141,7 @@ impl NativeDocumentWindow {
         window: &Window,
         cx: &mut Context<Self>,
         work: impl Future<Output = T> + Send + 'static,
-        finish: impl FnOnce(&mut Self, T, &Window, &mut Context<Self>) + 'static,
+        finish: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
     ) {
         let task = cx.background_executor().spawn(work);
         self.input_task = Some(cx.spawn_in(window, async move |weak, cx| {
@@ -2159,7 +2182,7 @@ impl NativeDocumentWindow {
     fn finish_input_job(
         &mut self,
         result: Result<PreparedNativeInput, DocError>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(active) = self.input_scheduler.take_active() else {
@@ -2908,13 +2931,18 @@ pub(super) fn render(
     ))
 }
 
-/// 多阅读行共享一个顶层输入区。先完成输入投影，成功后阅读面才合并行。
+/// 一个顶层容器（List / BlockQuote）的从属阅读行共享一个输入区。先完成输入投影，
+/// 成功后阅读面才把这些行合并为输入行。
 pub(super) struct ContainerInput {
     pub(super) rows: Range<usize>,
     presentation: InputPresentation,
 }
 
 impl ContainerInput {
+    /// 容器是否接管由 `ReaderIndex::visual_container_rows` 按阅读行对块的归属决定，
+    /// 行数不是判据：单行引用、提示块正文和没有文字子行的空容器同样经此绑定。
+    /// 普通路径 `InputSite::for_row` 的起点校验保持不变，未被容器覆盖的阅读行
+    /// （如相邻段落）仍由它拒绝，不会被误认成打开块的一部分。
     pub(super) fn new(
         document: &mut ReadonlyDocument,
         index: &ReaderIndex,
@@ -2927,7 +2955,8 @@ impl ContainerInput {
         let opened = document.core().visual_block_range(&current).ok()??;
         let (container, rows) =
             index.visual_container_rows(document.parsed(), opened.byte_range().start)?;
-        // 使用容器范围绑定输入区，首个阅读行可能在引用或松散列表标记之后开始。
+        // 使用容器范围绑定输入区：从属行可能在引用前缀或松散列表标记之后开始，
+        // 空容器则根本没有文字行；正文起点由该范围的映射给出，不手算前缀长度。
         let site = InputSite::for_row(document, container.clone(), active)?;
         if site.cell.is_some() {
             return None;
@@ -3029,8 +3058,7 @@ fn render_presentation(
     let click_host = host.clone();
     let click_layout = layout.clone();
     let click_focus = focus.clone();
-    let click_identity = view.identity.clone();
-    let click_coordinates = view.coordinates.clone();
+    let click_view = view.clone();
     let projection = view.coordinates.projection_id().clone();
     let table_cell = view.site.cell.is_some();
     let frame = InputFrame::new(view);
@@ -3067,10 +3095,8 @@ fn render_presentation(
                 })
             })
             .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                let Some(byte) = click_layout
-                    .index_for_position(event.position)
-                    .ok()
-                    .and_then(Result::ok)
+                let Some(candidate) =
+                    click::click_candidate(&click_layout, event.position, px(line_height))
                 else {
                     return;
                 };
@@ -3079,26 +3105,31 @@ fn render_presentation(
                         .state
                         .session_mut()
                         .and_then(|session| session.document_mut())?;
-                    let (now, current) = InputView::current(document)?;
-                    click_identity.validate(&now).ok()?;
-                    let bound = click_coordinates
-                        .bind(&now, click_coordinates.projection_id())
-                        .ok()?;
-                    bound
-                        .utf16_from_source_selection(current.selection())
-                        .ok()?;
-                    let utf16 = bound
-                        .utf16_from_drawn(&bound.drawn_offset(byte).ok()?)
-                        .ok()?
-                        .code_units();
-                    let range = bound.utf16_range(utf16..utf16).ok()?;
-                    let selection = bound.editable_selection(&range).ok()??;
-                    document.edit_core().ok()?.select(&now, &selection).ok()?;
+                    match click_view.dispatch_click(document, candidate)? {
+                        InputClick::Selected => {}
+                        InputClick::Jump(target) => {
+                            document.parsed().snapshot().validate_offset(&target).ok()?;
+                            host.reader
+                                .as_ref()?
+                                .scroll_to_source(document, target.byte_offset())
+                                .ok()?;
+                        }
+                        InputClick::Task(target) => {
+                            host.execute_markdown_command(
+                                super::markdown_commands::MarkdownCommand::TaskMarker(
+                                    target.byte_offset(),
+                                ),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
                     cx.notify();
                     Some(())
                 });
                 if let Ok(Some(())) = applied {
                     click_focus.focus(window, cx);
+                    cx.stop_propagation();
                 }
             })
             .child(

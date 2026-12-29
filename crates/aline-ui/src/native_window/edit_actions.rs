@@ -23,7 +23,7 @@ use crate::{
 const MAX_READER_ROWS: usize = 1_000_000;
 
 /// 只接收冻结候选及预算，不跨线程持有窗口、列表、恢复请求或可写文档。
-fn prepare_index(parsed: &Parsed, budget: TextBudget) -> Result<ReaderIndex, LayoutError> {
+pub(super) fn prepare_index(parsed: &Parsed, budget: TextBudget) -> Result<ReaderIndex, LayoutError> {
     ReaderIndex::from_parsed(parsed, MAX_READER_ROWS, budget)
 }
 
@@ -423,6 +423,41 @@ impl NativeDocumentWindow {
         }
     }
 
+    pub(super) fn install_refreshed_reader(
+        &mut self,
+        reader: ReaderSurface,
+        generation: u64,
+        previous: std::sync::Arc<Parsed>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+                    if let Some(document) =
+                        self.state.session().and_then(|session| session.document())
+                        && let Err(error) = reader
+                            .scroll_to_source(document, document.core().current_selection().head())
+                    {
+                        self.publish_feedback(layout_error_key(error), cx);
+                    }
+                    reader.schedule_height_hint(window, cx);
+                    let old = self
+                        .reader
+                        .replace(reader)
+                        .map(ReaderSurface::into_retired_index);
+                    // 旧解析已撤下，旧视图已经同步失效。回收槽忙时就地释放，不积压整份文档。
+                    if self
+                        .reader_retirement
+                        .as_ref()
+                        .is_none_or(|task| task.is_ready())
+                    {
+                        self.reader_retirement = Some(cx.background_executor().spawn(async move {
+                            drop((old, previous));
+                        }));
+                    }
+                    self.next_reader_generation = generation;
+                    self.update_menu(cx);
+                    self.refresh_statistics(window, cx);
+    }
+
     fn start_refresh(
         &mut self,
         job: ParseRefreshJob,
@@ -479,31 +514,7 @@ impl NativeDocumentWindow {
                             this.focus.focus(window, cx);
                         }
                     }
-                    if let Some(document) =
-                        this.state.session().and_then(|session| session.document())
-                        && let Err(error) = reader
-                            .scroll_to_source(document, document.core().current_selection().head())
-                    {
-                        this.publish_feedback(layout_error_key(error), cx);
-                    }
-                    reader.schedule_height_hint(window, cx);
-                    let old = this
-                        .reader
-                        .replace(reader)
-                        .map(ReaderSurface::into_retired_index);
-                    // 旧解析已撤下，旧视图已经同步失效。回收槽忙时就地释放，不积压整份文档。
-                    if this
-                        .reader_retirement
-                        .as_ref()
-                        .is_none_or(|task| task.is_ready())
-                    {
-                        this.reader_retirement = Some(cx.background_executor().spawn(async move {
-                            drop((old, previous));
-                        }));
-                    }
-                    this.next_reader_generation = generation;
-                    this.update_menu(cx);
-                    this.refresh_statistics(window, cx);
+                    this.install_refreshed_reader(reader, generation, previous, window, cx);
                 }
                 if let Some(job) = next {
                     this.start_refresh(job, window, cx, None);

@@ -2035,7 +2035,7 @@ impl ReaderSurface {
                 hit = token
                     .zip(projection.clone())
                     .and_then(|(token, projection)| {
-                        HitTarget::new(document, token, projection).ok()
+                        HitTarget::for_visual_text(document, token, projection).ok()
                     });
                 let line = div()
                     .flex()

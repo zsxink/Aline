@@ -78,6 +78,31 @@ pub enum ParseRefreshDisposition {
 }
 
 impl ReadonlySession {
+    /// 仅采纳已经预建阅读索引的离块候选，不另发一次可能被下一键取消的解析。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn publish_visual_retarget(
+        &mut self,
+        prepared: crate::document::PreparedNativeInput,
+        parsed: Parsed,
+        block: &aline_buffer::SrcRange,
+        selection: &aline_buffer::SrcSelection,
+    ) -> Result<(), DocError> {
+        let document = self.document.as_mut().ok_or(DocError::ClosedTarget)?;
+        if document.draft_retarget_budget().is_none()
+            || parsed.config() != self.limits.config
+            || parsed.projection().snapshot_id() != parsed.snapshot().id()
+        {
+            return Err(DocError::StaleResult);
+        }
+        let identity = document.edit_core()?.publish_visual_retarget(
+            prepared, &parsed, block, selection,
+        )?;
+        document.parsed = parsed.into();
+        document.parsed_identity = identity;
+        self.publish_parse_downgrades();
+        Ok(())
+    }
+
     /// 冻结当前可编辑文档，发行新解析请求并取消上一个解析请求。
     pub fn begin_parse_refresh(&mut self) -> Result<ParseRefreshJob, DocError> {
         let document = self.document.as_mut().ok_or(DocError::ClosedTarget)?;
@@ -166,6 +191,21 @@ impl ReadonlySession {
 }
 
 impl ReadonlyDocument {
+    /// 此资格只供普通草稿的跨块点击，不能替代要求解析当前的命令和导航。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn draft_retarget_budget(&self) -> Option<ParseBudget> {
+        (self.is_editable()
+            && self.pending_parse.is_none()
+            && self.core.mode() == crate::EditorMode::Visual
+            && self.core.open_block_draft().is_some()
+            && self.core.composition().is_none()
+            && self.parsed_identity.document_id() == self.core.document_id()
+            && self.parsed_identity.working_version().revision() == self.core.version().revision()
+            && self.parsed_identity.parse_config_generation() == self.core.parse_config_generation()
+            && self.parsed_identity.snapshot_id() == self.parsed.snapshot().id())
+            .then_some(self.parse_budget)
+    }
+
     fn matches_parse_request(&self, identity: &InputIdentity) -> bool {
         self.pending_parse
             .as_ref()

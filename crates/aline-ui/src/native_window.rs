@@ -3234,6 +3234,27 @@ fn parse_fallback_message(kind: DiagnosticKind) -> &'static str {
     }
 }
 
+/// 只有当前命中实际打开了可编辑正文，才把焦点从阅读控件交给编辑器。
+/// 脚注行本身必须保留 Tab 焦点，不能用整行是否可聚焦代替这次开块结果。
+fn open_reading_body(
+    document: &mut ReadonlyDocument,
+    focus_editor: impl FnOnce(),
+) -> Option<crate::InputIdentity> {
+    let selection = document.core().current_selection();
+    let snapshot = document.parsed().snapshot();
+    let selection = aline_buffer::SrcSelection::new(
+        snapshot.src_offset(selection.anchor()).ok()?,
+        snapshot.src_offset(selection.head()).ok()?,
+    )
+    .ok()?;
+    let identity = document.input_identity().ok()?;
+    if !document.open_visual_at(&identity, &selection).ok()? {
+        return None;
+    }
+    focus_editor();
+    Some(identity)
+}
+
 /// 布局失败反馈：预算类提示预算，其余归为内部错误，避免把所有失败都写成预算。
 fn layout_error_key(error: LayoutError) -> &'static str {
     match error {
@@ -7890,6 +7911,19 @@ impl NativeDocumentWindow {
         self.table_menu = None;
         self.code_language_menu = None;
         self.code_copy_receipt = None;
+        if target.is_draft_hit() {
+            window.prevent_default();
+            if !platform_modifier
+                && let Ok(candidate) = candidate
+                && let Ok(job) = target.prepare_retarget(
+                    document, reader.layout_token(), candidate,
+                    u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                )
+            {
+                self.start_visual_retarget(job, window, cx);
+            }
+            return;
+        }
         // IMAGE-03/06：平台修饰键（Cmd/Ctrl）+ 点击才处理链接；普通点击仍按
         // 原路径进入块编辑或只读定位，不因为落在链接文字上而改行为。
         if platform_modifier {
@@ -7966,34 +8000,23 @@ impl NativeDocumentWindow {
                     }
                 }
                 _ if document.is_editable() => {
-                    let current_selection = document.core().current_selection();
-                    let mapped = (|| {
-                        let snapshot = document.parsed().snapshot();
-                        aline_buffer::SrcSelection::new(
-                            snapshot.src_offset(current_selection.anchor())?,
-                            snapshot.src_offset(current_selection.head())?,
-                        )
-                    })();
-                    if let Ok(selection) = mapped
-                        && let Ok(identity) = document.input_identity()
-                        // 进入本分支时前面的组合守卫已确认无组合，同步执行期间
-                        // 组合状态不会变化，因此这里不会返回 `CompositionActive`。
-                        && let Ok(opened) = document.open_visual_at(&identity, &selection)
+                    if document.core().mode() == EditorMode::Visual {
+                        // GPUI 在冒泡阶段自动聚焦整行链接，拒绝的落点也不能抢焦点。
+                        window.prevent_default();
+                    }
+                    if let Some(identity) =
+                        open_reading_body(document, || self.focus.focus(window, cx))
+                        && let Some(cell) = target.table_cell()
+                        && let Ok(snapshot) = document.current_snapshot()
                     {
-                        if opened
-                            && let Some(cell) = target.table_cell()
-                            && let Ok(snapshot) = document.current_snapshot()
-                        {
-                            table_site = editable_input::SourceInputSite::for_table(
-                                document.parsed(),
-                                &snapshot,
-                                &identity,
-                                cell,
-                                cell.table_range().clone(),
-                                document.text_budget(),
-                            );
-                        }
-                        cx.notify();
+                        table_site = editable_input::SourceInputSite::for_table(
+                            document.parsed(),
+                            &snapshot,
+                            &identity,
+                            cell,
+                            cell.table_range().clone(),
+                            document.text_budget(),
+                        );
                     }
                 }
                 _ => {}

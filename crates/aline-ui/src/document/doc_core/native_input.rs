@@ -175,6 +175,39 @@ pub(crate) struct PreparedNativeInput {
     settlement: InputSettlement,
 }
 
+#[cfg(target_os = "macos")]
+impl PreparedNativeInput {
+    /// 仅普通输入组离块提供发布候选。准备阅读面和发布前复验共用同一快照与身份。
+    pub(crate) fn visual_close_result<'a>(
+        &'a self,
+        base: &'a aline_buffer::TextSnapshot,
+    ) -> Result<(&'a aline_buffer::TextSnapshot, InputIdentity), DocError> {
+        if !matches!(self.settlement, InputSettlement::Close(Some(_)))
+            || self.binding.mode != EditorMode::Visual
+            || self.binding.visual_extent.is_none()
+            || base.id() != &self.binding.base_snapshot
+        {
+            return Err(DocError::StaleResult);
+        }
+        let identity = &self.binding.identity;
+        let buffer = self.patch.buffer.as_ref();
+        let snapshot = buffer.map_or(base, |buffer| buffer.result_snapshot());
+        let current = identity.working_version();
+        let version = match buffer.and_then(|buffer| buffer.result_revision()) {
+            Some(revision) => current.after_commit(revision),
+            None => current.next_draft(),
+        }.map_err(DocError::Identity)?;
+        let next = InputIdentity::for_request(
+            identity.document_id().clone(),
+            version,
+            snapshot,
+            identity.parse_config_generation(),
+            identity.request_id().next().map_err(DocError::Identity)?,
+        ).map_err(DocError::Identity)?;
+        Ok((snapshot, next))
+    }
+}
+
 impl NativeInputJob {
     /// 只共享同一不可变 Buffer 基线。草稿及请求代次不充当基线键：
     /// 待提交组必然已推进草稿，而发布仍完整复验当前输入身份和选区。

@@ -10,7 +10,7 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
-use aline_buffer::{Affinity, SrcRange};
+use aline_buffer::{Affinity, SrcRange, TextBudget, TextSnapshot};
 use aline_markdown::{
     AlertKind, CodeLine, NavigationKind, Parsed, PresentationKind, PresentationNode,
     TableAlignment, TextStyle,
@@ -231,6 +231,7 @@ impl ContentIndex {
         let styles = drawn_styles(parsed);
         let (toc, toc_truncated) = toc_entries(parsed);
         let mut builder = Builder {
+            snapshot: parsed.snapshot(),
             styles,
             toc: Arc::new(toc),
             toc_truncated,
@@ -555,7 +556,26 @@ impl Context {
     }
 }
 
-struct Builder {
+/// 只在解析确认的引用内判定已有空行。嵌套续行可能带有多层引用前缀。
+fn empty_quote_line(line: &str) -> bool {
+    line.contains('>') && line.bytes().all(|byte| matches!(byte, b'>' | b' ' | b'\t'))
+}
+
+/// 解析确认的列表项仍需保留标记后的空白，否则插入会使其退化为普通段落。
+fn empty_item_line(line: &str) -> bool {
+    let marker = line.trim_end_matches([' ', '\t']);
+    if marker.len() == line.len() {
+        return false;
+    }
+    match marker.trim_start_matches([' ', '\t']).as_bytes() {
+        b"-" | b"*" | b"+" => true,
+        [digits @ .., b'.' | b')'] => !digits.is_empty() && digits.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
+}
+
+struct Builder<'a> {
+    snapshot: &'a TextSnapshot,
     styles: Vec<(Range<usize>, TextStyle)>,
     toc: Arc<Vec<TocEntry>>,
     toc_truncated: bool,
@@ -563,13 +583,81 @@ struct Builder {
     max_rows: usize,
 }
 
-impl Builder {
+impl<'a> Builder<'a> {
     fn push(&mut self, row: ContentRow) -> Result<(), ContentError> {
         if self.rows.len() >= self.max_rows {
             return Err(ContentError::Budget);
         }
         self.rows.try_reserve(1).map_err(|_| ContentError::Budget)?;
         self.rows.push(row);
+        Ok(())
+    }
+
+    /// 只扫描本层引用未被直接子块覆盖的部分。子块之前未结束的末行是其
+    /// 前缀，不能另算空行；嵌套引用、表格、代码等内部范围由各自的分支处理。
+    fn push_quote_lines(
+        &mut self,
+        source: Range<usize>,
+        quote_end: usize,
+        context: &mut Context,
+    ) -> Result<(), ContentError> {
+        if source.is_empty() {
+            return Ok(());
+        }
+        let range = self
+            .snapshot
+            .src_range(source.clone())
+            .map_err(|_| ContentError::InvalidRange)?;
+        let text = self
+            .snapshot
+            .slice(&range, TextBudget::new(range.len_bytes()))
+            .map_err(|_| ContentError::InvalidRange)?;
+        let mut start = source.start;
+        for line in text.split_inclusive('\n') {
+            let body = match line.strip_suffix('\n') {
+                Some(body) => body.strip_suffix('\r').unwrap_or(body),
+                None if source.end == quote_end => line,
+                None => break,
+            };
+            if empty_quote_line(body) {
+                let anchor = start
+                    .checked_add(body.len())
+                    .ok_or(ContentError::InvalidRange)?;
+                let row = self.row(
+                    anchor..anchor,
+                    None,
+                    Block::Text { leaves: Vec::new() },
+                    None,
+                    context,
+                );
+                self.push(row)?;
+            }
+            start = start
+                .checked_add(line.len())
+                .ok_or(ContentError::InvalidRange)?;
+        }
+        Ok(())
+    }
+
+    /// 列表项可能只含隐藏定义或被拒绝的子块。空白只能落在实际的标记行末尾。
+    fn push_empty_item(&mut self, item: &PresentationNode) -> Result<(), ContentError> {
+        let range = item.source_range();
+        let source = self
+            .snapshot
+            .slice(range, TextBudget::new(range.len_bytes()))
+            .map_err(|_| ContentError::InvalidRange)?;
+        let text = source
+            .strip_suffix("\r\n")
+            .or_else(|| source.strip_suffix('\n'))
+            .unwrap_or(&source);
+        if empty_item_line(text) {
+            let body = range
+                .byte_range()
+                .start
+                .checked_add(text.len())
+                .ok_or(ContentError::InvalidRange)?;
+            self.push(gap_row(body..body))?;
+        }
         Ok(())
     }
 
@@ -582,9 +670,15 @@ impl Builder {
             PresentationKind::BlockQuote { alert } => {
                 let saved = *context;
                 *context = context.with_quote(*alert);
+                let quote = node.source_range().byte_range();
+                let mut next = quote.start;
                 for child in node.children() {
+                    let source = child.source_range().byte_range();
+                    self.push_quote_lines(next..source.start, quote.end, context)?;
                     self.walk(child, context)?;
+                    next = source.end;
                 }
+                self.push_quote_lines(next..quote.end, quote.end, context)?;
                 *context = saved;
             }
             PresentationKind::List { start } => {
@@ -722,12 +816,16 @@ impl Builder {
     }
 
     /// 列表项：连续行内子节点合成一行，块子节点各自成行；标记落到首行。
+    ///
+    /// 没有任何子行的空列表项只在标记后带有空白时于正文起点保留零宽行
+    /// （见 `push_empty_item`）。
     fn walk_item(
         &mut self,
         item: &PresentationNode,
         context: &mut Context,
     ) -> Result<(), ContentError> {
         let children = item.children();
+        let before = self.rows.len();
         let mut index = 0usize;
         let mut first = true;
         while index < children.len() {
@@ -774,6 +872,9 @@ impl Builder {
             );
             self.push(row)?;
             first = false;
+        }
+        if self.rows.len() == before {
+            self.push_empty_item(item)?;
         }
         Ok(())
     }
@@ -1114,30 +1215,61 @@ mod tests {
     }
 
     #[test]
+    fn quote_blank_rows_skip_child_sources_and_obey_row_budget() -> Result<(), Box<dyn Error>> {
+        let (parsed, rows) = index("> [!TIP]\r\n> \r\n> 甲\r\n> \r\n")?;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.rows()[0].source, 12..12);
+        assert!(rows.rows()[0].alert_badge);
+        assert_eq!(rows.rows()[0].alert, Some(AlertKind::Tip));
+        assert!(!rows.rows()[1].alert_badge);
+        assert_eq!(rows.rows()[2].source, 23..23);
+        assert!(matches!(
+            ContentIndex::new(&parsed, 2),
+            Err(ContentError::Budget)
+        ));
+        for raw in [
+            "> ```\n> \n> ```",
+            "> | 甲 | 乙 |\n> | --- | --- |\n> | 丙 | 丁 |",
+            "> > 内容",
+            "> [link]: https://x.com\n> -\n\n尾段",
+            "> > [!NOTE]\n\n尾段",
+        ] {
+            let (_, rows) = index(raw)?;
+            assert!(
+                rows.rows().iter().all(|row| !row.source.is_empty()),
+                "{raw:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn nested_containers_expose_alert_lists_and_task_markers() -> Result<(), Box<dyn Error>> {
         let (parsed, index) = index(
             "> [!NOTE]\n> outer\n>\n> - first\n>   - nested **bold**\n\n- [x] task\n- plain\n",
         )?;
         let rows = index.rows();
         // 引用块与列表之间的空行保留为源码回退行。
-        assert_eq!(rows.len(), 6);
-        assert!(rows[3].drawn.is_none());
+        assert_eq!(rows.len(), 7);
+        assert!(rows[4].drawn.is_none());
         let outer = &rows[0];
         assert_eq!(drawn(&parsed, outer), "outer");
         assert_eq!(outer.quote_depth, 1);
         assert_eq!(outer.alert, Some(AlertKind::Note));
         assert!(outer.alert_badge);
         assert_eq!(outer.marker, None);
-        let first = &rows[1];
+        assert!(rows[1].source.is_empty());
+        assert_eq!(rows[1].quote_depth, 1);
+        let first = &rows[2];
         assert_eq!(drawn(&parsed, first), "first");
         assert_eq!(first.list_depth, 1);
         assert_eq!(first.marker, Some(ListMarker::Bullet));
-        let nested = &rows[2];
+        let nested = &rows[3];
         assert_eq!(drawn(&parsed, nested), "nested bold");
         assert_eq!(nested.list_depth, 2);
         assert_eq!(nested.marker, Some(ListMarker::Bullet));
         assert!(!nested.alert_badge);
-        let task = &rows[4];
+        let task = &rows[5];
         assert_eq!(drawn(&parsed, task), "\u{2611} task");
         assert_eq!(task.marker, Some(ListMarker::Bullet));
         assert!(
@@ -1145,7 +1277,7 @@ mod tests {
                 .iter()
                 .any(|leaf| leaf.kind == LeafKind::TaskMarker { checked: true })
         );
-        let plain = &rows[5];
+        let plain = &rows[6];
         assert_eq!(drawn(&parsed, plain), "plain");
         Ok(())
     }

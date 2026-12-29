@@ -82,6 +82,36 @@ impl DocCore {
         // 历史仍记录旧组结束时的选区。关闭仅提交冻结快照上的同一单区间补丁，
         // 新 Buffer 与预检时的当前草稿字节相同，因此这两个端点在新身份下仍合法。
         self.close_block(0)?;
+        self.finish_visual_retarget(selection, target)
+    }
+
+    /// 跨块点击与普通离块共用提交协议。先按真实 Buffer 候选校验目标和权限，
+    /// 发布失败保留原组，发布成功后只需重绑已校验的折叠选区。
+    #[cfg(target_os = "macos")]
+    pub(in crate::document) fn publish_visual_retarget(
+        &mut self,
+        prepared: super::PreparedNativeInput,
+        parsed: &Parsed,
+        block: &SrcRange,
+        selection: &SrcSelection,
+    ) -> Result<InputIdentity, DocError> {
+        let (snapshot, identity) = prepared.visual_close_result(self.buffer.snapshot())?;
+        if parsed.snapshot().id() != snapshot.id() || !selection.range().is_empty() {
+            return Err(DocError::StaleResult);
+        }
+        snapshot.validate_selection(selection)?;
+        let selection = selection_of(selection);
+        let target = checked_visual_target(snapshot, parsed, block, selection, self.limits.text)?;
+        self.publish_native_input(prepared)?;
+        self.finish_visual_retarget(selection, Some((target, String::new())))?;
+        Ok(identity)
+    }
+
+    fn finish_visual_retarget(
+        &mut self,
+        selection: SelectionSpec,
+        target: Option<(VisualInput, String)>,
+    ) -> Result<(), DocError> {
         let rebound = bind_selection(self.buffer.snapshot(), selection);
         debug_assert!(rebound.is_ok(), "封口后的 Buffer 必须与预检快照字节一致");
         self.buffer.set_selection(&rebound?)?;

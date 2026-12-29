@@ -228,7 +228,14 @@ impl ReaderIndex {
             .drawn_range(visual_drawn(parsed, content)?)
             .ok()
     }
-    /// 定位展开为多行的顶层容器；按该索引的解析快照确定从属行。
+    /// 定位应整体交给输入区的顶层容器（List / BlockQuote）及其从属阅读行。
+    ///
+    /// 判据是阅读行对块的归属，不是行数：按受检的块身份（起点命中且种类为容器）
+    /// 取块范围，起点落在块范围内的阅读行即从属行；空容器没有文字子行，索引在
+    /// 其块尾（正文起点）保留的零宽行同属该容器，其他行都在容器的分隔换行之后
+    /// 开始，不会被计入。从属行不止一行，或唯一一行的起点与块起点不一致（普通
+    /// 路径 `InputSite::for_row` 会拒绝该行）时，由容器范围绑定输入区；唯一一行
+    /// 起点与块起点一致时沿用普通路径，不改变既有挂载方式。
     ///
     /// 草稿可改变容器结束位置。阅读行仍属于原解析，因而不能用当前草稿的结束
     /// 偏移来决定哪些阅读行被输入区覆盖。
@@ -249,8 +256,18 @@ impl ReaderIndex {
         let source = block.range().byte_range();
         let rows = self.visual.rows();
         let first = rows.partition_point(|row| row.source.start < source.start);
-        let after = rows.partition_point(|row| row.source.start < source.end);
-        (after - first > 1).then_some((block.range(), first..after))
+        let mut after = rows.partition_point(|row| row.source.start < source.end);
+        if rows
+            .get(after)
+            .is_some_and(|row| row.source.start == source.end && row.source.is_empty())
+        {
+            after += 1;
+        }
+        let covered = after - first;
+        if covered == 1 && rows[first].source.start == source.start {
+            return None;
+        }
+        (covered > 0).then_some((block.range(), first..after))
     }
     pub(super) fn source_range(
         &self,

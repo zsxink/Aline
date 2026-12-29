@@ -160,6 +160,58 @@ impl HitTarget {
         })
     }
 
+    /// 普通可视正文允许保留已采用阅读面的投影，但身份必须来自当前工作版本。
+    /// 两种快照不同的目标只可申请离块，常规 validate 仍会拒绝它。
+    pub(super) fn for_visual_text(
+        document: &mut ReadonlyDocument,
+        layout: LayoutToken,
+        projection: Projection,
+    ) -> Result<Self, HitError> {
+        if document.is_parse_current() {
+            return Self::new(document, layout, projection);
+        }
+        if document.draft_retarget_budget().is_none()
+            || projection.snapshot_id() != document.parsed().snapshot().id()
+        {
+            return Err(HitError::StaleInput);
+        }
+        let identity = document.input_identity().map_err(|_| HitError::StaleInput)?;
+        Ok(Self {
+            identity, layout,
+            parsed_projection: document.parsed().projection().id().clone(),
+            projection, cell: None, table_menu: None,
+        })
+    }
+
+    pub(super) fn is_draft_hit(&self) -> bool {
+        self.identity.snapshot_id() != self.projection.snapshot_id()
+    }
+
+    pub(super) fn draft_selection(
+        &self,
+        document: &mut ReadonlyDocument,
+        current_layout: Option<LayoutToken>,
+        candidate: Result<usize, usize>,
+    ) -> Result<SrcSelection, HitError> {
+        self.ensure_layout(current_layout)?;
+        if !self.is_draft_hit() || self.cell.is_some() || self.table_menu.is_some()
+            || document.draft_retarget_budget().is_none()
+            || &self.parsed_projection != document.parsed().projection().id()
+            || self.identity != document.input_identity().map_err(|_| HitError::StaleInput)?
+        {
+            return Err(HitError::StaleInput);
+        }
+        let (selection, hit) = self.resolve(candidate, self.candidate_affinity(candidate))?;
+        if !matches!(hit.precision, MappingPrecision::Exact | MappingPrecision::Aligned)
+            || super::readonly_content::navigation_intent(
+                document.parsed(), hit.source.byte_range().start,
+            ).is_some()
+        {
+            return Err(HitError::Navigation);
+        }
+        Ok(selection)
+    }
+
     pub(super) fn for_table_cell(mut self, target: aline_edit::TableTarget) -> Self {
         self.cell = Some(target);
         self
@@ -217,17 +269,20 @@ impl HitTarget {
         current_layout: Option<LayoutToken>,
         candidate: Result<usize, usize>,
     ) -> Result<HitOutcome, HitError> {
+        self.navigate(document, current_layout, candidate, self.candidate_affinity(candidate))
+    }
+
+    fn candidate_affinity(&self, candidate: Result<usize, usize>) -> Affinity {
         // TextLayout 给出的 glyph 起点偏向来源之前；绘制末端必须偏向之后，
         // 否则仅含一个 Aligned 实体的行在末端会回到实体源码起点。
         let local_drawn = match candidate {
             Ok(local_drawn) | Err(local_drawn) => local_drawn,
         };
-        let affinity = if local_drawn == self.projection.drawn_text().len() {
+        if local_drawn == self.projection.drawn_text().len() {
             Affinity::After
         } else {
             Affinity::Before
-        };
-        self.navigate(document, current_layout, candidate, affinity)
+        }
     }
     pub(super) fn navigate(
         &self,
@@ -454,6 +509,30 @@ mod tests {
         let head = document.core().current_selection().head();
         assert!(expected.start <= head && head <= expected.end);
         assert!(document.core().has_open_block());
+        assert_eq!(document.core().history_node_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn footnote_row_gives_editor_focus_only_when_body_opens() -> Result<(), Box<dyn Error>> {
+        let raw = "起始段\n\n> 正文[^1]\n\n[^1]: 脚注";
+        let mut session = editable_session(raw.as_bytes())?;
+        let document = session.document_mut().ok_or("document")?;
+        let token = layout(document, EditorMode::Visual, 600.0)?
+            .token()
+            .ok_or("token")?;
+        let target = make_target(document, EditorMode::Visual, 2, token)?;
+        let mut focus_count = 0;
+        let hit = target.navigate_candidate(document, Some(token), Ok(3))?;
+        assert_eq!(hit.source_range().byte_range(), 16..16);
+        assert!(super::super::open_reading_body(document, || focus_count += 1).is_some());
+        assert_eq!(focus_count, 1);
+        assert_eq!(document.core().current_selection().head(), 16);
+        // 即使已有打开块，紧贴脚注的拒绝落点也不能重复请求正文焦点。
+        let hit = target.navigate_candidate(document, Some(token), Ok(6))?;
+        assert_eq!(hit.source_range().byte_range(), 19..19);
+        assert!(super::super::open_reading_body(document, || focus_count += 1).is_none());
+        assert_eq!(focus_count, 1);
         assert_eq!(document.core().history_node_count(), 0);
         Ok(())
     }

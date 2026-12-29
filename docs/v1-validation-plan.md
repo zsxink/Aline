@@ -1,6 +1,6 @@
 # Aline V1 实现前验证清单
 
-更新日期：2026-12-28
+更新日期：2026-12-29
 需求依据：[V1 PRD 0.9](./v1-prd.md)  
 评审记录：[产品问题批阅归档](./archive/2026-10-28-v1-open-questions.md) · [架构问题确认归档](./archive/2026-10-29-v1-architecture-decisions.md) · [Rust 与引擎问题确认归档](./archive/2026-10-29-rust-style-decisions.md) · [UI 问题确认归档](./archive/2026-10-29-ui-decisions.md) · [插件问题确认归档](./archive/2026-10-29-plugin-decisions.md) · [主题决定归档](./archive/2026-10-29-theme-decisions.md)
 
@@ -9,6 +9,14 @@
 以下 V 项均**未整项完成**；M0 已执行的工程与无头基础分项在对应条目和结果表中单列，不能由局部结果推断整项通过。涉及格式、默认数值或边界尚未固化的地方，先制作可检查的方案或样本，再回填 PRD 及专门规范。正式 V1 发布前，所有发布阻塞项必须完成。
 
 **当前验证范围**　AC-12 和 TH-T01 覆盖 Aline、GitHub、Notion、Vue、飞书各三种模式。分别验证启动默认值、已有选择、失效回退、独立代码配色及主题切换后的编辑状态。下文 M4 的四套主题和 GitHub 启动默认值仅描述当时的版本。
+
+**2026-12-29 引用块与容器正文编辑（V-01/07/09 补记）**　按 `restore-visual-block-editing`，在 macOS 27.3.1 arm64、简体中文、2×、960×640 点、隔离 HOME 的原生 debug 窗口分步复验。用 cua-driver 前台点击、键入普通文字或逐键输入微信拼音，通过原生菜单执行撤销、重做和保存。截图、点击记录、原始样本、保存文件与逐字节核对结果留在 `logs/validation/restore-visual-block-editing/native-2/`。此前 `native-1/` 记录了阅读态任务框、组合中拒绝撤销及旧版打开态点击失效的情况。
+
+- **输入与离块**　在 `> 甲乙\n\n尾段` 点中源码字节 5，输入 `xin` 再按空格，得到 `> 甲新乙\n\n尾段`。点击尾段离块后一次撤销恢复原文，重做和显式保存后均为预期的 19 字节，没有新增末尾换行。退出重开后再次点击可从「甲」前移到「甲」「新」之间。撤销时的源码选区另由无头测试断言。
+- **命中与保真**　多行引用的中间空行可接收首字，连续两个空引用行分别输入得到 `> 甲\n> 乙`。同名列表项、内外层同名引用和打开后重新点击均只改目标处。含隐藏链接定义、裸列表及嵌套提示标记的样本只在相邻真实空行插入，保留隐藏目标及标记。NOTE 正文的中文组合经 Escape 取消后文件不变，再确认「新」只改正文。TIP、IMPORTANT、WARNING、CAUTION 分别普通输入，五类标记均保留。
+- **控件与历史**　含脚注的引用正文一次点击即可键入，点击随输入移位的脚注引用跳至定义。引用内任务列表先编辑第一项，再点击第二项已打开的标记，只切换第二项一次，单独撤销、重做均保留第一项输入。引用内表格只改所点单元格。组合中保护、跨脚注替换和旧回调拒绝时的草稿、选区、历史由无头测试核对。
+
+以上只覆盖当前机器和所列交互。未复验早期记录中的全局滚动、普通标题焦点问题及软折行接缝，未测多字候选翻页、英文界面、其他缩放、Intel Mac、Windows 或 Linux。V-01/07/09 整项状态不变。
 
 **2026-12-28 启动未命名文档与空状态页（V-09 补记）：** 按[决定 §58](./decisions.md#58-2026-12-28-启动与新建文档直接进入未命名文档编辑器)，在 macOS arm64、简体中文、960×640 点 debug 构建与隔离 HOME 下启动：窗口直接显示“未命名文档”标签、可编辑空文档与状态栏“0 字符 1 行”，不再显示“打开一个 Markdown 文档开始阅读。”空状态页。另将同一改动构建的 release 安装到 `/Applications/Aline.app`（ad-hoc 签名）后以同规格隔离 HOME 启动复验，显示相同，截图见 `logs/validation/2026-12-28-startup-untitled-document/install-1/installed-startup.png`。关闭唯一标签后画布回到空状态页，可见“打开 Markdown 文档…”与“新建文档”两个按钮。截图见 `logs/validation/2026-12-28-startup-untitled-document/run-1/startup.png`、`after-close-last.png`。`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（1911 passed、0 failed、4 ignored，93 个测试二进制）与 `scripts/check_ui_catalog.py`、`scripts/check_ui_tokens.py` 通过。未覆盖 Windows/Linux、其他缩放与屏幕阅读器，不改变 V-09 整项结论。
 
