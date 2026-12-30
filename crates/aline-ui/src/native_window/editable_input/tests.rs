@@ -2503,3 +2503,4 @@ fn core_stale_result_rejection_keeps_edit_refused_feedback() -> TestResult {
 }
 
 mod containers;
+mod heading;

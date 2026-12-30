@@ -245,3 +245,47 @@ fn raw_input_rejects_md11_endpoints_and_html_boundary() -> TestResult {
     ));
     Ok(())
 }
+
+#[test]
+fn heading_continuation_requires_one_separator_and_a_real_candidate_target() -> TestResult {
+    for (base, inserted, expected) in [
+        ("#", "\n", Some(2..2)),
+        ("# ", "\n", Some(3..3)),
+        ("# a", "\r\n", Some(5..5)),
+        ("# a", "\nabc", Some(4..7)),
+        ("# a", "\n\n", None),
+        ("# a", "\n\nabc", None),
+        ("#非标题", "\n", None),
+        ("a\n===", "\n", None),
+        ("abc", "\n", None),
+    ] {
+        let snapshot = TextSnapshot::new(base.into(), TEXT)?;
+        let parsed = parse(&snapshot, ParseConfig::m0(), ParseBudget::m0())?;
+        let block = snapshot.src_range(0..base.len())?;
+        let end = snapshot.src_offset(base.len())?;
+        let selection = SrcSelection::new(end.clone(), end)?;
+        let anchor = selection.range();
+        let PlanOutcome::Changed(plan) = plan_raw_block_input(
+            &parsed,
+            &selection,
+            &VISUAL,
+            &block,
+            RawBlockEdit::new(&anchor, "", inserted),
+            EDIT,
+        )?
+        else {
+            return Err("应生成标题输入补丁".into());
+        };
+        let change = validate_change(&plan, &snapshot, &parsed, &selection, &VISUAL)?;
+        assert_eq!(
+            change.batch().patches(),
+            &[(base.len()..base.len(), inserted.to_owned())]
+        );
+        assert_eq!(
+            change.candidate_heading_body().map(|r| r.byte_range()),
+            expected,
+            "{base:?} {inserted:?}"
+        );
+    }
+    Ok(())
+}

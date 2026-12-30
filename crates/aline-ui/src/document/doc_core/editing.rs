@@ -356,6 +356,16 @@ impl DocCore {
         current.text().src_range(range).map_err(DocError::Buffer)
     }
 
+    /// 已复验的阅读面按同一逻辑快照定位输入区，禁止用旧解析裁剪新草稿。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn parsed_visual_range(&self, parsed: &aline_markdown::Parsed) -> Option<SrcRange> {
+        let snapshot = self.cached_current_text().ok()?;
+        if snapshot.id() != parsed.snapshot().id() {
+            return None;
+        }
+        snapshot.src_range(self.logical_visual_extent().ok()??).ok()
+    }
+
     fn logical_visual_extent(&self) -> Result<Option<Range<usize>>, DocError> {
         let Some(block) = &self.open else {
             return Ok(None);

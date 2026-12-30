@@ -78,6 +78,31 @@ pub enum ParseRefreshDisposition {
 }
 
 impl ReadonlySession {
+    /// 输入已在后台按实际发布快照准备好标题后的阅读行。先复验，提交失败保留旧阅读面。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn publish_heading_input(
+        &mut self,
+        prepared: crate::document::PreparedNativeInput,
+        parsed: Parsed,
+    ) -> Result<(), DocError> {
+        let document = self.document.as_mut().ok_or(DocError::ClosedTarget)?;
+        let (buffer, _, _) = prepared.heading_result().ok_or(DocError::StaleResult)?;
+        let snapshot = buffer.result_snapshot();
+        if parsed.config() != self.limits.config
+            || parsed.snapshot().id() != snapshot.id()
+            || parsed.projection().snapshot_id() != snapshot.id()
+        {
+            return Err(DocError::StaleResult);
+        }
+        let identity = prepared.heading_identity()?;
+        document.edit_core()?.publish_native_input(prepared)?;
+        document.cancel_pending_parse();
+        document.parsed = parsed.into();
+        document.parsed_identity = identity;
+        self.publish_parse_downgrades();
+        Ok(())
+    }
+
     /// 仅采纳已经预建阅读索引的离块候选，不另发一次可能被下一键取消的解析。
     #[cfg(target_os = "macos")]
     pub(crate) fn publish_visual_retarget(
@@ -191,6 +216,11 @@ impl ReadonlySession {
 }
 
 impl ReadonlyDocument {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn reader_limits(&self) -> (ParseConfig, ParseBudget, TextBudget) {
+        (self.parsed.config(), self.parse_budget, self.text_budget())
+    }
+
     /// 此资格只供普通草稿的跨块点击，不能替代要求解析当前的命令和导航。
     #[cfg(target_os = "macos")]
     pub(crate) fn draft_retarget_budget(&self) -> Option<ParseBudget> {

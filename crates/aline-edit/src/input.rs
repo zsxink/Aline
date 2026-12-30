@@ -158,3 +158,58 @@ fn copy_fragment(fragment: &str) -> Result<String, EditRefusal> {
     copy.push_str(fragment);
     Ok(copy)
 }
+
+/// 只读复验时已有的解析，保留单个候选范围，避免提交时再次解析或长期持有整棵树。
+pub(crate) fn heading_body(parsed: &Parsed, plan: &crate::ChangePlan) -> Option<SrcRange> {
+    let [(patch, _)] = plan.batch().patches() else {
+        return None;
+    };
+    if plan.group_reason() != crate::GroupReason::RawBlockInput
+        || plan.before_selection().range().byte_range() != *patch
+    {
+        return None;
+    }
+    let snapshot = parsed.snapshot();
+    let budget = plan.budget.text();
+    let caret = plan.target_selection().head();
+    let blocks = parsed.blocks();
+    let preceding = blocks.partition_point(|block| block.range().byte_range().start < caret);
+    let (heading, body) = match blocks.get(preceding.checked_sub(1)?)? {
+        paragraph
+            if paragraph.kind() == BlockKind::Paragraph
+                && caret <= paragraph.range().byte_range().end =>
+        {
+            (
+                blocks.get(preceding.checked_sub(2)?)?,
+                paragraph.range().clone(),
+            )
+        }
+        previous => {
+            let anchor = snapshot.src_range(caret..caret).ok()?;
+            if !is_blank_input_anchor(parsed, &anchor, budget) {
+                return None;
+            }
+            (previous, anchor)
+        }
+    };
+    // 解析器已确认标题。Setext 必有独立下划线行，不按井号前缀猜测语义。
+    if heading.kind() != BlockKind::Heading
+        || snapshot
+            .slice(heading.range(), budget)
+            .ok()?
+            .contains(['\n', '\r'])
+    {
+        return None;
+    }
+    let start = body.byte_range().start;
+    let end = heading.range().byte_range().end;
+    if patch.start > end && patch.start != start {
+        return None;
+    }
+    let separator = snapshot.src_range(end..start).ok()?;
+    matches!(
+        snapshot.slice(&separator, budget).ok()?.as_ref(),
+        "\n" | "\r\n"
+    )
+    .then_some(body)
+}

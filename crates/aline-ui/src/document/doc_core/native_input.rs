@@ -177,6 +177,45 @@ pub(crate) struct PreparedNativeInput {
 
 #[cfg(target_os = "macos")]
 impl PreparedNativeInput {
+    /// 标题续输只用实际待发布的 Buffer 快照。离块、删除和无变化不重建正文帧。
+    pub(crate) fn heading_result(
+        &self,
+    ) -> Option<(
+        &aline_buffer::PreparedBufferEdit,
+        &InputIdentity,
+        &Range<usize>,
+    )> {
+        let InputTargetUpdate::HeadingBody(body) = &self.patch.target else {
+            return None;
+        };
+        if self.settlement.closes_block() {
+            return None;
+        }
+        Some((
+            self.patch.buffer.as_ref()?,
+            &self.binding.identity,
+            &body.extent,
+        ))
+    }
+
+    /// 预建输入投影和会话采纳须使用同一个发布后身份。提交不另发派生请求。
+    pub(crate) fn heading_identity(&self) -> Result<InputIdentity, DocError> {
+        let (buffer, origin, _) = self.heading_result().ok_or(DocError::StaleResult)?;
+        let snapshot = buffer.result_snapshot();
+        let version = origin
+            .working_version()
+            .after_commit(snapshot.revision())
+            .map_err(DocError::Identity)?;
+        InputIdentity::for_request(
+            origin.document_id().clone(),
+            version,
+            snapshot,
+            origin.parse_config_generation(),
+            origin.request_id(),
+        )
+        .map_err(DocError::Identity)
+    }
+
     /// 仅普通输入组离块提供发布候选。准备阅读面和发布前复验共用同一快照与身份。
     pub(crate) fn visual_close_result<'a>(
         &'a self,

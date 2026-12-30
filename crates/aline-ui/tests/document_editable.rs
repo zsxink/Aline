@@ -211,6 +211,43 @@ fn editable_visual_input_rollover_rebinds_to_newly_parsed_block() -> TestResult 
 }
 
 #[test]
+fn editable_visual_heading_rollover_keeps_the_body_site_and_history() -> TestResult {
+    for (draft, expected, start) in [
+        ("\n", "# 甲\n中", 6),
+        ("\r\n", "# 甲\r\n中", 7),
+        ("\n新", "# 甲\n新中", 6),
+    ] {
+        let mut doc = DocCore::new_editable("# 甲", collapsed(5), limits())?;
+        let snapshot = doc.current_snapshot(TEXT)?;
+        let parsed = parse(snapshot.text(), ParseConfig::m0(), ParseBudget::m0())?;
+        let block = parsed.blocks().first().ok_or("夹具应有标题")?;
+        let identity = doc.current_input_identity()?;
+        doc.open_visual_block(&identity, &parsed, block.range(), snapshot.selection())?;
+        doc.type_selection(&identity, draft, 0)?;
+        let identity = doc.current_input_identity()?;
+        doc.type_selection(&identity, "中", 901)?;
+        assert_eq!(doc.buffer_text()?, format!("# 甲{draft}"));
+        assert_eq!(doc.open_block_draft(), Some("中"));
+        let current = doc.current_snapshot(TEXT)?;
+        assert_eq!(
+            doc.visual_block_range(&current)?.map(|r| r.byte_range()),
+            Some(start..expected.len())
+        );
+        assert_eq!(doc.current_selection(), collapsed(expected.len()));
+        assert_eq!(doc.undo_depth(), 1);
+        doc.escape(902)?;
+        assert_eq!(doc.buffer_text()?, expected);
+        assert_eq!(doc.undo_depth(), 2);
+        doc.undo()?;
+        assert_eq!(doc.buffer_text()?, format!("# 甲{draft}"));
+        doc.undo()?;
+        assert_eq!(doc.buffer_text()?, "# 甲");
+        assert_eq!(doc.current_selection(), collapsed(5));
+    }
+    Ok(())
+}
+
+#[test]
 fn editable_visual_input_rollover_in_gap_leaves_pending_group_intact() -> TestResult {
     let mut doc = DocCore::new_editable("甲", collapsed(3), limits())?;
     let snapshot = doc.current_snapshot(TEXT)?;

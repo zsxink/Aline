@@ -61,6 +61,7 @@ use super::theme_style::{NativeTheme, TextAppearance};
 use super::{NativeDocumentWindow, PreparedLayout, SaveIntent, tokens};
 
 mod click;
+mod heading;
 mod retarget;
 use click::InputClick;
 
@@ -1443,8 +1444,7 @@ impl ScheduledInput {
         else {
             return false;
         };
-        if view.site.source != origin.view.site.source
-            || view.site.mode != origin.view.site.mode
+        if view.site.mode != origin.view.site.mode
             || origin.selection != Some(document.core().current_selection())
         {
             return false;
@@ -1457,6 +1457,27 @@ impl ScheduledInput {
             .is_none()
         {
             return false;
+        }
+        if view.site.source != origin.view.site.source {
+            if frame.and_then(|frame| frame.heading_origin.as_ref()) != Some(&origin.view.identity)
+            {
+                return false;
+            }
+            // step 在封口前已经校验替换范围等于当前选区。只给这一个触发键按新投影
+            // 重新映射同一源选区，排队的旧平台范围仍由 checked_view 拒绝。
+            let (InputIntent::Mark(range, ..) | InputIntent::Replace(range, _)) = &mut self.intent
+            else {
+                return false;
+            };
+            if range.is_some() {
+                let Some(units) = view
+                    .bound(&identity)
+                    .and_then(|bound| bound.utf16_from_source_selection(current.selection()).ok())
+                else {
+                    return false;
+                };
+                *range = Some(units.code_unit_range());
+            }
         }
         origin.view = view;
         true
@@ -1723,6 +1744,8 @@ struct InputGeometry {
 pub(super) struct InputFrame {
     // 即使派生投影失效或已清除，迟到的平台回调仍属于注册它的文档。
     owner: DocumentId,
+    // 仅封口发布到下一次重绘期间存在，证明旧处理器与新正文输入帧的关系。
+    heading_origin: Option<InputIdentity>,
     active: Rc<RefCell<Option<InputView>>>,
 }
 
@@ -1781,6 +1804,7 @@ impl InputFrame {
     fn new(view: InputView) -> Self {
         Self {
             owner: view.identity.document_id().clone(),
+            heading_origin: None,
             active: Rc::new(RefCell::new(Some(view))),
         }
     }
@@ -1995,6 +2019,17 @@ impl NativeDocumentWindow {
         else {
             return false;
         };
+        // 旧处理器可能在下一帧绘制前收到后续语义键。显式平台坐标始终留在原帧。
+        let continued = self
+            .input_frame
+            .as_ref()
+            .filter(|next| {
+                !intent.carries_platform_coordinates(document.core().composition().is_some())
+                    && next.continues_heading(frame)
+                    && next.accepts(document)
+            })
+            .cloned();
+        let frame = continued.as_ref().unwrap_or(frame);
         match frame.recovery_for(document, &intent) {
             InputRecovery::Proceed => {}
             // 平台坐标只对其注册帧有效；命令推进版本后必须拒收。
@@ -2079,6 +2114,13 @@ impl NativeDocumentWindow {
                 composition,
             } => {
                 self.settle_after_input(Some(frame), changed, composition, window, cx);
+                if self.input_scheduler.has_pending()
+                    && let Some(document) =
+                        self.state.session().and_then(|session| session.document())
+                {
+                    self.input_scheduler
+                        .advance_heading_mark(&input, frame, document);
+                }
                 InputExecution::Applied
             }
             InputStep::Recovered {
@@ -2151,7 +2193,24 @@ impl NativeDocumentWindow {
 
     /// 把冻结好的输入 job 交给后台执行器；结果回到主线程发布。
     fn start_input_job(&mut self, job: NativeInputJob, window: &Window, cx: &mut Context<Self>) {
-        self.dispatch_native_input(window, cx, async move { job.run() }, Self::finish_input_job);
+        let limits = self
+            .state
+            .session()
+            .and_then(|session| session.document())
+            .map(ReadonlyDocument::reader_limits);
+        self.dispatch_native_input(
+            window,
+            cx,
+            async move {
+                let prepared = job.run()?;
+                let reader = heading::HeadingReader::prepare(
+                    &prepared,
+                    limits.ok_or(DocError::ClosedTarget)?,
+                );
+                Ok((prepared, reader.transpose()))
+            },
+            Self::finish_input_job,
+        );
     }
 
     /// 原生输入与串行验证共用同一后台执行、弱窗口回送和任务槽。
@@ -2205,7 +2264,7 @@ impl NativeDocumentWindow {
     /// 后台结果发布：独立输入就地结束，封口则重放触发意图并继续排水。
     fn finish_input_job(
         &mut self,
-        result: Result<PreparedNativeInput, DocError>,
+        result: Result<(PreparedNativeInput, heading::ReaderResult), DocError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2224,7 +2283,7 @@ impl NativeDocumentWindow {
         }
         if matches!(active.input().intent, InputIntent::Escape) {
             match result {
-                Ok(prepared) => match self.publish_native(prepared) {
+                Ok((prepared, _)) => match self.publish_native(prepared) {
                     Ok(_) => self.finish_escape(window, cx),
                     Err(error) => self.retry_or_fallback(active, error, window, cx),
                 },
@@ -2234,7 +2293,21 @@ impl NativeDocumentWindow {
             return;
         }
         let settled = match result {
-            Ok(prepared) => self.publish_native(prepared),
+            Ok((prepared, None)) => self.publish_native(prepared),
+            Ok((prepared, Some(reader))) => {
+                // 旧标题已撤销、选区变动或新行无法布局时，不把等待键退化重放到标题上。
+                match reader
+                    .and_then(|reader| self.publish_heading_reader(reader, prepared, window, cx))
+                {
+                    Ok(outcome) => Ok(outcome),
+                    Err(error) => {
+                        self.input_scheduler.clear();
+                        self.show_edit_refusal(error, cx);
+                        self.defer_close_after_input(window, cx);
+                        return;
+                    }
+                }
+            }
             Err(error) => Err(error),
         };
         match settled {
@@ -2328,7 +2401,14 @@ impl NativeDocumentWindow {
                         })
                         .map(super::edit_actions::VisualInputRestore::new);
                 }
-                self.refresh_after_edit(window, cx);
+                if !self
+                    .state
+                    .session()
+                    .and_then(|session| session.document())
+                    .is_some_and(ReadonlyDocument::is_parse_current)
+                {
+                    self.refresh_after_edit(window, cx);
+                }
             }
             if let Some(frame) = frame {
                 self.rebind_frame(frame);
@@ -2995,8 +3075,23 @@ impl ContainerInput {
         }
         let (identity, current) = InputView::current(document)?;
         let opened = document.core().visual_block_range(&current).ok()??;
-        let (container, rows) =
-            index.visual_container_rows(document.parsed(), opened.byte_range().start)?;
+        let parsed = document.parsed();
+        let (container, rows) = index
+            .visual_container_rows(parsed, opened.byte_range().start)
+            .or_else(|| {
+                // 只在同一基线上换算未封口草稿的旧长度，不能拿新长度吞掉相邻行。
+                if document.core().open_block_draft().is_none()
+                    || document.core().open_block_baseline() != Some(parsed.snapshot().revision())
+                {
+                    return None;
+                }
+                let prior = resized(
+                    opened.byte_range(),
+                    current.len_bytes(),
+                    parsed.snapshot().len_bytes(),
+                )?;
+                index.heading_draft_rows(parsed, &parsed.snapshot().src_range(prior).ok()?)
+            })?;
         // 使用容器范围绑定输入区：从属行可能在引用前缀或松散列表标记之后开始，
         // 空容器则根本没有文字行；正文起点由该范围的映射给出，不手算前缀长度。
         let site = InputSite::for_row(document, container.clone(), active)?;

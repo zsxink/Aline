@@ -1,6 +1,6 @@
 //! 计划消费前的完整复验：工作版本、投影、选区、期望片段与候选重读。
 
-use aline_buffer::{CheckedBatch, SelectionSpec, SrcSelection, TextSnapshot};
+use aline_buffer::{CheckedBatch, SelectionSpec, SrcRange, SrcSelection, TextSnapshot};
 use aline_markdown::{Block, Parsed, ProtectedRange, StyledRange};
 
 use crate::command::{EditContext, GroupReason};
@@ -16,6 +16,7 @@ pub struct ValidatedChange<'a> {
     plan: &'a ChangePlan,
     batch: &'a CheckedBatch,
     candidate_blocks: Vec<Block>,
+    heading_body: Option<SrcRange>,
     candidate_protected_ranges: Vec<ProtectedRange>,
     candidate_styled_ranges: Vec<StyledRange>,
 }
@@ -56,6 +57,13 @@ impl<'a> ValidatedChange<'a> {
     /// 范围绑定独立候选快照。在同一批次成功发布后，须按实际 Buffer 快照重新绑定。
     pub fn candidate_blocks(&self) -> &[Block] {
         &self.candidate_blocks
+    }
+
+    /// 返回原始块输入末端所在的、紧接顶层 ATX 标题的空行锚点或正文段落。
+    /// 仅绑定复验候选快照。单补丁与原选区不符、非相邻或无法证明行归属时返回空。
+    /// 该范围不授予输入权限，文档所有者仍须核对原块、实际选区及保护范围。
+    pub fn candidate_heading_body(&self) -> Option<&SrcRange> {
+        self.heading_body.as_ref()
     }
 
     /// 返回与候选顶层块绑定同一快照的受保护源码范围。
@@ -122,6 +130,7 @@ pub fn validate_change<'a>(
     Ok(ValidatedChange {
         plan,
         batch: plan.batch(),
+        heading_body: crate::input::heading_body(&candidate.parsed, plan),
         candidate_blocks: copy_metadata(candidate.parsed.blocks())?,
         candidate_protected_ranges: copy_metadata(candidate.parsed.protected_ranges())?,
         candidate_styled_ranges: copy_metadata(candidate.parsed.styled_ranges())?,

@@ -97,7 +97,38 @@ pub(super) struct ReaderIndex {
 }
 impl ReaderIndex {
     pub(super) fn new(document: &ReadonlyDocument, max_rows: usize) -> Result<Self, LayoutError> {
-        Self::from_parsed(document.parsed(), max_rows, document.text_budget())
+        let mut index = Self::from_parsed(document.parsed(), max_rows, document.text_budget())?;
+        if document.is_parse_current() {
+            index.prepare_open_input(document, document.parsed(), max_rows)?;
+        }
+        Ok(index)
+    }
+
+    /// 已复验的刷新也可能来自组合取消。锚点仍打开时不能丢掉尾部空行。
+    pub(super) fn prepare_open_input(
+        &mut self,
+        document: &ReadonlyDocument,
+        parsed: &Parsed,
+        max_rows: usize,
+    ) -> Result<(), LayoutError> {
+        let core = document.core();
+        let Some(range) = core.parsed_visual_range(parsed) else {
+            return Ok(());
+        };
+        if range.is_empty() {
+            self.ensure_blank_input_row(parsed, &range, document.text_budget(), max_rows)?;
+        } else if core.open_block_draft().is_some()
+            && let Ok(line) = self
+                .source
+                .binary_search_by_key(&range.byte_range().end, |row| row.byte_range().end)
+            && let Some(next) = self.source.get(line + 1)
+            && next.byte_range().start > range.byte_range().end
+        {
+            self.visual
+                .split_heading_body(parsed, &range, next, max_rows)
+                .map_err(content_error)?;
+        }
+        Ok(())
     }
 
     pub(super) fn from_parsed(
@@ -269,6 +300,43 @@ impl ReaderIndex {
         }
         (covered > 0).then_some((block.range(), first..after))
     }
+    /// 待定组重做后的解析可能同时含标题和新正文。输入区已绘制整份草稿，
+    /// 阅读面只折叠同一快照中被它覆盖的行，后方独立段落保持原状。
+    pub(super) fn heading_draft_rows<'a>(
+        &self,
+        parsed: &'a Parsed,
+        draft: &SrcRange,
+    ) -> Option<(&'a SrcRange, Range<usize>)> {
+        self.check(parsed).ok()?;
+        let range = parsed.snapshot().validate_range(draft).ok()?;
+        let rows = self.visual.rows();
+        let first = rows.partition_point(|row| row.source.start < range.start);
+        let heading = rows.get(first)?;
+        if heading.heading.is_none()
+            || heading.source.start != range.start
+            || heading.source.end >= range.end
+        {
+            return None;
+        }
+        let after = rows.partition_point(|row| row.source.start < range.end);
+        if after <= first + 1 {
+            return None;
+        }
+        let blocks = parsed.blocks();
+        let root = blocks
+            .binary_search_by_key(&range.start, |block| block.range().byte_range().start)
+            .ok()?;
+        let body = blocks.get(root + 1)?;
+        if body.kind() != BlockKind::Paragraph
+            || body.range().byte_range().end < range.end
+            || rows.get(after - 1)?.source.end > range.end
+                && body.range().byte_range().end != range.end
+        {
+            return None;
+        }
+        Some((blocks.get(root)?.range(), first..after))
+    }
+
     pub(super) fn source_range(
         &self,
         parsed: &Parsed,

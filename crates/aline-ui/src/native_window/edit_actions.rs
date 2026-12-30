@@ -20,7 +20,7 @@ use crate::{
     WorkingVersion,
 };
 
-const MAX_READER_ROWS: usize = 1_000_000;
+pub(super) const MAX_READER_ROWS: usize = 1_000_000;
 
 /// 只接收冻结候选及预算，不跨线程持有窗口、列表、恢复请求或可写文档。
 pub(super) fn prepare_index(
@@ -484,6 +484,7 @@ impl NativeDocumentWindow {
                         let generation = generation.ok_or(LayoutError::GenerationExhausted)?;
                         let mut index = index.ok_or(LayoutError::StaleInput)??;
                         index.check(parsed)?;
+                        index.prepare_open_input(document, parsed, MAX_READER_ROWS)?;
                         if let Some(restore) = &this.visual_input_restore {
                             restore.prepare_reader(document, parsed, &mut index)?;
                         }

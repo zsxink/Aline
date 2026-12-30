@@ -712,7 +712,7 @@ impl DocCore {
     pub(super) fn update_raw_input_target(&mut self, target: InputTargetUpdate) {
         match target {
             InputTargetUpdate::Preserve => {}
-            InputTargetUpdate::Rebind(target) => {
+            InputTargetUpdate::Rebind(target) | InputTargetUpdate::HeadingBody(target) => {
                 if let Some(block) = self.open.as_mut() {
                     block.target = InputTarget::Visual(target);
                 }
@@ -740,6 +740,7 @@ pub(super) struct PreparedInputPatch {
 pub(super) enum InputTargetUpdate {
     Preserve,
     Rebind(VisualInput),
+    HeadingBody(VisualInput),
     Close,
 }
 
@@ -861,7 +862,21 @@ impl InputPatch {
                     .as_ref()
                     .cloned()
                     .unwrap_or(after_head..after_head);
-                let rebound = rebound_extent(change.candidate_blocks(), &transformed, &target);
+                // 标题后仅有分隔符时没有正文块。已有后段时新正文也可能与之
+                // 合为一个段落，超出旧块变换范围。输入组可始于替换原块末尾的选区。
+                let continuation = change.candidate_heading_body().filter(|body| {
+                    matches!(
+                        self.source,
+                        OperationSource::Typing | OperationSource::ImeCommit
+                    ) && self.range.end == extent.end
+                        && self.range.start >= extent.start
+                        && self.selections.1 == change.target_selection()
+                        && target == self.selections.1.range()
+                        && target.end == transformed.end
+                        && transformed.start <= body.byte_range().start
+                });
+                let rebound = rebound_extent(change.candidate_blocks(), &transformed, &target)
+                    .or_else(|| continuation.map(|body| body.byte_range()));
                 if self.next_target.is_some() && rebound.is_none() {
                     return Err(DocError::InvalidVisualBlock);
                 }
@@ -872,10 +887,14 @@ impl InputPatch {
                         change.candidate_protected_ranges(),
                         change.candidate_styled_ranges(),
                     )?;
-                    if let Some(next_target) = &self.next_target {
-                        visual.check_permissions(next_target, |range| Ok(range.clone()))?;
+                    if self.next_target.is_some() || continuation.is_some() {
+                        visual.check_permissions(&target, |range| Ok(range.clone()))?;
                     }
-                    InputTargetUpdate::Rebind(visual)
+                    if continuation.is_some() {
+                        InputTargetUpdate::HeadingBody(visual)
+                    } else {
+                        InputTargetUpdate::Rebind(visual)
+                    }
                 } else {
                     InputTargetUpdate::Close
                 }

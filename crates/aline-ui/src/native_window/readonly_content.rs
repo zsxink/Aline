@@ -282,6 +282,81 @@ impl ContentIndex {
         Ok(())
     }
 
+    /// 重做待定组时，新正文和既有后文可能同属一个段落。只沿解析器确认的
+    /// 行分隔拆分阅读行，保留两侧的源范围和样式，输入区只接管草稿一侧。
+    pub(super) fn split_heading_body(
+        &mut self,
+        parsed: &Parsed,
+        draft: &SrcRange,
+        next_line: &SrcRange,
+        max_rows: usize,
+    ) -> Result<(), ContentError> {
+        let range = draft.byte_range();
+        let after = self
+            .rows
+            .partition_point(|row| row.source.start < range.end);
+        let [.., heading, body] = &self.rows[..after] else {
+            return Ok(());
+        };
+        if heading.heading.is_none()
+            || (range.start != heading.source.start && range.start != body.source.start)
+            || body.source.end <= range.end
+            || body.quote_depth != 0
+            || body.list_depth != 0
+            || body.heading.is_some()
+        {
+            return Ok(());
+        }
+        let (Some(drawn), Block::Text { leaves }) = (&body.drawn, &body.block) else {
+            return Ok(());
+        };
+        let projection = parsed.projection();
+        let caret = parsed
+            .snapshot()
+            .src_offset(range.end)
+            .map_err(|_| ContentError::InvalidRange)?;
+        let end = projection
+            .drawn_at(&caret, Affinity::Before)
+            .map_err(|_| ContentError::InvalidRange)?
+            .value()
+            .byte_offset();
+        let split = leaves.partition_point(|leaf| leaf.drawn.start < end);
+        let Some(separator) = leaves.get(split).filter(|leaf| {
+            leaf.drawn.start == end
+                && matches!(leaf.kind, LeafKind::SoftBreak | LeafKind::HardBreak)
+        }) else {
+            return Ok(());
+        };
+        let drawn_start = separator.drawn.end;
+        // 保留下一行开头可能存在的隐藏 Markdown 标记。
+        let source_start = next_line.byte_range().start;
+        if source_start <= range.end || source_start >= body.source.end || drawn_start >= drawn.end
+        {
+            return Ok(());
+        }
+        if self.rows.len() >= max_rows {
+            return Err(ContentError::Budget);
+        }
+        let mut suffix = gap_row(source_start..body.source.end);
+        suffix.drawn = Some(drawn_start..drawn.end);
+        suffix.nodes = body.nodes;
+        self.rows.try_reserve(1).map_err(|_| ContentError::Budget)?;
+        let body = &mut self.rows[after - 1];
+        let Block::Text { leaves } = &mut body.block else {
+            return Err(ContentError::InvalidRange);
+        };
+        suffix.block = Block::Text {
+            leaves: leaves.split_off(split + 1),
+        };
+        leaves.pop();
+        body.source.end = range.end;
+        if let Some(prefix) = &mut body.drawn {
+            prefix.end = end;
+        }
+        self.rows.insert(after, suffix);
+        Ok(())
+    }
+
     pub(super) fn rows(&self) -> &[ContentRow] {
         &self.rows
     }
