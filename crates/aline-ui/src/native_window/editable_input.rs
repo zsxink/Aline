@@ -1538,7 +1538,7 @@ enum InputFailure {
 pub(super) struct InputScheduler {
     document: Option<DocumentId>,
     active: Option<ActiveInput>,
-    retargeting: bool,
+    retarget: Option<retarget::PendingRetarget>,
     pending: VecDeque<ScheduledInput>,
 }
 
@@ -1547,7 +1547,7 @@ impl InputScheduler {
         Self {
             document: None,
             active: None,
-            retargeting: false,
+            retarget: None,
             pending: VecDeque::new(),
         }
     }
@@ -1592,10 +1592,30 @@ impl InputScheduler {
         }
     }
 
-    fn start_retarget(&mut self, document: &DocumentId) {
-        debug_assert!(!self.is_active() && !self.has_pending());
-        self.document = Some(document.clone());
-        self.retargeting = true;
+    /// 关闭推进与延迟唤醒共用屏障，包含切块、排队按键和尚未交还的组合。
+    pub(super) fn close_flow_input_busy(&self, state: &super::NativeOpenCoordinator) -> bool {
+        self.is_active()
+            || self.has_pending()
+            || state
+                .session()
+                .and_then(|session| session.document())
+                .is_some_and(|document| document.core().composition().is_some())
+    }
+
+    fn close_wakeup_ready(&self, state: &super::NativeOpenCoordinator, owner: &DocumentId) -> bool {
+        state.close_flow_active()
+            && state.close_flow_prompt().is_none()
+            && state
+                .session()
+                .and_then(|session| session.document())
+                .is_some_and(|document| document.core().document_id() == owner)
+            && !self.close_flow_input_busy(state)
+    }
+
+    fn discard_retarget_queue(&mut self) -> bool {
+        let dropped = self.has_pending();
+        self.pending.clear();
+        dropped
     }
 
     pub(super) fn start_direct(&mut self, input: ScheduledInput) {
@@ -1651,12 +1671,12 @@ impl InputScheduler {
 
     pub(super) fn clear(&mut self) {
         self.active = None;
-        self.retargeting = false;
+        self.retarget = None;
         self.pending.clear();
     }
 
     pub(super) fn is_active(&self) -> bool {
-        self.retargeting || self.active.is_some()
+        self.retarget.is_some() || self.active.is_some()
     }
 
     pub(super) fn has_pending(&self) -> bool {
@@ -2143,10 +2163,14 @@ impl NativeDocumentWindow {
         work: impl Future<Output = T> + Send + 'static,
         finish: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        let ticket = self.input_scheduler.retarget_ticket();
         let task = cx.background_executor().spawn(work);
         self.input_task = Some(cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
+                if ticket.is_some_and(|ticket| ticket.upgrade().is_none()) {
+                    return;
+                }
                 this.input_task = None;
                 finish(this, result, window, cx);
             });
@@ -2206,6 +2230,7 @@ impl NativeDocumentWindow {
                 },
                 Err(error) => self.retry_or_fallback(active, error, window, cx),
             }
+            self.defer_close_after_input(window, cx);
             return;
         }
         let settled = match result {
@@ -2238,7 +2263,10 @@ impl NativeDocumentWindow {
                     cx.notify();
                 }
             }
-            Err(error) => self.retry_or_fallback(active, error, window, cx),
+            Err(error) => {
+                self.retry_or_fallback(active, error, window, cx);
+                self.defer_close_after_input(window, cx);
+            }
         }
     }
 
@@ -2354,17 +2382,31 @@ impl NativeDocumentWindow {
         {
             self.state.close_flow_edited(tab);
         }
-        // 输入屏障解除后推进等待中的关闭序列；无序列时这是空操作。
-        // 结算入口只持有 `&Window`，用 defer 在本次事件结束后取可变窗口推进。
-        if self.state.close_flow_active() {
-            let weak = cx.entity().downgrade();
-            window.defer(cx, move |window, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.pump_close_flow(window, cx);
-                });
-            });
-        }
+        self.defer_close_after_input(window, cx);
         cx.notify();
+    }
+
+    /// 排水可能启动后续任务，回调真正执行时再核对文档归属与输入屏障。
+    fn defer_close_after_input(&self, window: &Window, cx: &mut Context<Self>) {
+        if !self.state.close_flow_active() {
+            return;
+        }
+        let Some(owner) = self
+            .state
+            .session()
+            .and_then(|session| session.document())
+            .map(|document| document.core().document_id().clone())
+        else {
+            return;
+        };
+        let weak = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if this.input_scheduler.close_wakeup_ready(&this.state, &owner) {
+                    this.pump_close_flow(window, cx);
+                }
+            });
+        });
     }
 
     /// 按当前组合状态同步离屏输入帧；组合结束即释放，避免预览滞留。

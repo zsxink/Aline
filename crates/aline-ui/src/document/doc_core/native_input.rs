@@ -196,14 +196,16 @@ impl PreparedNativeInput {
         let version = match buffer.and_then(|buffer| buffer.result_revision()) {
             Some(revision) => current.after_commit(revision),
             None => current.next_draft(),
-        }.map_err(DocError::Identity)?;
+        }
+        .map_err(DocError::Identity)?;
         let next = InputIdentity::for_request(
             identity.document_id().clone(),
             version,
             snapshot,
             identity.parse_config_generation(),
             identity.request_id().next().map_err(DocError::Identity)?,
-        ).map_err(DocError::Identity)?;
+        )
+        .map_err(DocError::Identity)?;
         Ok((snapshot, next))
     }
 }

@@ -464,7 +464,21 @@ pub(super) enum NavigationIntent {
 
 /// 命中来源若落在脚注引用或定义内，返回索引给出的目标；否则不改变导航。
 pub(super) fn navigation_intent(parsed: &Parsed, source: usize) -> Option<NavigationIntent> {
-    for entry in parsed.navigation().entries() {
+    navigation_intent_in_block(parsed, 0, source)
+}
+
+/// 候选已定位顶层块时，按导航索引的源码顺序跳过之前的所有块。
+pub(super) fn navigation_intent_in_block(
+    parsed: &Parsed,
+    block_start: usize,
+    source: usize,
+) -> Option<NavigationIntent> {
+    let entries = parsed.navigation().entries();
+    let first = entries.partition_point(|entry| entry.source().byte_range().start < block_start);
+    for entry in &entries[first..] {
+        if entry.source().byte_range().start > source {
+            break;
+        }
         if !matches!(
             entry.kind(),
             NavigationKind::FootnoteReference | NavigationKind::FootnoteDefinition
@@ -623,14 +637,7 @@ impl<'a> Builder<'a> {
                 let anchor = start
                     .checked_add(body.len())
                     .ok_or(ContentError::InvalidRange)?;
-                let row = self.row(
-                    anchor..anchor,
-                    None,
-                    Block::Text { leaves: Vec::new() },
-                    None,
-                    context,
-                );
-                self.push(row)?;
+                self.push_empty_body(anchor, context)?;
             }
             start = start
                 .checked_add(line.len())
@@ -640,7 +647,11 @@ impl<'a> Builder<'a> {
     }
 
     /// 列表项可能只含隐藏定义或被拒绝的子块。空白只能落在实际的标记行末尾。
-    fn push_empty_item(&mut self, item: &PresentationNode) -> Result<(), ContentError> {
+    fn push_empty_item(
+        &mut self,
+        item: &PresentationNode,
+        context: &mut Context,
+    ) -> Result<(), ContentError> {
         let range = item.source_range();
         let source = self
             .snapshot
@@ -656,9 +667,25 @@ impl<'a> Builder<'a> {
                 .start
                 .checked_add(text.len())
                 .ok_or(ContentError::InvalidRange)?;
-            self.push(gap_row(body..body))?;
+            self.push_empty_body(body, context)?;
         }
         Ok(())
+    }
+
+    /// 空正文沿用容器的标记和缩进，正文投影仍只锚定可输入的源位置。
+    fn push_empty_body(
+        &mut self,
+        anchor: usize,
+        context: &mut Context,
+    ) -> Result<(), ContentError> {
+        let row = self.row(
+            anchor..anchor,
+            None,
+            Block::Text { leaves: Vec::new() },
+            None,
+            context,
+        );
+        self.push(row)
     }
 
     fn push_gap(&mut self, source: Range<usize>) -> Result<(), ContentError> {
@@ -874,7 +901,7 @@ impl<'a> Builder<'a> {
             first = false;
         }
         if self.rows.len() == before {
-            self.push_empty_item(item)?;
+            self.push_empty_item(item, context)?;
         }
         Ok(())
     }

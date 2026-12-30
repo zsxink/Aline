@@ -5428,16 +5428,6 @@ impl NativeDocumentWindow {
         self.apply_close_flow_progress(progress, true, window, cx);
     }
 
-    /// 关闭序列的输入屏障：窗口级键入与活动组合都必须先结算。
-    fn close_flow_input_busy(&self) -> bool {
-        self.has_unsettled_input()
-            || self
-                .state
-                .session()
-                .and_then(ReadonlySession::document)
-                .is_some_and(|document| document.core().composition().is_some())
-    }
-
     /// 推进关闭序列并收集取证；一次推进最多释放一个活动文档。
     ///
     /// 取证器只在显式启用时存在；正常启动不产生额外 I/O，也不改变推进结果。
@@ -5448,7 +5438,7 @@ impl NativeDocumentWindow {
     ) -> Option<CloseFlowProgress> {
         self.sample_m2_evidence();
         self.flush_presentation_evidence(cx);
-        let busy = self.close_flow_input_busy();
+        let busy = self.input_scheduler.close_flow_input_busy(&self.state);
         let active = self.state.active_tab();
         let readonly = self.evidence.clone();
         let mut m2 = self.m2_evidence.take();
@@ -7916,7 +7906,9 @@ impl NativeDocumentWindow {
             if !platform_modifier
                 && let Ok(candidate) = candidate
                 && let Ok(job) = target.prepare_retarget(
-                    document, reader.layout_token(), candidate,
+                    document,
+                    reader.layout_token(),
+                    candidate,
                     u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 )
             {

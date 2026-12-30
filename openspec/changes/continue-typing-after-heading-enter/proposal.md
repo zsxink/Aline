@@ -22,7 +22,7 @@
 
 ## Impact
 
-- 本组第 2 项，承接[容器正文编辑](../restore-visual-block-editing/proposal.md)。完成后处理[光标命中与焦点](../stabilize-editor-caret-and-focus/proposal.md)。
+- 本组第 2 项，承接[容器正文编辑](../archive/2026-12-30-restore-visual-block-editing/proposal.md)。完成后处理[光标命中与焦点](../stabilize-editor-caret-and-focus/proposal.md)。
 - M6 本机收尾后的 M2 输入回归，按决定 §52 与正式发布验证分开记录。对应 PRD §5.3～5.4、§5.6，EDIT-02～06、MD-01、AC-02～05，UI §6～7，引擎 §4.2、§8～10，技术架构 §5/13。
 - 影响 `aline-ui` 的 DocCore、输入调度、解析刷新和空行布局，复用 `aline-edit` 空行检查及 `aline-markdown` 的块与间隙语义。适用 CODE_STANDARDS §2～6、工程治理规格、R-3～8/10、S-5/7/12/13。无新增依赖或持久化格式。
 - 重点防止首字丢失、重复换行、占用后段和空历史。以独立源码预期、受控时序测试与中文实窗回车后连续输入取证，回填 V-01/07/09。

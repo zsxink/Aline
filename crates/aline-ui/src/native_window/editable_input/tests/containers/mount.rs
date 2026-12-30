@@ -30,6 +30,60 @@ fn click_reading_body(
     Ok(())
 }
 
+/// 空项保留和有正文项相同的阅读标记及缩进，点击行内空投影仍只写在标记之后。
+#[test]
+fn empty_list_rows_keep_markers_and_quote_bars_when_clicked_for_first_input() -> TestResult {
+    use crate::native_window::readonly_content::ListMarker::{Bullet, Ordered};
+
+    for (raw, row, anchor, marker, list, quote, expected) in [
+        ("- 甲\n- \n- 乙", 1, 8, Bullet, 1, 0, "- 甲\n- 新\n- 乙"),
+        (
+            "3. 甲\n4. \n5. 乙",
+            1,
+            10,
+            Ordered(4),
+            1,
+            0,
+            "3. 甲\n4. 新\n5. 乙",
+        ),
+        ("> - \n\n尾段", 0, 4, Bullet, 1, 1, "> - 新\n\n尾段"),
+        ("> > 7. ", 0, 7, Ordered(7), 1, 2, "> > 7. 新"),
+        (
+            "- 甲\n  - 乙\n  - ",
+            2,
+            18,
+            Bullet,
+            2,
+            0,
+            "- 甲\n  - 乙\n  - 新",
+        ),
+    ] {
+        let mut state = reading_session(raw, HistoryBudget::new(8, 4096))?;
+        let document = state.document_mut().ok_or("没有文档")?;
+        let index = ReaderIndex::new(document, 32)?;
+        let content = index
+            .content_row(row)
+            .ok_or_else(|| format!("{raw:?} 没有空列表项"))?;
+        assert_eq!(content.source, anchor..anchor, "{raw:?}");
+        assert_eq!(content.marker, Some(marker), "{raw:?}");
+        assert_eq!(
+            (content.list_depth, content.quote_depth),
+            (list, quote),
+            "{raw:?}"
+        );
+        click_reading_body(document, row, Ok(0))?;
+        assert_eq!(
+            document.core().current_selection(),
+            SelectionSpec::new(anchor, anchor),
+            "{raw:?}"
+        );
+        assert_eq!(type_through_site(document, "新")?, expected, "{raw:?}");
+        document.checked_undo()?;
+        assert_eq!(document.core().buffer_text()?, raw);
+    }
+    Ok(())
+}
+
 #[test]
 fn opened_quote_click_between_characters_uses_input_projection_with_prefix() -> TestResult {
     const RAW: &str = "> 甲乙\n\n尾段";

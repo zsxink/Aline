@@ -94,9 +94,9 @@ impl ReadonlySession {
         {
             return Err(DocError::StaleResult);
         }
-        let identity = document.edit_core()?.publish_visual_retarget(
-            prepared, &parsed, block, selection,
-        )?;
+        let identity = document
+            .edit_core()?
+            .publish_visual_retarget(prepared, &parsed, block, selection)?;
         document.parsed = parsed.into();
         document.parsed_identity = identity;
         self.publish_parse_downgrades();
@@ -201,9 +201,10 @@ impl ReadonlyDocument {
             && self.core.composition().is_none()
             && self.parsed_identity.document_id() == self.core.document_id()
             && self.parsed_identity.working_version().revision() == self.core.version().revision()
-            && self.parsed_identity.parse_config_generation() == self.core.parse_config_generation()
+            && self.parsed_identity.parse_config_generation()
+                == self.core.parse_config_generation()
             && self.parsed_identity.snapshot_id() == self.parsed.snapshot().id())
-            .then_some(self.parse_budget)
+        .then_some(self.parse_budget)
     }
 
     fn matches_parse_request(&self, identity: &InputIdentity) -> bool {

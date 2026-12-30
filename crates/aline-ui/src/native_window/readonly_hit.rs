@@ -175,11 +175,16 @@ impl HitTarget {
         {
             return Err(HitError::StaleInput);
         }
-        let identity = document.input_identity().map_err(|_| HitError::StaleInput)?;
+        let identity = document
+            .input_identity()
+            .map_err(|_| HitError::StaleInput)?;
         Ok(Self {
-            identity, layout,
+            identity,
+            layout,
             parsed_projection: document.parsed().projection().id().clone(),
-            projection, cell: None, table_menu: None,
+            projection,
+            cell: None,
+            table_menu: None,
         })
     }
 
@@ -194,18 +199,27 @@ impl HitTarget {
         candidate: Result<usize, usize>,
     ) -> Result<SrcSelection, HitError> {
         self.ensure_layout(current_layout)?;
-        if !self.is_draft_hit() || self.cell.is_some() || self.table_menu.is_some()
+        if !self.is_draft_hit()
+            || self.cell.is_some()
+            || self.table_menu.is_some()
             || document.draft_retarget_budget().is_none()
             || &self.parsed_projection != document.parsed().projection().id()
-            || self.identity != document.input_identity().map_err(|_| HitError::StaleInput)?
+            || self.identity
+                != document
+                    .input_identity()
+                    .map_err(|_| HitError::StaleInput)?
         {
             return Err(HitError::StaleInput);
         }
         let (selection, hit) = self.resolve(candidate, self.candidate_affinity(candidate))?;
-        if !matches!(hit.precision, MappingPrecision::Exact | MappingPrecision::Aligned)
-            || super::readonly_content::navigation_intent(
-                document.parsed(), hit.source.byte_range().start,
-            ).is_some()
+        if !matches!(
+            hit.precision,
+            MappingPrecision::Exact | MappingPrecision::Aligned
+        ) || super::readonly_content::navigation_intent(
+            document.parsed(),
+            hit.source.byte_range().start,
+        )
+        .is_some()
         {
             return Err(HitError::Navigation);
         }
@@ -269,7 +283,12 @@ impl HitTarget {
         current_layout: Option<LayoutToken>,
         candidate: Result<usize, usize>,
     ) -> Result<HitOutcome, HitError> {
-        self.navigate(document, current_layout, candidate, self.candidate_affinity(candidate))
+        self.navigate(
+            document,
+            current_layout,
+            candidate,
+            self.candidate_affinity(candidate),
+        )
     }
 
     fn candidate_affinity(&self, candidate: Result<usize, usize>) -> Affinity {
