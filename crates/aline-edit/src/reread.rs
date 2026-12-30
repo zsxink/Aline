@@ -135,13 +135,24 @@ pub(crate) fn verify(
         RereadContract::Visible => {
             let before_hidden = semantic_hidden(before, budget.text())?;
             let after_hidden = semantic_hidden(&candidate.parsed, budget.text())?;
-            if before_hidden != after_hidden {
-                return Err(reread_failure(RereadFailure::HiddenSourceChanged));
-            }
             let (range, replacement) = match patches {
                 [(range, replacement)] => (range, replacement),
                 _ => return Err(EditRefusal::InvalidPlan),
             };
+            // 跨块剪切后相邻的闭合与开启标记可能合为同一片段。只允许在实际
+            // 删除接缝处分开复验，原范围触及的隐藏内容必须全是块间空白。
+            if before_hidden != after_hidden
+                && !(replacement.is_empty()
+                    && !range.is_empty()
+                    && hidden_at_cut(before, range, budget.text())?
+                        == hidden_at_cut(
+                            &candidate.parsed,
+                            &(range.start..range.start),
+                            budget.text(),
+                        )?)
+            {
+                return Err(reread_failure(RereadFailure::HiddenSourceChanged));
+            }
             let expected = expected_visible(before, range, replacement)?;
             if candidate.parsed.projection().drawn_text() != expected {
                 return Err(reread_failure(RereadFailure::VisibleTextChanged));
@@ -210,6 +221,44 @@ fn semantic_hidden(parsed: &Parsed, budget: TextBudget) -> Result<Vec<String>, E
         fragments.push(fragment);
     }
     Ok(fragments)
+}
+
+/// 在接缝两边分别比较原字节，禁止删除地址、标题内部空白或其他语法。
+fn hidden_at_cut(
+    parsed: &Parsed,
+    cut: &Range<usize>,
+    budget: TextBudget,
+) -> Result<[Vec<String>; 2], EditRefusal> {
+    let mut sides = [Vec::new(), Vec::new()];
+    for part in parsed
+        .projection()
+        .segments()
+        .iter()
+        .filter(|part| part.precision() == MappingPrecision::Hidden)
+    {
+        let span = part.source_range().byte_range();
+        let raw = parsed
+            .snapshot()
+            .slice(part.source_range(), budget)
+            .map_err(map_buffer_error)?;
+        if raw.chars().all(char::is_whitespace) {
+            continue;
+        }
+        if !cut.is_empty() && span.start < cut.end && cut.start < span.end {
+            return Err(reread_failure(RereadFailure::HiddenSourceChanged));
+        }
+        let split = cut.start.clamp(span.start, span.end) - span.start;
+        let (left, right) = raw
+            .split_at_checked(split)
+            .ok_or(EditRefusal::InvalidPlan)?;
+        for (side, text) in sides.iter_mut().zip([left, right]) {
+            if !text.is_empty() {
+                side.try_reserve(1).map_err(|_| EditRefusal::Allocation)?;
+                side.push(text.to_owned());
+            }
+        }
+    }
+    Ok(sides)
 }
 
 /// 按“before 绘制文本中被替换范围 + 字面替换文本”计算命令预期可见文本。

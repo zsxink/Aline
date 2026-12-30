@@ -865,6 +865,19 @@ impl ReadonlyDocument {
         Ok(())
     }
 
+    /// 显式打开对象弹窗时，沿用提交时的同版语义检查。
+    pub(crate) fn insertion_parse(
+        &self,
+        snapshot: &TextSnapshot,
+    ) -> Result<std::borrow::Cow<'_, Parsed>, DocError> {
+        Self::parsed_for_insertion(
+            &self.parsed,
+            self.is_parse_current(),
+            self.parse_budget,
+            snapshot,
+        )
+    }
+
     fn parsed_for_insertion<'a>(
         adopted: &'a Parsed,
         adopted_current: bool,

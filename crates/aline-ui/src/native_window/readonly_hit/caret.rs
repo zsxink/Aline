@@ -113,7 +113,9 @@ impl WrapPreference {
             return false;
         };
         self.token = token;
-        layout.downstream.set(Some(drawn.value().byte_offset()));
+        let byte = drawn.value().byte_offset();
+        let (row, local) = layout.row_at(byte).unwrap_or((layout, byte));
+        row.downstream.set(Some(local));
         true
     }
 }
@@ -136,7 +138,7 @@ impl PreparedLayout {
         }));
     }
 
-    fn line_at(&self, y: Pixels) -> Option<CaretLine> {
+    pub(super) fn line_at(&self, y: Pixels) -> Option<CaretLine> {
         let frame = self.frame.get()?;
         let bounds = self.layout.bounds();
         let height = self.layout.line_height();
@@ -199,6 +201,35 @@ impl PreparedLayout {
         click: Point<Pixels>,
         window: &Window,
     ) -> Option<CaretHit> {
+        if let Some(rows) = &self.rows {
+            return rows.iter().find_map(|(span, row)| {
+                if span.projection_id() != projection.id() || row.ensure_prepainted().is_err() {
+                    return None;
+                }
+                let frame = row.frame.get()?;
+                if window.viewport_size() != frame.viewport
+                    || window.scale_factor().to_bits() != frame.scale
+                    || row.layout.len() != span.byte_range().len()
+                {
+                    return None;
+                }
+                let mut line = row.line_at(click.y)?;
+                let shift = line.origin.x - row.layout.bounds().left();
+                let glyph = row
+                    .layout
+                    .index_for_position(point(click.x - shift, line.origin.y + line.height / 2.));
+                let byte = span.parent_byte(glyph.unwrap_or_else(|byte| byte))?;
+                let glyph = if glyph.is_ok() { Ok(byte) } else { Err(byte) };
+                line.start = span.parent_byte(line.start)?;
+                line.end = span.parent_byte(line.end)?;
+                line.pick(projection, click, glyph, |byte| {
+                    if byte == line.start {
+                        return Some(line.origin.x);
+                    }
+                    Some(row.layout.position_for_index(span.local_byte(byte)?)?.x + shift)
+                })
+            });
+        }
         self.ensure_prepainted().ok()?;
         let frame = self.frame.get()?;
         if window.viewport_size() != frame.viewport
@@ -242,6 +273,18 @@ impl PreparedLayout {
         color: u32,
         window: &mut Window,
     ) {
+        if let Some(rows) = &self.rows {
+            for (span, row) in rows.iter() {
+                let bytes = span.byte_range();
+                if let (Some(start), Some(end)) = (
+                    span.local_byte(range.start.max(bytes.start)),
+                    span.local_byte(range.end.min(bytes.end)),
+                ) {
+                    row.paint_range(start..end, color, window);
+                }
+            }
+            return;
+        }
         let Some(frame) = self.frame.get() else {
             return;
         };
@@ -296,6 +339,12 @@ impl PreparedLayout {
         inactive: bool,
         window: &mut Window,
     ) {
+        if self.rows.is_some() {
+            if let Some((row, local)) = self.row_at(byte) {
+                row.paint_caret(local, color, inactive, window);
+            }
+            return;
+        }
         let Some(frame) = self.frame.get() else {
             return;
         };

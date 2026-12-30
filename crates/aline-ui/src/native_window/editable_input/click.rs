@@ -29,12 +29,14 @@ impl InputView {
         let (now, current) = Self::current(document)?;
         let bound = self.active(&now, &current, document.core().mode())?;
         let byte = hit.candidate.unwrap_or_else(|drawn| drawn);
-        let utf16 = bound
-            .utf16_from_drawn(&bound.drawn_offset(byte).ok()?)
-            .ok()?
-            .code_units();
-        let range = bound.utf16_range(utf16..utf16).ok()?;
-        let selection = bound.editable_selection(&range).ok()??;
+        let side = if hit.glyph.is_ok_and(|glyph| glyph < byte)
+            || hit.candidate.is_err() && !hit.downstream
+        {
+            Affinity::After
+        } else {
+            Affinity::Before
+        };
+        let selection = bound.click_selection(&bound.drawn_offset(byte).ok()?, side)?;
         if self.site.mode == EditorMode::Visual && self.site.cell.is_none() {
             let opened = document.core().visual_block_range(&current).ok()??;
             if opened.byte_range() != self.site.source {
@@ -44,14 +46,10 @@ impl InputView {
             let start = self.site.source.start;
             let first =
                 roots.partition_point(|node| node.source_range().byte_range().start < start);
-            let container = roots.get(first).filter(|root| {
-                root.source_range().byte_range().start == start
-                    && matches!(
-                        root.kind(),
-                        PresentationKind::List { .. } | PresentationKind::BlockQuote { .. }
-                    )
-            });
-            if let (Ok(glyph), Some(root)) = (hit.glyph, container)
+            let opened_root = roots
+                .get(first)
+                .filter(|root| root.source_range().byte_range().start == start);
+            if let (Ok(glyph), Some(root)) = (hit.glyph, opened_root)
                 && let Ok(control) = bound
                     .projection()
                     .source_at(&bound.drawn_offset(glyph).ok()?, Affinity::Before)
@@ -65,7 +63,7 @@ impl InputView {
     }
 }
 
-/// 仅检查已打开的容器，禁止按裸文本识别代码、转义或普通方括号中的任务框。
+/// 仅检查已打开的块，禁止按裸文本识别代码、转义或普通方括号中的任务框。
 /// 解析未刷新时只复用能绑定到当前已提交基线且仍保持原文的控件。
 fn input_control(
     document: &ReadonlyDocument,

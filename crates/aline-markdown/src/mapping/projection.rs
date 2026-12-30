@@ -182,8 +182,8 @@ impl<T> Mapped<T> {
 /// [`MappingError::BudgetExceeded`]。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MappingBudget {
-    max_drawn_bytes: usize,
-    max_points: usize,
+    pub(super) max_drawn_bytes: usize,
+    pub(super) max_points: usize,
 }
 
 impl MappingBudget {
@@ -531,11 +531,35 @@ impl Projection {
         drawn: &DrawnOffset,
         affinity: Affinity,
     ) -> Result<Mapped<SrcOffset>, MappingError> {
+        self.map_drawn(drawn, affinity, false)
+    }
+
+    /// 命中字形的右半边时取该字尾端，不跨过紧随的闭合语法落到下一个字首。
+    /// 与阅读查询分开，复验投影和标量边界，空行仍使用原锚点。
+    pub fn caret_at(
+        &self,
+        drawn: &DrawnOffset,
+        affinity: Affinity,
+    ) -> Result<Mapped<SrcOffset>, MappingError> {
+        self.map_drawn(drawn, affinity, affinity == Affinity::After)
+    }
+
+    fn map_drawn(
+        &self,
+        drawn: &DrawnOffset,
+        affinity: Affinity,
+        preceding: bool,
+    ) -> Result<Mapped<SrcOffset>, MappingError> {
         if drawn.projection != self.id {
             return Err(MappingError::ProjectionMismatch);
         }
         self.drawn_offset(drawn.byte)?;
-        let segment = match self.segment_for_drawn(drawn.byte) {
+        let probe = if preceding {
+            drawn.byte.saturating_sub(1)
+        } else {
+            drawn.byte
+        };
+        let segment = match self.segment_for_drawn(probe) {
             Some(segment) => segment,
             None if self.drawn.is_empty() => {
                 let offset = self.source.byte_range().start;
@@ -687,26 +711,38 @@ impl Projection {
         })
     }
 
+    /// 同投影单位转换，不经过可能有多个落点的隐藏源码。旧身份及半代理对拒绝。
+    pub fn drawn_from_utf16(&self, offset: &Utf16Offset) -> Result<DrawnOffset, MappingError> {
+        if offset.projection != self.id {
+            return Err(MappingError::ProjectionMismatch);
+        }
+        self.utf16_offset(offset.unit)?;
+        let point = self
+            .points
+            .binary_search_by_key(&offset.unit, |&(_, unit)| unit)
+            .map_err(|_| MappingError::InvalidMapping)?;
+        self.drawn_offset(self.points[point].0)
+    }
+
+    /// 绘制字节转同一投影的原生单位，拒绝来自其他投影的端点。
+    pub fn utf16_from_drawn(&self, offset: &DrawnOffset) -> Result<Utf16Offset, MappingError> {
+        if offset.projection != self.id {
+            return Err(MappingError::ProjectionMismatch);
+        }
+        let point = self
+            .points
+            .binary_search_by_key(&offset.byte, |&(byte, _)| byte)
+            .map_err(|_| MappingError::InvalidMapping)?;
+        self.utf16_offset(self.points[point].1)
+    }
+
     /// 原生 UTF-16 端点经同一索引转换到源码；代理对中间不接受。
     pub fn source_from_utf16(
         &self,
         offset: &Utf16Offset,
         affinity: Affinity,
     ) -> Result<Mapped<SrcOffset>, MappingError> {
-        if offset.projection != self.id {
-            return Err(MappingError::ProjectionMismatch);
-        }
-        self.utf16_offset(offset.unit)?;
-        let index = self
-            .points
-            .binary_search_by_key(&offset.unit, |&(_, unit)| unit)
-            .map_err(|_| MappingError::InvalidMapping)?;
-        let drawn_off = self
-            .points
-            .get(index)
-            .ok_or(MappingError::InvalidMapping)?
-            .0;
-        self.source_at(&self.drawn_offset(drawn_off)?, affinity)
+        self.source_at(&self.drawn_from_utf16(offset)?, affinity)
     }
 
     /// 源码端点转换为原生 UTF-16；不让调用方另建 UTF-16 表。
@@ -716,17 +752,8 @@ impl Projection {
         affinity: Affinity,
     ) -> Result<Mapped<Utf16Offset>, MappingError> {
         let drawn = self.drawn_at(source, affinity)?;
-        let index = self
-            .points
-            .binary_search_by_key(&drawn.value.byte, |&(byte, _)| byte)
-            .map_err(|_| MappingError::InvalidMapping)?;
-        let units = self
-            .points
-            .get(index)
-            .ok_or(MappingError::InvalidMapping)?
-            .1;
         Ok(Mapped {
-            value: self.utf16_offset(units)?,
+            value: self.utf16_from_drawn(&drawn.value)?,
             source: drawn.source,
             precision: drawn.precision,
             affinity,

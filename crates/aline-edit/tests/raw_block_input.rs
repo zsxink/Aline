@@ -289,3 +289,48 @@ fn heading_continuation_requires_one_separator_and_a_real_candidate_target() -> 
     }
     Ok(())
 }
+
+#[test]
+fn rendered_reverse_selection_plans_only_the_visible_source_and_rechecks_protection() -> TestResult
+{
+    for (source, anchor, head, bytes, expected) in [
+        ("> - **甲乙**", 6, 3, 9..12, "乙"),
+        ("[甲乙](a \"注\")乙", 6, 3, 4..7, "乙"),
+        ("甲&amp;乙", 4, 3, 3..8, "&amp;"),
+        (r"甲\*乙", 4, 3, 3..5, r"\*"),
+        ("甲[^x]乙\n\n[^x]: 说明", 10, 0, 0..10, "甲[^x]乙"),
+    ] {
+        let snapshot = TextSnapshot::new(source.into(), TEXT)?;
+        let parsed = parse(&snapshot, ParseConfig::m0(), ParseBudget::m0())?;
+        let block = parsed.blocks().first().ok_or("缺少块")?.range();
+        let edit = aline_markdown::EditingProjection::new(
+            &snapshot,
+            block,
+            &parsed,
+            None,
+            aline_markdown::MappingBudget::new(4096, 4097),
+        )?;
+        let view = edit.projection();
+        let selected = edit.selection(&view.drawn_offset(anchor)?, &view.drawn_offset(head)?)?;
+        assert_eq!(selected.range().byte_range(), bytes);
+        assert!(selected.is_reversed());
+        let result = plan_raw_block_input(
+            &parsed,
+            &selected,
+            &VISUAL,
+            block,
+            RawBlockEdit::new(&selected.range(), expected, "新"),
+            EDIT,
+        );
+        if source.contains("[^x]") {
+            assert!(matches!(result, Err(EditRefusal::ProtectedRange { .. })));
+            continue;
+        }
+        let PlanOutcome::Changed(plan) = result? else {
+            return Err("缺少补丁".into());
+        };
+        let checked = validate_change(&plan, &snapshot, &parsed, &selected, &VISUAL)?;
+        assert_eq!(checked.batch().patches(), &[(bytes, "新".to_owned())]);
+    }
+    Ok(())
+}

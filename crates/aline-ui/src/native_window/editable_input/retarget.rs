@@ -229,8 +229,15 @@ impl PreparedRetarget {
             cell: None,
             blank: false,
         };
-        let view = InputView::from_selection(site, self.identity, snapshot, &selection)
-            .ok_or(DocError::InvalidVisualBlock)?;
+        let view = InputView::from_selection(
+            site,
+            self.identity,
+            snapshot,
+            &selection,
+            &self.parsed,
+            None,
+        )
+        .ok_or(DocError::InvalidVisualBlock)?;
         session.publish_visual_retarget(
             self.close,
             self.parsed,

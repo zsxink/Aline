@@ -23,13 +23,13 @@ pub use budget::{CancelCheck, CancelToken, ParseBudget, ParseStats};
 pub use config::{ParseConfig, ParseFeatures};
 pub use diagnostic::{Diagnostic, DiagnosticKind};
 pub use image::image_destination_at;
-pub use insert::{InlineMarkupKind, InsertRejection, inline_markup};
+pub use insert::{InlineMarkupKind, InlineTarget, InsertRejection, inline_markup};
 pub use link::{
     LinkVerdict, external_link_url, is_allowed_link, link_destination_at, link_verdict,
 };
 pub use mapping::{
-    DrawnOffset, DrawnRange, GraphemeError, Mapped, MappingBudget, MappingError, MappingPrecision,
-    MappingSegment, Projection, ProjectionId, Utf16Offset, Utf16Range,
+    DrawnOffset, DrawnRange, EditingProjection, GraphemeError, Mapped, MappingBudget, MappingError,
+    MappingPrecision, MappingSegment, Projection, ProjectionId, Utf16Offset, Utf16Range,
 };
 pub use mdast::{Block, BlockKind, Gap};
 pub use navigation::{NavigationEntry, NavigationIndex, NavigationKind};

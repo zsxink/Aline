@@ -43,6 +43,7 @@ impl InsertKind {
 pub(super) struct InsertAnchor {
     range: Range<usize>,
     expected: String,
+    existing: Option<aline_markdown::InlineTarget>,
 }
 
 impl InsertAnchor {
@@ -51,6 +52,35 @@ impl InsertAnchor {
         Self {
             range,
             expected: expected.into(),
+            existing: None,
+        }
+    }
+
+    pub(super) fn for_object(
+        object: aline_markdown::InlineTarget,
+        snapshot: &aline_buffer::TextSnapshot,
+        budget: aline_buffer::TextBudget,
+    ) -> Result<Self, DocError> {
+        let expected = snapshot.slice(object.source(), budget)?.into_owned();
+        let mut anchor = Self::new(object.source().byte_range(), expected);
+        anchor.existing = Some(object);
+        Ok(anchor)
+    }
+
+    /// 既有标签保留两端空白。单行框装不下时仅留空显示，不把占位值当作用户删除。
+    fn label(&self) -> String {
+        match &self.existing {
+            Some(target) => {
+                let (label, _) = target.fields();
+                if label.len() > super::text_field::MAX_FIELD_BYTES
+                    || label.contains(['\n', '\r', '\0'])
+                {
+                    String::new()
+                } else {
+                    label.to_owned()
+                }
+            }
+            None => prefill_text(self.expected()),
         }
     }
 
@@ -70,7 +100,17 @@ pub(super) fn insert_edit(
     destination: &str,
     anchor: &InsertAnchor,
 ) -> Result<SourceEdit, InsertRejection> {
-    let markup = aline_markdown::inline_markup(kind.markup_kind(), text, destination)?;
+    let markup = match &anchor.existing {
+        Some(target) => {
+            let label = if text == anchor.label() {
+                target.fields().0
+            } else {
+                text
+            };
+            target.updated(label, destination)?
+        }
+        None => aline_markdown::inline_markup(kind.markup_kind(), text, destination)?,
+    };
     Ok(SourceEdit::new(
         anchor.range.clone(),
         anchor.expected.clone(),
@@ -223,11 +263,24 @@ impl NativeDocumentWindow {
             let budget = document.text_budget();
             let snapshot = document.current_snapshot()?;
             let selection = snapshot.selection().range();
-            let expected = snapshot.text().slice(&selection, budget)?.into_owned();
-            Ok::<_, DocError>((
-                identity,
-                InsertAnchor::new(selection.byte_range(), expected),
-            ))
+            let existing = if document.core().mode() == crate::EditorMode::Visual {
+                aline_markdown::InlineTarget::at(
+                    document.insertion_parse(snapshot.text())?.as_ref(),
+                    &selection,
+                    kind.markup_kind(),
+                )
+            } else {
+                None
+            };
+            let anchor = if let Some(target) = existing {
+                InsertAnchor::for_object(target, snapshot.text(), budget)?
+            } else {
+                InsertAnchor::new(
+                    selection.byte_range(),
+                    snapshot.text().slice(&selection, budget)?.into_owned(),
+                )
+            };
+            Ok::<_, DocError>((identity, anchor))
         })();
         let (identity, anchor) = match prepared {
             Ok(value) => value,
@@ -239,7 +292,11 @@ impl NativeDocumentWindow {
         };
         let text_placeholder = self.copy.insert.text_placeholder(kind).clone();
         let target_placeholder = self.copy.insert.target_placeholder(kind).clone();
-        let prefill = SharedString::from(prefill_text(anchor.expected()));
+        let target = anchor
+            .existing
+            .as_ref()
+            .map_or("", |object| object.fields().1);
+        let prefill = SharedString::from(anchor.label());
         let text_field = cx.new(|cx| {
             TextField::new(
                 "insert-text",
@@ -254,7 +311,7 @@ impl NativeDocumentWindow {
                 "insert-target",
                 target_placeholder,
                 px(FIELD_WIDTH),
-                SharedString::default(),
+                SharedString::from(target.to_owned()),
                 cx,
             )
         });
@@ -627,6 +684,31 @@ mod tests {
             Ok(_) => Err("预期拒绝，但构造成立".into()),
             Err(rejection) => Ok(rejection),
         }
+    }
+
+    #[test]
+    fn address_only_edit_keeps_spaced_multiline_and_oversize_labels()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use aline_buffer::{TextBudget, TextSnapshot};
+        use aline_markdown::{InlineTarget, ParseBudget, ParseConfig, parse};
+        for label in [" 甲 ".to_owned(), "甲\n乙".to_owned(), "甲".repeat(1500)] {
+            let raw = format!("[{label}](url \"注\")");
+            let budget = TextBudget::new(raw.len());
+            let snapshot = TextSnapshot::new(raw.clone(), budget)?;
+            let parsed = parse(&snapshot, ParseConfig::m0(), ParseBudget::m0())?;
+            let object =
+                InlineTarget::at(&parsed, &snapshot.src_range(1..1)?, InlineMarkupKind::Link)
+                    .ok_or("对象")?;
+            let anchor = InsertAnchor::for_object(object, &snapshot, budget)?;
+            let edit = accepted(insert_edit(
+                InsertKind::Link,
+                &anchor.label(),
+                "new",
+                &anchor,
+            ))?;
+            assert_eq!(edit.replacement(), raw.replace("(url", "(new"));
+        }
+        Ok(())
     }
 
     #[test]

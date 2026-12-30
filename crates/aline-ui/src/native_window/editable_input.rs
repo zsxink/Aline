@@ -58,7 +58,8 @@ use super::edit_actions::RefreshScroll;
 #[cfg(test)]
 use super::edit_error_key;
 use super::readonly_layout::ReaderIndex;
-use super::theme_style::{NativeTheme, TextAppearance};
+use super::readonly_reader::InputStyle;
+use super::theme_style::TextAppearance;
 use super::{NativeDocumentWindow, PreparedLayout, SaveIntent, tokens};
 
 mod activation;
@@ -452,7 +453,7 @@ impl SuspendedSourceInput {
         }
         let site = self.binding.site;
         // 原绑定没有保存平台回调；对最新身份重新走同一局部投影校验。
-        let view = InputView::from_snapshot(site, identity, &current)?;
+        let view = InputView::from_snapshot(document, site, identity, &current)?;
         Some(SourceInputSite {
             identity: view.identity,
             site: view.site,
@@ -576,15 +577,24 @@ struct InputView {
 impl InputView {
     fn new(document: &mut ReadonlyDocument, site: InputSite) -> Option<Self> {
         let (identity, current) = Self::current(document)?;
-        Self::from_snapshot(site, identity, &current)
+        Self::from_snapshot(document, site, identity, &current)
     }
 
     fn from_snapshot(
+        document: &ReadonlyDocument,
         site: InputSite,
         identity: InputIdentity,
         current: &CurrentSnapshot,
     ) -> Option<Self> {
-        Self::from_selection(site, identity, current.text(), current.selection())
+        let marked = Self::marked(document, current).map(|selection| selection.range());
+        Self::from_selection(
+            site,
+            identity,
+            current.text(),
+            current.selection(),
+            document.parsed(),
+            marked.as_ref(),
+        )
     }
 
     fn from_selection(
@@ -592,10 +602,41 @@ impl InputView {
         identity: InputIdentity,
         snapshot: &aline_buffer::TextSnapshot,
         selection: &SrcSelection,
+        parsed: &aline_markdown::Parsed,
+        marked: Option<&SrcRange>,
     ) -> Option<Self> {
+        use aline_markdown::BlockKind;
         let range = snapshot.src_range(site.source.clone()).ok()?;
-        let coordinates =
-            NativeInputCoordinates::new(identity.clone(), snapshot, &range, MAPPING).ok()?;
+        let blocks = parsed.blocks();
+        let first =
+            blocks.partition_point(|block| block.range().byte_range().start < site.source.start);
+        let rendered = site.mode == EditorMode::Visual
+            && site.cell.is_none()
+            && (site.blank
+                || blocks.is_empty()
+                || blocks.get(first).is_some_and(|block| {
+                    block.range().byte_range().start == site.source.start
+                        && matches!(
+                            block.kind(),
+                            BlockKind::Heading
+                                | BlockKind::Paragraph
+                                | BlockKind::BlockQuote
+                                | BlockKind::List
+                        )
+                }));
+        let coordinates = if rendered {
+            NativeInputCoordinates::visual(
+                identity.clone(),
+                snapshot,
+                &range,
+                parsed,
+                marked,
+                MAPPING,
+            )
+        } else {
+            NativeInputCoordinates::new(identity.clone(), snapshot, &range, MAPPING)
+        }
+        .ok()?;
         let view = Self {
             site,
             identity,
@@ -671,11 +712,15 @@ impl InputView {
             return Err(DocError::OutsideOpenBlock);
         }
         if marked.is_none() {
-            bound
+            let checked = bound
                 .editable_selection(&target_units)
                 .ok()
                 .flatten()
                 .ok_or(DocError::OutsideOpenBlock)?;
+            // 非空替换由源选区真正发布，必须与可见覆盖一致。单点保留点击的一侧。
+            if !bound.accepts_write(target, &checked) {
+                return Err(DocError::OutsideOpenBlock);
+            }
         }
         if self.site.cell.is_some() {
             let drawn = bound
@@ -689,8 +734,9 @@ impl InputView {
                 replacement,
             )?;
         }
-        let candidate_bytes = bound
-            .drawn_text()
+        let candidate_bytes = self
+            .site
+            .source
             .len()
             .checked_sub(target.range().byte_range().len())
             .and_then(|remaining| remaining.checked_add(replacement.len()))
@@ -929,6 +975,9 @@ impl InputView {
             .ok()
             .flatten()
             .ok_or(DocError::OutsideOpenBlock)?;
+        if !bound.accepts_write(current.selection(), &checked) {
+            return Err(DocError::OutsideOpenBlock);
+        }
         let (anchor, head) = (checked.anchor().clone(), checked.head().clone());
         let (start, end) = if anchor.byte_offset() <= head.byte_offset() {
             (anchor, head)
@@ -943,7 +992,7 @@ impl InputView {
         } else {
             (start.clone(), false)
         };
-        let (edge, moved) = step_graphemes(&bound, from, edge_forward, steps);
+        let (edge, moved) = step_graphemes(&bound, from, edge_forward, steps)?;
         if !has_selection && moved == 0 {
             return Ok(None);
         }
@@ -952,6 +1001,9 @@ impl InputView {
         } else {
             SrcSelection::new(edge, end)
         }?;
+        let selected = bound
+            .coverage(&selected)
+            .map_err(|_| DocError::OutsideOpenBlock)?;
         if self.site.cell.is_some() {
             let units = bound
                 .utf16_from_source_selection(&selected)
@@ -1016,16 +1068,19 @@ fn step_graphemes(
     mut edge: SrcOffset,
     forward: bool,
     steps: usize,
-) -> (SrcOffset, usize) {
+) -> Result<(SrcOffset, usize), DocError> {
     let mut moved = 0usize;
     while moved < steps {
-        let Some(next) = bound.adjacent_grapheme(&edge, forward) else {
+        let Some(next) = bound
+            .adjacent_grapheme(&edge, forward)
+            .map_err(|_| DocError::OutsideOpenBlock)?
+        else {
             break;
         };
         edge = next;
         moved += 1;
     }
-    (edge, moved)
+    Ok((edge, moved))
 }
 
 /// 非空 Mark 在无组合且有普通输入组时会开启组合；窗口先封口旧组。
@@ -1233,13 +1288,19 @@ impl InputIntent {
                         selection.head().clone()
                     }
                 } else {
-                    let Some(head) = bound.adjacent_grapheme(selection.head(), *forward) else {
+                    let Some(head) = bound
+                        .adjacent_grapheme(selection.head(), *forward)
+                        .map_err(|_| DocError::OutsideOpenBlock)?
+                    else {
                         return Ok(());
                     };
                     head
                 };
                 let anchor = if *extend { selection.anchor() } else { &head };
                 let selected = SrcSelection::new(anchor.clone(), head)?;
+                let selected = bound
+                    .coverage(&selected)
+                    .map_err(|_| DocError::OutsideOpenBlock)?;
                 document.edit_core()?.select(identity, &selected)
             }
             Self::Select(range) => {
@@ -1740,7 +1801,26 @@ impl InputScheduler {
     }
 }
 
+/// 平台可在 setMarkedText 返回时立即查询，还没有新字形。只交接未变前缀的
+/// 插入点，按新组合范围复验，不借用旧字形做命中、选区或写入。
+struct MarkAnchor {
+    marked: aline_markdown::Utf16Range,
+    bounds: Bounds<Pixels>,
+}
+
+impl MarkAnchor {
+    fn bounds_for(&self, query: &aline_markdown::Utf16Range) -> Option<Bounds<Pixels>> {
+        let range = query.code_unit_range();
+        let marked = self.marked.code_unit_range();
+        (self.marked.projection_id() == query.projection_id()
+            && range.start == marked.start
+            && range.end <= marked.end)
+            .then_some(self.bounds)
+    }
+}
+
 struct InputGeometry {
+    mark_anchor: Option<MarkAnchor>,
     projection: ProjectionId,
     bounds: Bounds<Pixels>,
     layout: PreparedLayout,
@@ -1761,6 +1841,7 @@ pub(super) struct InputFrame {
 /// 输入行与阅读行共享的实际文本几何；只读投影和布局来自同一次 render。
 /// 窗口弱引用只用于复验身份，不保活文档，也不拥有第二个滚动状态。
 pub(super) struct InputRowLayout {
+    pub(super) spacing: (f32, f32),
     pub(super) projection: Projection,
     pub(super) prepared: PreparedLayout,
     pub(super) text_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -2985,14 +3066,9 @@ impl InputHandler for DocumentInput {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<String> {
-        self.with_current(window, cx, |_, bound, current, doc| {
+        self.with_current(window, cx, |_, bound, _, _| {
             let checked = bound.utf16_range(range.clone()).ok()?;
-            let source = bound.source_from_utf16(&checked).ok()?;
-            let text = current
-                .text()
-                .slice(&source, doc.text_budget())
-                .ok()?
-                .into_owned();
+            let text = bound.text_for_range(&checked).ok()?.to_owned();
             // vendored GPUI 把该回填写入 `NSTextInputClient` 的
             // `attributedSubstring(forProposedRange:actualRange:)` 的 `actualRange`
             // （`vendor/gpui-pre-0.3.9/src/platform.rs:2255-2268` 的注释）；返回
@@ -3021,11 +3097,45 @@ impl InputHandler for DocumentInput {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let before = self.with_current(window, cx, |_, bound, current, doc| {
+            let prior = InputView::marked(doc, current);
+            let selection = prior.as_ref().unwrap_or(current.selection());
+            let units = bound
+                .utf16_from_source_selection(selection)
+                .ok()?
+                .code_unit_range();
+            Some((bound.projection().clone(), units.start))
+        });
+        let anchor = before.and_then(|(projection, start)| {
+            let bounds = self.bounds_for_range(start..start, window, cx)?;
+            Some((projection, start, bounds))
+        });
         self.apply(
             InputIntent::Mark(range, text.to_owned(), selection),
             window,
             cx,
         );
+        let next = anchor.and_then(|(previous, start, bounds)| {
+            self.with_current(window, cx, |_, bound, current, doc| {
+                let marked = bound
+                    .utf16_from_source_selection(&InputView::marked(doc, current)?)
+                    .ok()?;
+                if marked.code_unit_range().start != start {
+                    return None;
+                }
+                let old_end = previous
+                    .drawn_from_utf16(&previous.utf16_offset(start).ok()?)
+                    .ok()?;
+                let prefix = bound
+                    .text_for_range(&bound.utf16_range(0..start).ok()?)
+                    .ok()?;
+                (previous.drawn_text().get(..old_end.byte_offset()) == Some(prefix))
+                    .then_some(MarkAnchor { marked, bounds })
+            })
+        });
+        if let Some(geometry) = self.geometry.as_mut() {
+            geometry.mark_anchor = next;
+        }
     }
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut App) {
@@ -3046,15 +3156,16 @@ impl InputHandler for DocumentInput {
     ) -> Option<Bounds<Pixels>> {
         self.with_current(window, cx, |view, bound, _, _| {
             let geometry = self.geometry.as_ref()?;
-            if view.coordinates.projection_id() != &geometry.projection
-                || window.viewport_size() != geometry.viewport
+            if window.viewport_size() != geometry.viewport
                 || window.scale_factor().to_bits() != geometry.scale
             {
                 return None;
             }
-            let drawn = bound
-                .drawn_from_utf16(&bound.utf16_range(range).ok()?)
-                .ok()?;
+            let checked = bound.utf16_range(range).ok()?;
+            if view.coordinates.projection_id() != &geometry.projection {
+                return geometry.mark_anchor.as_ref()?.bounds_for(&checked);
+            }
+            let drawn = bound.drawn_from_utf16(&checked).ok()?;
             let bytes = drawn.byte_range();
             let start = geometry.layout.position_for_index(bytes.start).ok()??;
             let end = geometry.layout.position_for_index(bytes.end).ok()??;
@@ -3070,7 +3181,13 @@ impl InputHandler for DocumentInput {
             };
             Some(Bounds::new(
                 point(x, start.y),
-                size(width, px(geometry.line_height)),
+                size(
+                    width,
+                    geometry
+                        .layout
+                        .height_at(bytes.start)
+                        .unwrap_or(px(geometry.line_height)),
+                ),
             ))
         })
     }
@@ -3129,20 +3246,20 @@ pub(super) fn render(
     document: &mut ReadonlyDocument,
     site: InputSite,
     appearance: TextAppearance,
-    theme: &NativeTheme,
+    style: InputStyle<'_>,
     focus: FocusHandle,
     cx: &Context<NativeDocumentWindow>,
     syntax: Option<super::readonly_reader::SourceHighlight<'_>>,
 ) -> Option<(AnyElement, InputFrame, InputRowLayout)> {
     let (identity, current) = InputView::current(document)?;
-    let view = InputView::from_snapshot(site, identity, &current)?;
+    let view = InputView::from_snapshot(document, site, identity, &current)?;
     let presentation = InputPresentation::new(document, &current, view)?;
     let styled = syntax
         .and_then(|syntax| syntax.styled(document.parsed(), &presentation.projection, &appearance));
     Some(render_presentation(
         presentation,
         appearance,
-        theme,
+        (document, style),
         focus,
         cx,
         styled,
@@ -3194,7 +3311,7 @@ impl ContainerInput {
         if site.cell.is_some() {
             return None;
         }
-        let view = InputView::from_snapshot(site, identity, &current)?;
+        let view = InputView::from_snapshot(document, site, identity, &current)?;
         let presentation = InputPresentation::new(document, &current, view)?;
         Some(Self { rows, presentation })
     }
@@ -3202,14 +3319,14 @@ impl ContainerInput {
     pub(super) fn render(
         &self,
         appearance: TextAppearance,
-        theme: &NativeTheme,
+        style: (&ReadonlyDocument, InputStyle<'_>),
         focus: FocusHandle,
         cx: &Context<NativeDocumentWindow>,
     ) -> (AnyElement, InputFrame, InputRowLayout) {
         render_presentation(
             self.presentation.clone(),
             appearance,
-            theme,
+            style,
             focus,
             cx,
             None,
@@ -3259,11 +3376,13 @@ impl InputPresentation {
 fn render_presentation(
     presentation: InputPresentation,
     appearance: TextAppearance,
-    theme: &NativeTheme,
+    style: (&ReadonlyDocument, InputStyle<'_>),
     focus: FocusHandle,
     cx: &Context<NativeDocumentWindow>,
     styled: Option<StyledText>,
 ) -> (AnyElement, InputFrame, InputRowLayout) {
+    let (document, style) = style;
+    let theme = style.theme();
     let InputPresentation {
         view,
         projection: input_projection,
@@ -3271,22 +3390,43 @@ fn render_presentation(
         marked,
         caret,
     } = presentation;
-    let styled = styled.unwrap_or_else(|| {
-        StyledText::new(gpui::SharedString::from(
-            input_projection.drawn_text().to_owned(),
-        ))
-    });
-    let layout = PreparedLayout::new(styled.layout().clone());
     let text_bounds = Rc::new(Cell::new(None));
-    let layout_bounds = text_bounds.clone();
+    let visual = view.bound(&view.identity).and_then(|bound| {
+        style.editing_text(
+            document,
+            bound.editing()?,
+            &selected,
+            text_bounds.clone(),
+            cx,
+        )
+    });
+    let (text_element, layout, spacing) = if let Some(visual) = visual {
+        (visual.element, visual.layout, visual.spacing)
+    } else {
+        let styled = styled.unwrap_or_else(|| {
+            StyledText::new(gpui::SharedString::from(
+                input_projection.drawn_text().to_owned(),
+            ))
+        });
+        let layout = PreparedLayout::new(styled.layout().clone());
+        let element = super::readonly_reader::wrapping_text(
+            "editable-text-scroll",
+            styled.into_any_element(),
+            appearance.wrap,
+            layout.clone(),
+            text_bounds.clone(),
+        )
+        .into_any_element();
+        (element, layout, (0., 0.))
+    };
     let row_layout = InputRowLayout {
+        spacing,
         projection: input_projection,
         prepared: layout.clone(),
         text_bounds,
         identity: view.identity.clone(),
         host: cx.entity().downgrade(),
     };
-    let prepainted = layout.clone();
     let host = cx.entity().downgrade();
     let click_host = host.clone();
     let click_layout = layout.clone();
@@ -3313,13 +3453,7 @@ fn render_presentation(
             .text_align(appearance.alignment)
             .text_size(px(appearance.size))
             .text_color(rgb(appearance.color))
-            .child(super::readonly_reader::wrapping_text(
-                "editable-text-scroll",
-                styled.into_any_element(),
-                appearance.wrap,
-                prepainted,
-                layout_bounds,
-            ))
+            .child(text_element)
             .when(table_cell, |editor| {
                 editor.on_mouse_down(MouseButton::Right, move |event, window, cx| {
                     let _ = menu_host.update(cx, |host, cx| {
@@ -3339,6 +3473,18 @@ fn render_presentation(
                         .state
                         .session_mut()
                         .and_then(|session| session.document_mut())?;
+                    if event.modifiers.platform
+                        && document.core().composition().is_none()
+                        && let Ok(glyph) = hit.glyph
+                        && let Some(editing) = bound.editing()
+                        && let Some(destination) =
+                            editing.link_at(&bound.drawn_offset(glyph).ok()?).ok()?
+                    {
+                        let (now, current) = InputView::current(document)?;
+                        click_view.active(&now, &current, document.core().mode())?;
+                        host.open_body_link(destination, cx);
+                        return Some(());
+                    }
                     match click_view.dispatch_hit(document, hit)? {
                         InputClick::Selected => {
                             let current = document.current_snapshot().ok()?;
@@ -3385,6 +3531,7 @@ fn render_presentation(
                         }
                         let inactive = access != BodyAccess::Live;
                         let collapsed = selected.is_empty();
+                        let composing = marked.is_some();
                         if let Some(range) = marked {
                             layout.paint_range(range, mark_color, window);
                         }
@@ -3409,6 +3556,7 @@ fn render_presentation(
                             focus: focus.clone(),
                             view: handler_frame,
                             geometry: Some(InputGeometry {
+                                mark_anchor: None,
                                 projection,
                                 bounds,
                                 layout,
@@ -3418,6 +3566,10 @@ fn render_presentation(
                             }),
                         };
                         window.handle_input(&focus, handler, cx);
+                        // 更新组合的同步回调可能早于重排。待当前帧接管输入后再请求平台查询新几何。
+                        if composing {
+                            window.invalidate_character_coordinates();
+                        }
                     },
                 )
                 .absolute()

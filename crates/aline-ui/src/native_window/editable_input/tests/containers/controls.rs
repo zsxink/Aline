@@ -262,18 +262,17 @@ fn footnote_reference_navigates_and_crossing_replace_is_rejected_without_changes
     const DRAFT: &str = "> 正新文[^1]\n\n[^1]: 脚注";
     assert_eq!(document.current_snapshot()?.full_text(TEXT)?, DRAFT);
     let view = container_view(document)?;
-    // 输入区以打开块的源码原文为坐标（恒等投影）：草稿 `> 正新文[^1]` 共 9 个
-    // UTF-16 单元，普通正文「正新文」占 2..5，`[^1]` 占 5..9，二者合计 2..9。
-    let whole = 2..9;
-    let marker = 5..9;
-    let abutting = 2..5;
+    // UTF-16 只覆盖可见的正新文和脚注，引用前缀不占单元。
+    let whole = 0..7;
+    let marker = 3..7;
+    let abutting = 0..3;
     for (target, label) in [
         (whole, "覆盖正文与引用"),
         (marker, "只覆盖引用"),
         (abutting, "末端贴着引用的正文"),
         // 保护区按闭区间判定端点：紧贴引用前后的零宽插入点同样视为触及。
-        (5..5, "紧贴引用之前的插入点"),
-        (9..9, "紧贴引用之后的插入点"),
+        (3..3, "紧贴引用之前的插入点"),
+        (7..7, "紧贴引用之后的插入点"),
     ] {
         apply(document, &view, InputIntent::Select(target.clone()))?;
         let before = input_state(document)?;
@@ -298,7 +297,7 @@ fn footnote_reference_navigates_and_crossing_replace_is_rejected_without_changes
     }
     // 现有保护区语义：范围端点贴着脚注引用（含紧邻引用前后的插入点）即视为触及。
     // 不贴着引用的普通正文替换被接受，脚注引用原样保留。
-    let inner = 2..3;
+    let inner = 0..1;
     apply(document, &view, InputIntent::Select(inner.clone()))?;
     apply(
         document,
@@ -368,7 +367,7 @@ fn opened_input_click_routes_footnote_before_selection_even_after_typing() -> Te
     let document = state.document_mut().ok_or("没有文档")?;
     let old = container_view(document)?;
     assert_eq!(
-        old.dispatch_click(document, Ok(5)),
+        old.dispatch_click(document, Ok(3)),
         Some(InputClick::Selected)
     );
     assert_eq!(
@@ -381,7 +380,7 @@ fn opened_input_click_routes_footnote_before_selection_even_after_typing() -> Te
     let parses = parse_call_count();
     assert_eq!(old.dispatch_click(document, Ok(8)), None);
     assert_eq!(draft.dispatch_click(document, Err(11)), None);
-    for drawn in [11, 12, 13, 14] {
+    for drawn in [9, 10, 11, 12] {
         assert_eq!(
             draft.dispatch_click(document, Ok(drawn)),
             Some(InputClick::Jump(
@@ -396,9 +395,9 @@ fn opened_input_click_routes_footnote_before_selection_even_after_typing() -> Te
     let document = state.document_mut().ok_or("没有文档")?;
     let current = container_view(document)?;
     let before = input_state(document)?;
-    assert_eq!(draft.dispatch_click(document, Ok(11)), None);
+    assert_eq!(draft.dispatch_click(document, Ok(9)), None);
     assert_eq!(
-        current.dispatch_click(document, Ok(11)),
+        current.dispatch_click(document, Ok(9)),
         Some(InputClick::Jump(
             document.parsed().snapshot().src_offset(17)?
         ))
@@ -419,7 +418,7 @@ fn opened_input_click_routes_only_current_visual_task_markers() -> TestResult {
     let parses = parse_call_count();
     let marker = document.current_snapshot()?.text().src_offset(19)?;
     assert_eq!(draft.dispatch_click(document, Err(19)), None);
-    for drawn in [19, 20, 21] {
+    for drawn in [11, 14] {
         assert_eq!(
             draft.dispatch_click(document, Ok(drawn)),
             Some(InputClick::Task(marker.clone()))
@@ -427,14 +426,14 @@ fn opened_input_click_routes_only_current_visual_task_markers() -> TestResult {
     }
     assert_eq!(parse_call_count(), parses);
     assert_eq!(input_state(document)?, before);
-    let Some(InputClick::Task(target)) = draft.dispatch_click(document, Ok(20)) else {
+    let Some(InputClick::Task(target)) = draft.dispatch_click(document, Ok(11)) else {
         return Err("任务框没有分派".into());
     };
     toggle_task_marker(document, target.byte_offset())?;
     assert_eq!(document.core().buffer_text()?, "> - [ ] 新甲\n> - [ ] 乙");
     assert_eq!(document.core().history_node_count(), 2);
     let after = input_state(document)?;
-    assert_eq!(draft.dispatch_click(document, Ok(20)), None);
+    assert_eq!(draft.dispatch_click(document, Ok(11)), None);
     assert_eq!(input_state(document)?, after);
     document.checked_undo()?;
     assert_eq!(document.core().buffer_text()?, "> - [ ] 新甲\n> - [x] 乙");
@@ -505,7 +504,7 @@ fn opened_input_click_distinguishes_real_task_from_literal_brackets() -> TestRes
     let site = InputSite::for_row(document, row, None).ok_or("没有列表输入站点")?;
     let input = InputView::new(document, site).ok_or("没有列表输入投影")?;
     assert_eq!(
-        input.dispatch_click(document, Ok(12)),
+        input.dispatch_click(document, Ok(9)),
         Some(InputClick::Selected)
     );
     assert_eq!(

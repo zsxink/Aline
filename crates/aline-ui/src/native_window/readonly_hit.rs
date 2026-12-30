@@ -37,6 +37,7 @@ impl std::error::Error for HitError {}
 #[derive(Clone)]
 pub(super) struct PreparedLayout {
     layout: TextLayout,
+    rows: Option<Rc<Vec<(DrawnRange, PreparedLayout)>>>,
     prepainted: Rc<Cell<bool>>,
     frame: Rc<Cell<Option<caret::LayoutFrame>>>,
     downstream: Rc<Cell<Option<usize>>>,
@@ -46,12 +47,35 @@ impl PreparedLayout {
     pub(super) fn new(layout: TextLayout) -> Self {
         Self {
             layout,
+            rows: None,
             prepainted: Rc::new(Cell::new(false)),
             frame: Rc::default(),
             downstream: Rc::default(),
             inline_math_alignment: None,
         }
     }
+    /// 子行只持测量结果，共用父输入投影。空行保留自己的零宽绘制锚点。
+    pub(super) fn stack(rows: Vec<(DrawnRange, Self)>) -> Option<Self> {
+        let mut outer = rows.first()?.1.clone();
+        if rows.len() > 1 {
+            outer.rows = Some(Rc::new(rows));
+        }
+        Some(outer)
+    }
+
+    fn row_at(&self, byte: usize) -> Option<(&Self, usize)> {
+        let rows = self.rows.as_ref()?;
+        let next = rows.partition_point(|(range, _)| range.byte_range().end < byte);
+        let (range, row) = rows.get(next)?;
+        Some((row, range.local_byte(byte)?))
+    }
+
+    pub(super) fn height_at(&self, byte: usize) -> Option<Pixels> {
+        let row = self.row_at(byte).map_or(self, |(row, _)| row);
+        row.ensure_prepainted().ok()?;
+        Some(row.layout.line_height())
+    }
+
     pub(super) fn with_inline_math_alignment(mut self) -> Self {
         self.inline_math_alignment = Some(Rc::new(RefCell::new(Vec::new())));
         self
@@ -73,6 +97,18 @@ impl PreparedLayout {
         &self,
         point: Point<Pixels>,
     ) -> Result<Result<usize, usize>, HitError> {
+        if let Some(rows) = &self.rows {
+            for (span, row) in rows.iter() {
+                if row.ensure_prepainted().is_ok() && row.line_at(point.y).is_some() {
+                    let hit = row.index_for_position(point)?;
+                    let global = span
+                        .parent_byte(hit.unwrap_or_else(|byte| byte))
+                        .ok_or(HitError::InvalidOffset)?;
+                    return Ok(if hit.is_ok() { Ok(global) } else { Err(global) });
+                }
+            }
+            return Err(HitError::InvalidPosition);
+        }
         self.ensure_prepainted()?;
         if !f32::from(point.x).is_finite() || !f32::from(point.y).is_finite() {
             return Err(HitError::InvalidPosition);
@@ -94,6 +130,10 @@ impl PreparedLayout {
         index: usize,
     ) -> Result<Option<Point<Pixels>>, HitError> {
         self.ensure_prepainted()?;
+        if self.rows.is_some() {
+            let (row, local) = self.row_at(index).ok_or(HitError::InvalidOffset)?;
+            return row.position_for_index(local);
+        }
         let position = self.caret_position(index).map(|mut position| {
             if let Some(slots) = &self.inline_math_alignment
                 && let Some(slot) = slots.borrow().iter().find(|slot| {
@@ -137,6 +177,7 @@ pub(super) struct HitTarget {
     identity: InputIdentity,
     layout: LayoutToken,
     parsed_projection: ProjectionId,
+    preceding: bool,
     projection: Projection,
     cell: Option<aline_edit::TableTarget>,
     table_menu: Option<(aline_edit::TableTarget, Point<Pixels>)>,
@@ -161,6 +202,7 @@ impl HitTarget {
         Ok(Self {
             identity,
             layout,
+            preceding: false,
             parsed_projection: document.parsed().projection().id().clone(),
             projection,
             cell: None,
@@ -189,11 +231,20 @@ impl HitTarget {
         Ok(Self {
             identity,
             layout,
+            preceding: false,
             parsed_projection: document.parsed().projection().id().clone(),
             projection,
             cell: None,
             table_menu: None,
         })
+    }
+
+    pub(super) fn with_hit_side(&self, hit: CaretHit) -> Self {
+        let mut target = self.clone();
+        let byte = hit.candidate.unwrap_or_else(|byte| byte);
+        target.preceding = hit.glyph.is_ok_and(|glyph| glyph < byte)
+            || (hit.candidate.is_err() && !hit.downstream && byte > 0);
+        target
     }
 
     pub(super) fn is_draft_hit(&self) -> bool {
@@ -326,7 +377,7 @@ impl HitTarget {
         let local_drawn = match candidate {
             Ok(local_drawn) | Err(local_drawn) => local_drawn,
         };
-        if local_drawn == self.projection.drawn_text().len() {
+        if self.preceding || local_drawn == self.projection.drawn_text().len() {
             Affinity::After
         } else {
             Affinity::Before
@@ -360,10 +411,12 @@ impl HitTarget {
             .projection
             .drawn_offset(local_drawn)
             .map_err(|_| HitError::InvalidOffset)?;
-        let mapped = self
-            .projection
-            .source_at(&drawn, affinity)
-            .map_err(|_| HitError::InvalidOffset)?;
+        let mapped = if self.preceding && affinity == Affinity::After {
+            self.projection.caret_at(&drawn, affinity)
+        } else {
+            self.projection.source_at(&drawn, affinity)
+        }
+        .map_err(|_| HitError::InvalidOffset)?;
         let selection = SrcSelection::new(mapped.value().clone(), mapped.value().clone())
             .map_err(|_| HitError::InvalidOffset)?;
         Ok((
@@ -522,6 +575,25 @@ mod tests {
         assert_eq!(repeated.precision(), MappingPrecision::Exact);
         assert_eq!(document.core().buffer_selection().head(), 21);
         assert_readonly(document, text, version)
+    }
+
+    #[test]
+    fn first_click_keeps_the_glyph_side_across_hidden_delimiters() -> Result<(), Box<dyn Error>> {
+        for (glyph, source) in [(6, 11), (9, 13)] {
+            let mut state = editable_session("甲**乙丙**丁".as_bytes())?;
+            let doc = state.document_mut().ok_or("文档")?;
+            let cache = layout(doc, EditorMode::Visual, 600.)?;
+            let token = cache.token().ok_or("布局")?;
+            let target =
+                make_target(doc, EditorMode::Visual, 0, token)?.with_hit_side(super::CaretHit {
+                    candidate: Ok(9),
+                    glyph: Ok(glyph),
+                    downstream: false,
+                });
+            target.navigate_candidate(doc, Some(token), Ok(9))?;
+            assert_eq!(doc.core().current_selection().head(), source);
+        }
+        Ok(())
     }
 
     #[test]
@@ -776,6 +848,7 @@ mod tests {
         let document = session.document_mut().ok_or("document")?;
         let before = document.core().buffer_selection();
         let delayed = HitTarget {
+            preceding: false,
             identity,
             layout: token,
             parsed_projection: old_parsed_projection,

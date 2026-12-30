@@ -7607,10 +7607,18 @@ impl NativeDocumentWindow {
                 })
                 .into_any_element()
         });
+        let input_style = readonly_reader::InputStyle {
+            reader,
+            row,
+            copy: &self.copy.content,
+            assets: &self.asset_preview,
+            on_context: context.clone(),
+            window,
+        };
         if let Some(container) = container.filter(|container| container.rows.start == row) {
             let (input, frame, geometry) = container.render(
                 reader.input_appearance(row, false),
-                &self.appearance,
+                (document, input_style),
                 self.focus.clone(),
                 cx,
             );
@@ -7649,7 +7657,7 @@ impl NativeDocumentWindow {
                     document,
                     site.clone(),
                     reader.input_appearance(row, site.cell().is_some()),
-                    &self.appearance,
+                    input_style,
                     self.focus.clone(),
                     cx,
                     syntax,
@@ -7883,6 +7891,20 @@ impl NativeDocumentWindow {
         cx.notify();
     }
 
+    fn open_body_link(&mut self, destination: &str, cx: &mut Context<Self>) {
+        match aline_markdown::link_verdict(destination) {
+            aline_markdown::LinkVerdict::Allowed => {
+                // 只有 http/https/mailto 能交给系统打开；`#` 锚点、
+                // `/` 绝对路径与 `//host` 尚无站内/本地打开动作。
+                if let Some(url) = aline_markdown::external_link_url(destination) {
+                    cx.open_url(url);
+                }
+            }
+            verdict => self.publish_feedback(verdict.message_key(), cx),
+        }
+        cx.notify();
+    }
+
     fn accept_reading_hit(
         &mut self,
         target: &HitTarget,
@@ -7919,6 +7941,8 @@ impl NativeDocumentWindow {
         self.table_menu = None;
         self.code_language_menu = None;
         self.code_copy_receipt = None;
+        let directed = hit.ok().map(|hit| target.with_hit_side(hit));
+        let target = directed.as_ref().unwrap_or(target);
         let candidate = hit.map(|hit| hit.candidate);
         let glyph = hit.map(|hit| hit.glyph);
         if target.is_draft_hit() {
@@ -7955,17 +7979,7 @@ impl NativeDocumentWindow {
                     aline_markdown::link_destination_at(document.parsed(), start).map(str::to_owned)
                 });
             if let Some(destination) = destination {
-                match aline_markdown::link_verdict(&destination) {
-                    aline_markdown::LinkVerdict::Allowed => {
-                        // 只有 http/https/mailto 能交给系统打开；`#` 锚点、
-                        // `/` 绝对路径与 `//host` 尚无站内/本地打开动作。
-                        if let Some(url) = aline_markdown::external_link_url(&destination) {
-                            cx.open_url(url);
-                        }
-                    }
-                    verdict => self.publish_feedback(verdict.message_key(), cx),
-                }
-                cx.notify();
+                self.open_body_link(&destination, cx);
                 return;
             }
         }

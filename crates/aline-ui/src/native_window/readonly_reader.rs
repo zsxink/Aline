@@ -42,7 +42,9 @@ use super::tokens::{self, CodePalette};
 
 use crate::{DocumentId, EditorMode, InputIdentity, ReadonlyDocument};
 
+mod editing;
 mod inline_math;
+pub(super) use editing::InputStyle;
 
 const MAX_ROWS: usize = 1_000_000;
 const MAX_ITEM_BYTES: usize = 64 * 1024;
@@ -477,6 +479,100 @@ fn block_spacing(row: &ContentRow) -> (f32, f32) {
     }
 }
 
+fn themed_spacing(content: &ContentRow, theme: &NativeTheme) -> (f32, f32) {
+    let (old_top, old_bottom) = block_spacing(content);
+    let (top, bottom) = if let Some(level) = content.heading {
+        let key = heading_key(level);
+        (
+            theme.content_number(&["headings", key, "marginBefore"], old_top),
+            theme.content_number(&["headings", key, "marginAfter"], old_bottom),
+        )
+    } else if content.drawn.is_none()
+        && matches!(&content.block, Block::Text { leaves } if leaves.is_empty())
+    {
+        (0.0, 0.0)
+    } else {
+        let after = match &content.block {
+            Block::Text { .. } if content.list_depth > 0 => "listItemGap",
+            Block::Text { .. } if content.quote_depth == 0 && content.gray.is_none() => {
+                "paragraphAfter"
+            }
+            _ => "blockAfter",
+        };
+        (
+            theme.content_number(&["spacing", "blockBefore"], old_top),
+            theme.content_number(&["spacing", after], old_bottom),
+        )
+    };
+    (top, bottom)
+}
+
+fn text_base(
+    content: &ContentRow,
+    text_appearance: &TextAppearance,
+    theme: &NativeTheme,
+) -> RunBase {
+    let gray = content.gray.is_some();
+    let quote = content.quote_depth > 0;
+    let alert = content.alert;
+    let base_color = if gray {
+        theme.content(&["readOnlyBlock", "color"], tokens::SECONDARY)
+    } else if quote && alert.is_none() {
+        theme.content(&["blockquote", "color"], tokens::SECONDARY)
+    } else {
+        text_appearance.color
+    };
+    RunBase {
+        weight: text_appearance.font.weight,
+        color: base_color,
+        family: text_appearance.font.family.clone(),
+        fallbacks: text_appearance.font.fallbacks.clone(),
+        code_surface: None,
+        theme: theme.clone(),
+    }
+}
+
+fn decorated_body(row: &ContentRow, theme: &NativeTheme, copy: &ContentCopy) -> Div {
+    let quote = row.quote_depth > 0;
+    let alert = row.alert;
+    let list_depth = row.list_depth;
+    let alert_badge = row.alert_badge.then_some(alert).flatten();
+    let left_padding = if quote {
+        theme.content_number(&["spacing", "quotePadding"], QUOTE_PADDING)
+    } else {
+        0.
+    } + LIST_INDENT * f32::from(list_depth);
+    div()
+        .pl(px(left_padding))
+        .when(quote, |content| {
+            content
+                .border_l_4()
+                .bg(rgb(alert.map_or_else(
+                    || theme.content(&["blockquote", "background"], tokens::SURFACE),
+                    |kind| {
+                        theme.content(&["callout", alert_key(kind), "background"], tokens::SURFACE)
+                    },
+                )))
+                .border_color(rgb(alert.map_or_else(
+                    || theme.content(&["blockquote", "lineColor"], tokens::BORDER),
+                    |kind| {
+                        theme.content(&["callout", alert_key(kind), "border"], alert_color(kind))
+                    },
+                )))
+        })
+        .when_some(alert_badge, |content, kind| {
+            content.child(
+                div()
+                    .mb(px(8.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(
+                        theme.content(&["callout", alert_key(kind), "color"], alert_color(kind))
+                    ))
+                    .child(copy.alert(kind)),
+            )
+        })
+}
+
 fn marker_text(marker: ListMarker) -> String {
     match marker {
         ListMarker::Bullet => "•".to_owned(),
@@ -546,7 +642,7 @@ fn gutter_width(text: &str) -> f32 {
 
 /// 子文本保持实际布局宽度，横滚不修改逻辑行或绘制映射。
 pub(super) fn wrapping_text(
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     text: AnyElement,
     wrap: bool,
     layout: PreparedLayout,
@@ -1407,14 +1503,18 @@ impl ReaderSurface {
                 .w_full()
                 .max_w(px(metrics.column_width))
                 .px(px(metrics.padding_x))
-                .pt(px(if row == 0 { metrics.padding_top } else { 0.0 }))
+                .pt(px(if row == 0 {
+                    metrics.padding_top
+                } else {
+                    geometry.spacing.0
+                }))
                 .pb(px(
                     if list_row(self.folded_rows.as_ref(), row)
                         == list_row(self.folded_rows.as_ref(), last_row)
                     {
                         metrics.padding_bottom
                     } else {
-                        0.0
+                        geometry.spacing.1
                     },
                 ))
                 .child(input)
@@ -1990,41 +2090,10 @@ impl ReaderSurface {
                 .projection(document.parsed(), EditorMode::Visual, row, MAX_ITEM_BYTES);
         let layout_error = projected.as_ref().err().copied();
         let projection = projected.ok();
-        let (old_top, old_bottom) = block_spacing(content);
-        let (top, bottom) = if let Some(level) = content.heading {
-            let key = heading_key(level);
-            (
-                self.theme
-                    .content_number(&["headings", key, "marginBefore"], old_top),
-                self.theme
-                    .content_number(&["headings", key, "marginAfter"], old_bottom),
-            )
-        } else if content.drawn.is_none()
-            && matches!(&content.block, Block::Text { leaves } if leaves.is_empty())
-        {
-            (0.0, 0.0)
-        } else {
-            let after = match &content.block {
-                Block::Text { .. } if content.list_depth > 0 => "listItemGap",
-                Block::Text { .. } if content.quote_depth == 0 && content.gray.is_none() => {
-                    "paragraphAfter"
-                }
-                _ => "blockAfter",
-            };
-            (
-                self.theme
-                    .content_number(&["spacing", "blockBefore"], old_top),
-                self.theme.content_number(&["spacing", after], old_bottom),
-            )
-        };
-        let quote = content.quote_depth > 0;
-        let alert = content.alert;
+        let (top, bottom) = themed_spacing(content, &self.theme);
         let heading = content.heading;
-        let gray = content.gray.is_some();
-        let list_depth = content.list_depth;
         let marker = content.marker;
         let label = content.label;
-        let alert_badge = content.alert_badge.then_some(alert).flatten();
         let fallback = match content.block {
             Block::Rule | Block::FrontMatter => Some(content.source.start),
             _ => None,
@@ -2053,23 +2122,8 @@ impl ReaderSurface {
         } else {
             text_appearance.height
         };
-        let base_color = if gray {
-            self.theme
-                .content(&["readOnlyBlock", "color"], tokens::SECONDARY)
-        } else if quote && alert.is_none() {
-            self.theme
-                .content(&["blockquote", "color"], tokens::SECONDARY)
-        } else {
-            text_appearance.color
-        };
-        let base = RunBase {
-            weight: text_appearance.font.weight,
-            color: base_color,
-            family: text_appearance.font.family.clone(),
-            fallbacks: text_appearance.font.fallbacks.clone(),
-            code_surface: None,
-            theme: self.theme.clone(),
-        };
+        let base = text_base(content, &text_appearance, &self.theme);
+        let base_color = base.color;
         let text_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
         let mut geometry: Option<(Projection, PreparedLayout)> = None;
         let mut hit: Option<HitTarget> = None;
@@ -2606,17 +2660,10 @@ impl ReaderSurface {
         };
         let last_row = row + 1 == self.index.row_count(EditorMode::Visual);
         // 外层留白不参与引用背景和竖线绘制，引用与正文共用同一列边界。
-        let left_padding = if quote {
-            self.theme
-                .content_number(&["spacing", "quotePadding"], QUOTE_PADDING)
-        } else {
-            0.
-        } + LIST_INDENT * f32::from(list_depth);
-        let content = div()
+        let content = decorated_body(content, &self.theme, copy)
             .relative()
             .w_full()
             .max_w(px(metrics.text_width))
-            .pl(px(left_padding))
             .min_h(px(line_height))
             .font(text_appearance.font)
             .text_align(text_appearance.alignment)
@@ -2624,43 +2671,6 @@ impl ReaderSurface {
             .text_size(px(font_size))
             .line_height(px(line_height))
             .whitespace_normal()
-            .when(quote, |content| {
-                content
-                    .border_l_4()
-                    .bg(rgb(alert.map_or_else(
-                        || {
-                            self.theme
-                                .content(&["blockquote", "background"], tokens::SURFACE)
-                        },
-                        |kind| {
-                            self.theme.content(
-                                &["callout", alert_key(kind), "background"],
-                                tokens::SURFACE,
-                            )
-                        },
-                    )))
-                    .border_color(rgb(alert.map_or_else(
-                        || {
-                            self.theme
-                                .content(&["blockquote", "lineColor"], tokens::BORDER)
-                        },
-                        |kind| {
-                            self.theme
-                                .content(&["callout", alert_key(kind), "border"], alert_color(kind))
-                        },
-                    )))
-            })
-            .when_some(alert_badge, |content, kind| {
-                content.child(
-                    div()
-                        .mb(px(8.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(self
-                            .theme
-                            .content(&["callout", alert_key(kind), "color"], alert_color(kind))))
-                        .child(copy.alert(kind)),
-                )
-            })
             .child(block)
             .when_some(
                 preview.as_ref().and_then(|_| assets.witness(row)),

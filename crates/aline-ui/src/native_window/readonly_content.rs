@@ -370,7 +370,7 @@ impl ContentIndex {
     }
 }
 
-fn gap_row(source: Range<usize>) -> ContentRow {
+pub(super) fn gap_row(source: Range<usize>) -> ContentRow {
     ContentRow {
         source,
         drawn: None,

@@ -53,7 +53,7 @@ fn heading_body_ime_reprojects_own_mark_and_cancel_retains_caret() -> TestResult
             let initial = view(doc)?;
             apply(doc, &initial, InputIntent::LineBreak)?;
             let draft = view(doc)?;
-            let units = LINE.encode_utf16().count();
+            let units = "一号标题\n".encode_utf16().count();
             let mut trigger = ScheduledInput::capture(
                 InputIntent::Mark(explicit.then_some(units..units), "zheng".into(), Some(5..5)),
                 2,

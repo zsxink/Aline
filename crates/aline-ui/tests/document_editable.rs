@@ -969,3 +969,66 @@ fn html_raw_capability_is_rechecked_after_commit_changes_block_kind() -> TestRes
     assert_eq!(capture(&mut doc)?, before);
     Ok(())
 }
+
+#[test]
+fn rendered_link_replacement_preserves_draft_history_and_saved_bytes() -> TestResult {
+    use aline_source::{DiskVersion, StorageBudget, StorageSnapshot, decode, encode};
+    let raw = "[甲乙](a \"注\")乙\r\n\r\n尾";
+    let expected = "[甲新](a \"注\")乙\r\n\r\n尾";
+    let budget = StorageBudget::new(4096);
+    let original = StorageSnapshot::new(
+        format!("\u{feff}{raw}").into_bytes(),
+        DiskVersion::initial(),
+        budget,
+    )?;
+    let baseline = decode(&original, budget)?;
+    let mut doc = DocCore::new_editable(raw, collapsed(0), limits())?;
+    let current = doc.current_snapshot(TEXT)?;
+    let parsed = parse(current.text(), ParseConfig::m0(), ParseBudget::m0())?;
+    let block = parsed.blocks().first().ok_or("缺少链接段落")?.range();
+    let edit = aline_markdown::EditingProjection::new(
+        current.text(),
+        block,
+        &parsed,
+        None,
+        aline_markdown::MappingBudget::new(4096, 4097),
+    )?;
+    let view = edit.projection();
+    let selected = edit.selection(&view.drawn_offset(6)?, &view.drawn_offset(3)?)?;
+    let identity = doc.current_input_identity()?;
+    doc.open_visual_block(&identity, &parsed, block, &selected)?;
+    let identity = doc.current_input_identity()?;
+    doc.type_selection(&identity, "新", 1)?;
+    assert_eq!(doc.buffer_text()?, raw);
+    let draft = doc.current_snapshot(TEXT)?.full_text(TEXT)?;
+    assert_eq!(draft, expected);
+    assert_eq!(
+        encode(&draft, baseline.baseline(), budget)?.bytes(),
+        format!("\u{feff}{expected}").as_bytes()
+    );
+    assert_eq!(doc.undo_depth(), 0);
+    doc.escape(2)?;
+    assert_eq!(doc.undo_depth(), 1);
+    doc.undo()?;
+    assert_eq!(doc.current_selection(), SelectionSpec::new(7, 4));
+    assert_eq!(doc.buffer_text()?, raw);
+    doc.redo()?;
+    assert_eq!(doc.buffer_text()?, expected);
+    assert_eq!(doc.current_selection(), collapsed(7));
+    Ok(())
+}
+
+#[test]
+fn rendered_cross_block_cut_keeps_neighboring_markup_and_reverse_selection() -> TestResult {
+    let source = "**甲**乙\n\n丙[丁](u)";
+    let mut doc = DocCore::new_editable(source, SelectionSpec::new(15, 7), limits())?;
+    let identity = doc.current_input_identity()?;
+    assert_eq!(doc.copy_selection(TEXT)?, "乙\n\n丙");
+    assert_eq!(doc.cut_selection(&identity, TEXT, 1)?, "乙\n\n丙");
+    assert_eq!(doc.buffer_text()?, "**甲**[丁](u)");
+    assert_eq!(doc.undo_depth(), 1);
+    doc.undo()?;
+    assert_eq!(doc.current_selection(), SelectionSpec::new(15, 7));
+    assert_eq!(doc.buffer_text()?, source);
+    Ok(())
+}

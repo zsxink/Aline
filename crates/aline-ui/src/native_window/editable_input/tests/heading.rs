@@ -258,7 +258,7 @@ fn delayed_seal(
     }
     let draft = view(doc)?;
     let current = doc.current_snapshot()?;
-    let units = format!("{LINE}{suffix}").encode_utf16().count();
+    let units = format!("一号标题\n{suffix}").encode_utf16().count();
     let range = (!suffix.is_empty()).then_some(units..units);
     let trigger =
         ScheduledInput::capture(InputIntent::Replace(range, "a".into()), 902, &draft, doc);
@@ -406,7 +406,7 @@ fn heading_redo_draft_covers_its_parsed_body_once_and_keeps_the_next_block() -> 
         let doc = state.document_mut().ok_or("没有文档")?;
         let index = ReaderIndex::new(doc, 32)?;
         let input = ContainerInput::new(doc, &index, None).ok_or("重做草稿应覆盖已解析的正文行")?;
-        assert_eq!(input.presentation.projection.drawn_text(), BODY);
+        assert_eq!(input.presentation.projection.drawn_text(), "一号标题\nabc");
         assert_eq!(input.rows, 0..2);
         assert_eq!(
             index.row_count(EditorMode::Visual) - input.rows.len(),
@@ -428,10 +428,7 @@ fn heading_redo_draft_covers_its_parsed_body_once_and_keeps_the_next_block() -> 
         )?;
         let input = ContainerInput::new(doc, &index, None).ok_or("输入后仍应覆盖旧阅读行")?;
         assert_eq!(input.rows, 0..2);
-        assert_eq!(
-            input.presentation.projection.drawn_text(),
-            "# 一号标题\nabcd"
-        );
+        assert_eq!(input.presentation.projection.drawn_text(), "一号标题\nabcd");
     }
     Ok(())
 }

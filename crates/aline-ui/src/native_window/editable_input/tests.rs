@@ -93,7 +93,7 @@ fn apply(doc: &mut ReadonlyDocument, site: &InputView, edit: InputIntent) -> Res
 
 #[test]
 fn container_input_covers_each_list_item_after_draft_shrinks_the_block() -> TestResult {
-    const LIST: &str = "- 第一项\n  - 子项\n- 第二项";
+    const LIST: &str = "第一项\n子项\n第二项";
     const SOURCE: &str = "- 第一项\n  - 子项\n- 第二项\n\n相邻正文";
     let mut state = session(SOURCE, HistoryBudget::new(8, 4096), EditorMode::Visual)?;
     let document = state.document_mut().ok_or("没有文档")?;
@@ -114,12 +114,12 @@ fn container_input_covers_each_list_item_after_draft_shrinks_the_block() -> Test
     apply(
         document,
         &input.presentation.view,
-        InputIntent::Replace(Some(target), "- 新".to_owned()),
+        InputIntent::Replace(Some(target), "新".to_owned()),
     )?;
     assert!(!document.is_parse_current());
     let input = ContainerInput::new(document, &index, None).ok_or("没有草稿输入区")?;
     assert_eq!(input.rows, 0..3);
-    assert_eq!(input.presentation.projection.drawn_text(), "- 新");
+    assert_eq!(input.presentation.projection.drawn_text(), "新");
     assert_eq!(
         document.current_snapshot()?.full_text(TEXT)?,
         "- 新\n\n相邻正文"
@@ -426,7 +426,7 @@ fn input_geometry_identity_rejects_input_config_mode_and_foreign_document_change
 }
 
 #[test]
-fn native_input_reports_source_entities_and_rejects_half_surrogates_and_graphemes() -> TestResult {
+fn native_input_reports_visible_entities_and_rejects_half_surrogates_and_graphemes() -> TestResult {
     let mut state = session(
         "👩‍💻 &amp; e\u{301}",
         HistoryBudget::new(8, 4096),
@@ -435,8 +435,8 @@ fn native_input_reports_source_entities_and_rejects_half_surrogates_and_grapheme
     let doc = state.document_mut().ok_or("没有文档")?;
     let site = view(doc)?;
     let bound = site.bound(&site.identity).ok_or("没有绑定")?;
-    assert_eq!(bound.drawn_text(), "👩‍💻 &amp; e\u{301}");
-    let entity = bound.source_from_utf16(&bound.utf16_range(6..11)?)?;
+    assert_eq!(bound.drawn_text(), "👩‍💻 & e\u{301}");
+    let entity = bound.source_from_utf16(&bound.utf16_range(6..7)?)?;
     assert_eq!(entity.byte_range(), 12..17);
     let before = doc.current_snapshot()?;
     for range in [1..1, 2..2, 5..7] {
@@ -2525,6 +2525,20 @@ fn caret_click_uses_source_boundaries_and_never_splits_clusters() -> TestResult 
         ] {
             let mut state = session(raw, HistoryBudget::new(8, 4096), mode)?;
             let doc = state.document_mut().ok_or("文档")?;
+            if mode == EditorMode::Visual && matches!(raw, "&amp;" | "\\*") {
+                for (hit, expected) in [(Ok(0), usize::from(raw == "\\*")), (Err(1), raw.len())] {
+                    assert_eq!(
+                        view(doc)?.dispatch_click(doc, hit),
+                        Some(InputClick::Selected)
+                    );
+                    assert_eq!(
+                        doc.core().current_selection(),
+                        SelectionSpec::new(expected, expected)
+                    );
+                }
+                assert_eq!(view(doc)?.dispatch_click(doc, Ok(2)), None);
+                continue;
+            }
             for &anchor in anchors {
                 let input = view(doc)?;
                 let candidate = if anchor == raw.len() {
@@ -2580,3 +2594,4 @@ impl InputView {
         )
     }
 }
+mod rendered;

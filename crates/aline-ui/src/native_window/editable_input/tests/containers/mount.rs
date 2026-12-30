@@ -82,7 +82,7 @@ fn empty_list_rows_keep_markers_and_quote_bars_when_clicked_for_first_input() ->
 }
 
 #[test]
-fn opened_quote_click_between_characters_uses_input_projection_with_prefix() -> TestResult {
+fn opened_quote_click_between_characters_uses_visible_text_without_prefix() -> TestResult {
     const RAW: &str = "> 甲乙\n\n尾段";
     let mut state = reading_session(RAW, HistoryBudget::new(8, 4096))?;
     let document = state.document_mut().ok_or("没有文档")?;
@@ -93,7 +93,7 @@ fn opened_quote_click_between_characters_uses_input_projection_with_prefix() -> 
     );
     let view = container_view(document)?;
     assert_eq!(
-        view.dispatch_click(document, Ok("> 甲".len())),
+        view.dispatch_click(document, Ok("甲".len())),
         Some(InputClick::Selected)
     );
     assert_eq!(
@@ -188,7 +188,7 @@ fn opened_quote_click_repositions_to_second_empty_line_after_first_character() -
     assert_eq!(draft.dispatch_click(document, Err("> ".len())), None);
     assert_eq!(input_state(document)?, before);
     assert_eq!(
-        draft.dispatch_click(document, Err("> 甲\n> ".len())),
+        draft.dispatch_click(document, Err("甲\n".len())),
         Some(InputClick::Selected)
     );
     assert_eq!(
@@ -336,10 +336,10 @@ fn opened_input_line_end_accepts_paragraphs_and_rejects_invalid_offsets() -> Tes
     )?;
     let document = state.document_mut().ok_or("没有文档")?;
     let input = container_view(document)?;
-    assert_eq!(input.dispatch_click(document, Err(3)), None);
+    assert_eq!(input.dispatch_click(document, Err(2)), None);
     assert_eq!(input.dispatch_click(document, Err(usize::MAX)), None);
     assert_eq!(
-        input.dispatch_click(document, Err("> 甲".len())),
+        input.dispatch_click(document, Err("甲".len())),
         Some(InputClick::Selected)
     );
     assert_eq!(type_through_site(document, "新")?, "> 甲新\n> 乙");

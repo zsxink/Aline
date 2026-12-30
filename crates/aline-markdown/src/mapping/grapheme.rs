@@ -188,6 +188,62 @@ impl Projection {
         Ok(Navigator::for_context(TextContext::Source(snapshot), byte))
     }
 
+    // 编辑块的两处切口在构造时按完整源码上下文验证，内部用可见文字分簇。
+    pub(super) fn edit_boundary(
+        &self,
+        offset: &DrawnOffset,
+        forward: Option<bool>,
+    ) -> Result<Option<DrawnOffset>, GraphemeError> {
+        if offset.projection_id() != self.id() {
+            return Err(GraphemeError::Mapping(MappingError::ProjectionMismatch));
+        }
+        let mut navigator = Navigator::new(self.drawn_text(), offset.byte_offset());
+        if !navigator.boundary()? {
+            return Err(GraphemeError::NotGraphemeBoundary);
+        }
+        let Some(forward) = forward else {
+            return Ok(None);
+        };
+        let next = loop {
+            let edge = if forward {
+                navigator.scan(GraphemeCursor::next_boundary)?
+            } else {
+                navigator.scan(GraphemeCursor::prev_boundary)?
+            };
+            let Some(edge) = edge else { break None };
+            let before = self
+                .segments()
+                .partition_point(|part| part.drawn_range().start < edge);
+            let Some(part) = self.segments()[..before].last() else {
+                break Some(edge);
+            };
+            let range = part.drawn_range();
+            if edge >= range.end
+                || !matches!(
+                    part.precision(),
+                    MappingPrecision::Aligned | MappingPrecision::Synthetic
+                )
+            {
+                break Some(edge);
+            }
+            let outer = if forward { range.end } else { range.start };
+            navigator.seek(outer);
+            if navigator.boundary()? {
+                break Some(outer);
+            }
+        };
+        next.map(|byte| self.drawn_offset(byte).map_err(GraphemeError::Mapping))
+            .transpose()
+    }
+
+    pub(super) fn check_cut(snapshot: &TextSnapshot, byte: usize) -> Result<(), GraphemeError> {
+        if Navigator::for_context(TextContext::Source(snapshot), byte).boundary()? {
+            Ok(())
+        } else {
+            Err(GraphemeError::NotGraphemeBoundary)
+        }
+    }
+
     fn move_grapheme(
         &self,
         offset: &DrawnOffset,

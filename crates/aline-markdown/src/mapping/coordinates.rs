@@ -79,6 +79,23 @@ impl DrawnRange {
             bytes: start.byte..end.byte,
         })
     }
+    /// 将 GPUI 子行给出的局部字节边界还原到所属绘制范围。仅作几何换算，
+    /// 具体字符边界及身份仍由所属投影复验，越界不截断。
+    pub fn parent_byte(&self, local: usize) -> Option<usize> {
+        self.bytes
+            .start
+            .checked_add(local)
+            .filter(|&byte| byte <= self.bytes.end)
+    }
+
+    /// 将块内绘制字节换算为该行布局的字节，行外位置返回空。
+    pub fn local_byte(&self, byte: usize) -> Option<usize> {
+        if byte > self.bytes.end {
+            return None;
+        }
+        byte.checked_sub(self.bytes.start)
+    }
+
     /// 返回绘制字节区间。
     pub fn byte_range(&self) -> Range<usize> {
         self.bytes.clone()

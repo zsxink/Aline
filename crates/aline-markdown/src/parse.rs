@@ -1,5 +1,6 @@
 //! 解析入口与无头 `Parsed` 结果；失败或超限时回到原文视图并保留诊断。
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 
@@ -72,6 +73,7 @@ pub struct Parsed {
     rewrite: Option<Rewrite>,
     stats: ParseStats,
     presentation: Vec<PresentationNode>,
+    definitions: BTreeMap<String, (SrcRange, String)>,
 }
 
 impl Parsed {
@@ -302,6 +304,50 @@ pub fn parse_with_cancel(
     budget: ParseBudget,
     cancel: &dyn CancelCheck,
 ) -> Result<Parsed, ParseError> {
+    parse_context(snapshot, config, budget, cancel, None)
+}
+
+/// 局部编辑只查解析器实际请求的定义。块外前缀按开头定位，后缀按文档末尾定位，
+/// 两个快照中的定义字节必须相同。旧定义与编辑块重叠时以当前局部解析为准。
+pub(crate) struct BlockContext<'a> {
+    pub(crate) parsed: &'a Parsed,
+    pub(crate) current: &'a TextSnapshot,
+    pub(crate) block: &'a SrcRange,
+}
+
+impl BlockContext<'_> {
+    fn destination(&self, label: &str, remaining: &mut usize) -> Option<String> {
+        let (original, destination) = self.parsed.definitions.get(label)?;
+        let prior = self.parsed.snapshot();
+        let old = original.byte_range();
+        let block = self.block.byte_range();
+        let range = if old.end <= block.start {
+            old
+        } else {
+            let start = self
+                .current
+                .len_bytes()
+                .checked_sub(prior.len_bytes().checked_sub(old.start)?)?;
+            if start < block.end {
+                return None;
+            }
+            start..start.checked_add(old.len())?
+        };
+        *remaining = remaining.checked_sub(original.len_bytes())?;
+        let budget = TextBudget::new(original.len_bytes());
+        let actual = self.current.src_range(range).ok()?;
+        (prior.slice(original, budget).ok()? == self.current.slice(&actual, budget).ok()?)
+            .then(|| destination.clone())
+    }
+}
+
+pub(crate) fn parse_context(
+    snapshot: &TextSnapshot,
+    config: ParseConfig,
+    budget: ParseBudget,
+    cancel: &dyn CancelCheck,
+    context: Option<BlockContext<'_>>,
+) -> Result<Parsed, ParseError> {
     if cancel.is_cancelled() {
         return Err(ParseError::Cancelled);
     }
@@ -331,7 +377,40 @@ pub fn parse_with_cancel(
     if cancel.is_cancelled() {
         return Err(ParseError::Cancelled);
     }
-    let events = Parser::new_ext(rewrite.text(), config.features().options()).into_offset_iter();
+    let mut remaining = budget.max_source_bytes();
+    let resolve = |link: pulldown_cmark::BrokenLink<'_>| {
+        let destination = context
+            .as_ref()?
+            .destination(&link.reference, &mut remaining)?;
+        Some((
+            pulldown_cmark::CowStr::from(destination),
+            pulldown_cmark::CowStr::from(""),
+        ))
+    };
+    let parser = Parser::new_with_broken_link_callback(
+        rewrite.text(),
+        config.features().options(),
+        context.is_some().then_some(resolve),
+    );
+    let mut definitions = BTreeMap::new();
+    // 只记解析器已解析成功的使用处拼写。定义的 Unicode 大小写折叠始终由
+    // pulldown 的 RefDefs 决定，块内回调按相同引用标签查询，不另写匹配规则。
+    let mut events = parser.into_offset_iter();
+    let events = std::iter::from_fn(|| {
+        use pulldown_cmark::{Event, Tag};
+        let event = events.next()?;
+        if context.is_none()
+            && let Event::Start(Tag::Link { id, .. } | Tag::Image { id, .. }) = &event.0
+            && !id.is_empty()
+            && !definitions.contains_key(id.as_ref())
+            && let Some(definition) = events.reference_definitions().get(id)
+            && let Ok(original) = rewrite.map().to_source(definition.span.clone())
+            && let Ok(range) = snapshot.src_range(original.source_range())
+        {
+            definitions.insert(id.to_string(), (range, definition.dest.to_string()));
+        }
+        Some(event)
+    });
     let mut stats = ParseStats::default();
     let built = match build::build(
         snapshot, &source, &rewrite, events, budget, cancel, &mut stats,
@@ -354,7 +433,9 @@ pub fn parse_with_cancel(
     if cancel.is_cancelled() {
         return Err(ParseError::Cancelled);
     }
-    make_parsed(snapshot, config, rewrite, built, budget, stats, cancel)
+    let mut parsed = make_parsed(snapshot, config, rewrite, built, budget, stats, cancel)?;
+    parsed.definitions = definitions;
+    Ok(parsed)
 }
 
 fn make_parsed(
@@ -415,6 +496,7 @@ fn make_parsed(
         rewrite: Some(rewrite),
         stats,
         presentation,
+        definitions: BTreeMap::new(),
     })
 }
 
@@ -482,5 +564,6 @@ fn raw_fallback(
         rewrite: None,
         stats,
         presentation,
+        definitions: BTreeMap::new(),
     })
 }

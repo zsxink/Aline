@@ -1634,3 +1634,9 @@ M5 任务 6.5 要求删除入口接通平台回收站。实现新增 `app/src/pl
 **同步。** `docs/ui-spec.md` §4.1/§5.1、`docs/v1-prd.md` FILE-07/AC-07 与 `openspec/specs/ui/main-window-layout/spec.md` 已更新；OpenSpec 变更见 [2026-12-28-startup-untitled-document](../openspec/changes/2026-12-28-startup-untitled-document/)。
 
 **证据与缺口。** `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（1911 passed、0 failed、4 ignored，93 个测试二进制）与 `scripts/check_ui_catalog.py`、`scripts/check_ui_tokens.py` 通过。隔离 `HOME` 的 macOS arm64、简体中文、960×640 点 debug 实窗截屏确认：启动即为“未命名文档”标签、可编辑空文档与状态栏“0 字符 1 行”，不再显示空状态文案；关闭唯一标签后空状态页显示“打开 Markdown 文档…”与“新建文档”两个按钮。其他平台、不同缩放与屏幕阅读器未测，不改变 V-09 整项结论。
+
+## 59. 2026-12-29 常用正文在可视化编辑中保持排版
+
+用户确认普通正文、标题、引用、列表、强调及链接文字在点击和继续输入时保持有效排版。已有标记不因聚焦或光标靠近而显露，未闭合输入按原文显示。链接文字直接编辑，目标地址经弹窗、查找定位或源码模式修改。图片和公式保留对象级入口，HTML 原文及代码、表格的专用操作继续有效。脚注、目录和 Front matter 的保护不变。
+
+沿用单草稿、源坐标和单历史。可编辑投影须校验身份、方向、字素及完整来源，拒绝不可靠范围时保留内容和选区。显式源码入口继续提供原文访问。此决定不扩展为全语法隐藏编辑器，不改变发布门禁和已有平台验收结论。[OpenSpec 变更](../openspec/changes/archive/2026-12-31-preserve-rendered-markdown-while-editing/tasks.md) 已于 2026-12-31 同步主规格并归档，验证范围见[验证计划](./v1-validation-plan.md)。

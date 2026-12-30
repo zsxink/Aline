@@ -83,9 +83,15 @@ impl HeadingReader {
             return Err(DocError::StaleResult);
         }
         let identity = prepared.heading_identity()?;
-        let view =
-            InputView::from_selection(self.site, identity, snapshot, buffer.result_selection())
-                .ok_or(DocError::InvalidVisualBlock)?;
+        let view = InputView::from_selection(
+            self.site,
+            identity,
+            snapshot,
+            buffer.result_selection(),
+            &self.parsed,
+            None,
+        )
+        .ok_or(DocError::InvalidVisualBlock)?;
         let mut frame = InputFrame::new(view);
         frame.heading_origin = Some(origin.clone());
         session.publish_heading_input(prepared, self.parsed)?;
