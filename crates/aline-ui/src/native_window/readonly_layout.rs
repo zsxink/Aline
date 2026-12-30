@@ -619,6 +619,10 @@ pub(super) struct RestoreState {
     pending: Option<RestoreTarget>,
 }
 impl RestoreState {
+    pub(super) fn belongs_to(&self, document: &DocumentId) -> bool {
+        &self.document == document
+    }
+
     pub(super) fn new(document: DocumentId, snapshot: SnapshotId) -> Self {
         Self {
             owner: Rc::new(()),

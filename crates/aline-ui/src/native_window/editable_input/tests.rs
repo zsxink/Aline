@@ -177,6 +177,14 @@ fn blank_line_input_rebinds_after_commit_before_reader_refresh() -> TestResult {
     let reader_row = selection.range();
     let site = InputSite::for_row(document, reader_row.clone(), None).ok_or("没有空行输入")?;
     let view = InputView::new(document, site).ok_or("没有空行投影")?;
+    assert_eq!(
+        view.dispatch_click(document, Err(0)),
+        Some(InputClick::Selected)
+    );
+    assert_eq!(
+        document.core().current_selection(),
+        SelectionSpec::new(7, 7)
+    );
     let frame = InputFrame::new(view.clone());
     apply(document, &view, InputIntent::Replace(None, "正".to_owned()))?;
     assert!(frame.rebind(document));
@@ -2504,3 +2512,71 @@ fn core_stale_result_rejection_keeps_edit_refused_feedback() -> TestResult {
 
 mod containers;
 mod heading;
+
+#[test]
+fn caret_click_uses_source_boundaries_and_never_splits_clusters() -> TestResult {
+    for mode in [EditorMode::Visual, EditorMode::Source] {
+        for (raw, anchors, illegal) in [
+            ("中中", &[0, 3, 6][..], &[1, 4][..]),
+            ("&amp;", &[0, 2, 5], &[]),
+            ("\\*", &[0, 1, 2], &[]),
+            ("e\u{301}", &[0, 3], &[1]),
+            ("👩‍💻", &[0, 11], &[4, 7]),
+        ] {
+            let mut state = session(raw, HistoryBudget::new(8, 4096), mode)?;
+            let doc = state.document_mut().ok_or("文档")?;
+            for &anchor in anchors {
+                let input = view(doc)?;
+                let candidate = if anchor == raw.len() {
+                    Err(anchor)
+                } else {
+                    Ok(anchor)
+                };
+                assert_eq!(
+                    input.dispatch_click(doc, candidate),
+                    Some(InputClick::Selected),
+                    "{mode:?} {raw} {anchor}"
+                );
+                assert_eq!(
+                    doc.core().current_selection(),
+                    SelectionSpec::new(anchor, anchor)
+                );
+            }
+            for &byte in illegal {
+                let before = doc.core().current_selection();
+                assert_eq!(view(doc)?.dispatch_click(doc, Ok(byte)), None);
+                assert_eq!(doc.core().current_selection(), before);
+            }
+            assert_eq!(doc.core().history_node_count(), 0);
+        }
+    }
+    Ok(())
+}
+
+mod activation;
+
+// 无折行的输入投影夹具，模拟 GPUI 在逻辑行末返回的边缘结果。
+// 软折行和裁剪由 readonly_hit 的实际行选择函数独立验证。
+impl InputView {
+    pub(super) fn dispatch_click(
+        &self,
+        document: &mut ReadonlyDocument,
+        candidate: Result<usize, usize>,
+    ) -> Option<InputClick> {
+        if let Err(drawn) = candidate {
+            let bound = self.bound(&self.identity)?;
+            let suffix = bound.drawn_text().get(drawn..)?;
+            if !(suffix.is_empty() || suffix.starts_with('\n')) {
+                return None;
+            }
+        }
+        self.dispatch_hit(
+            document,
+            super::super::readonly_hit::CaretHit {
+                candidate,
+                glyph: candidate,
+                downstream: false,
+            },
+        )
+    }
+}

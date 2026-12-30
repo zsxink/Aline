@@ -437,7 +437,9 @@ fn draft_hit_reuses_one_candidate_and_applies_only_latest_unqueued_click() -> Te
         if queued_first {
             scheduler.submit(&owner, entered());
         }
-        let latest = tail.prepare_retarget(doc, Some(token), Ok(3), 3)?;
+        let latest = tail
+            .prepare_retarget(doc, Some(token), Ok(3), 3)?
+            .with_downstream(true);
         let next = scheduler.submit_retarget(latest);
         if queued_first {
             assert!(matches!(next, Err("document.edit_refused")));
@@ -448,6 +450,10 @@ fn draft_hit_reuses_one_candidate_and_applies_only_latest_unqueued_click() -> Te
         assert!(ticket.upgrade().is_some(), "同一份候选只计算一次");
         let prepared = work.run()?;
         let target = scheduler.take_retarget(Some(&owner)).ok_or("新目标")?;
+        assert_eq!(
+            target.downstream, !queued_first,
+            "方向必须属于最后一次接受的点击"
+        );
         assert!(ticket.upgrade().is_none(), "结算后旧回调无权再操作输入队列");
         let (_, frame) = prepared.publish(&mut state, Some(token), target)?;
         let doc = state.document_mut().ok_or("文档")?;

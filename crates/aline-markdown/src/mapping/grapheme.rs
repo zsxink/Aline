@@ -50,6 +50,57 @@ impl std::error::Error for GraphemeError {
 }
 
 impl Projection {
+    /// 返回布局字形所属的局部绘制字素，供点击比较两端。允许字形起于簇内，
+    /// 不把局部首尾当成全文边界证明。拒绝旧投影、末端、非法端点和超预算扫描。
+    /// 已解码来源作为整体参与命中，源码恒等投影仍逐字素命中。
+    pub fn hit_grapheme(&self, glyph: &DrawnOffset) -> Result<super::DrawnRange, GraphemeError> {
+        if glyph.projection_id() != self.id() {
+            return Err(GraphemeError::Mapping(MappingError::ProjectionMismatch));
+        }
+        let byte = glyph.byte_offset();
+        let mut cursor = Navigator::new(self.drawn_text(), byte);
+        let mut start = if cursor.boundary()? {
+            byte
+        } else {
+            cursor
+                .scan(GraphemeCursor::prev_boundary)?
+                .ok_or(GraphemeError::InvalidCursorState)?
+        };
+        let mut end = cursor
+            .scan(GraphemeCursor::next_boundary)?
+            .ok_or(GraphemeError::InvalidCursorState)?;
+        // 字素和解码来源可能交叠（如双字符实体后紧跟组合重音）。
+        // 仅在端点落入来源内部时向外扩展，重定位游标仍累计本次查询的预算。
+        let segments = self.segments();
+        let interior = |edge| {
+            let before = segments.partition_point(|s| s.drawn_range().start < edge);
+            let segment = segments[..before].last()?;
+            let range = segment.drawn_range();
+            (range.end > edge && segment.precision() == MappingPrecision::Aligned).then_some(range)
+        };
+        while let Some(range) = interior(start) {
+            cursor.seek(range.start);
+            start = if cursor.boundary()? {
+                range.start
+            } else {
+                cursor
+                    .scan(GraphemeCursor::prev_boundary)?
+                    .ok_or(GraphemeError::InvalidCursorState)?
+            };
+        }
+        while let Some(range) = interior(end) {
+            cursor.seek(range.end);
+            end = if cursor.boundary()? {
+                range.end
+            } else {
+                cursor
+                    .scan(GraphemeCursor::next_boundary)?
+                    .ok_or(GraphemeError::InvalidCursorState)?
+            };
+        }
+        self.drawn_range(start..end).map_err(GraphemeError::Mapping)
+    }
+
     /// 判断绑定当前完整投影的 scalar 端点是否为 Unicode17 扩展字素边界。
     ///
     /// Source 使用完整 identity 投影，Visual 使用完整解析投影。旧投影和缺失
@@ -233,6 +284,12 @@ impl<'a> Navigator<'a> {
             chunk: following_chunk(text, start),
             supplied: 0,
         }
+    }
+
+    fn seek(&mut self, byte: usize) {
+        let supplied = self.supplied;
+        *self = Self::for_context(self.text, byte);
+        self.supplied = supplied;
     }
 
     fn boundary(&mut self) -> Result<bool, GraphemeError> {

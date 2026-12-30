@@ -20,6 +20,18 @@ use crate::{
     WorkingVersion,
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RefreshScroll {
+    KeepViewport,
+    RevealSelection,
+}
+
+/// 解析排队时一并替换滚动意图。旧回执只能消费自己携带的策略。
+pub(super) struct ReaderRefresh {
+    job: ParseRefreshJob,
+    committed_head: Option<SrcOffset>,
+}
+
 pub(super) const MAX_READER_ROWS: usize = 1_000_000;
 
 /// 只接收冻结候选及预算，不跨线程持有窗口、列表、恢复请求或可写文档。
@@ -405,21 +417,27 @@ impl NativeDocumentWindow {
     }
 
     pub(super) fn refresh_after_edit(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.refresh_document(window, cx, None);
+        self.refresh_document(window, cx, None, RefreshScroll::RevealSelection);
     }
 
     pub(super) fn refresh_after_source_resume(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.refresh_document(window, cx, source_resume_delay());
+        self.refresh_document(
+            window,
+            cx,
+            source_resume_delay(),
+            RefreshScroll::RevealSelection,
+        );
     }
 
-    fn refresh_document(
+    pub(super) fn refresh_document(
         &mut self,
         window: &Window,
         cx: &mut Context<Self>,
         delay: Option<Duration>,
+        scroll: RefreshScroll,
     ) {
         self.invalidate_statistics();
-        match self.state.queue_refresh() {
+        match self.state.queue_refresh(scroll) {
             Ok(Some(job)) => self.start_refresh(job, window, cx, delay),
             Ok(None) => {}
             Err(_) => self.publish_feedback("document.refresh_failed", cx),
@@ -431,12 +449,17 @@ impl NativeDocumentWindow {
         reader: ReaderSurface,
         generation: u64,
         previous: std::sync::Arc<Parsed>,
+        committed_head: Option<&SrcOffset>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(document) = self.state.session().and_then(|session| session.document())
-            && let Err(error) =
-                reader.scroll_to_source(document, document.core().current_selection().head())
+            && let Err(error) = reader.position_after_refresh(
+                document,
+                self.reader.as_ref(),
+                &previous,
+                committed_head,
+            )
         {
             self.publish_feedback(layout_error_key(error), cx);
         }
@@ -462,7 +485,10 @@ impl NativeDocumentWindow {
 
     fn start_refresh(
         &mut self,
-        job: ParseRefreshJob,
+        ReaderRefresh {
+            job,
+            committed_head,
+        }: ReaderRefresh,
         window: &Window,
         cx: &mut Context<Self>,
         delay: Option<Duration>,
@@ -517,7 +543,14 @@ impl NativeDocumentWindow {
                             this.focus.focus(window, cx);
                         }
                     }
-                    this.install_refreshed_reader(reader, generation, previous, window, cx);
+                    this.install_refreshed_reader(
+                        reader,
+                        generation,
+                        previous,
+                        committed_head.as_ref(),
+                        window,
+                        cx,
+                    );
                 }
                 if let Some(job) = next {
                     this.start_refresh(job, window, cx, None);
@@ -658,16 +691,24 @@ impl NativeOpenCoordinator {
         })
     }
 
-    fn queue_refresh(&mut self) -> Result<Option<ParseRefreshJob>, DocError> {
-        let job = self
-            .session_mut()
-            .ok_or(DocError::ClosedTarget)?
-            .begin_parse_refresh()?;
-        self.queued_refresh = Some(job);
+    fn queue_refresh(&mut self, scroll: RefreshScroll) -> Result<Option<ReaderRefresh>, DocError> {
+        let session = self.session_mut().ok_or(DocError::ClosedTarget)?;
+        let committed_head = match scroll {
+            RefreshScroll::KeepViewport => {
+                let doc = session.document_mut().ok_or(DocError::ClosedTarget)?;
+                Some(doc.current_snapshot()?.selection().head().clone())
+            }
+            RefreshScroll::RevealSelection => None,
+        };
+        let job = session.begin_parse_refresh()?;
+        self.queued_refresh = Some(ReaderRefresh {
+            job,
+            committed_head,
+        });
         Ok(self.take_next_refresh())
     }
 
-    fn take_next_refresh(&mut self) -> Option<ParseRefreshJob> {
+    fn take_next_refresh(&mut self) -> Option<ReaderRefresh> {
         if self.refreshing || self.closed {
             return None;
         }
@@ -680,7 +721,7 @@ impl NativeOpenCoordinator {
         &mut self,
         completion: ParseRefreshCompletion,
         prepare: impl FnOnce(&ReadonlyDocument, &Parsed) -> Result<T, LayoutError>,
-    ) -> (Option<ParseRefreshJob>, Option<T>) {
+    ) -> (Option<ReaderRefresh>, Option<T>) {
         self.refreshing = false;
         let outcome = self
             .session_mut()
@@ -1250,7 +1291,10 @@ mod tests {
         ));
         assert!(!document.core().has_open_block());
         let restore = VisualInputRestore::new(document);
-        let job = state.queue_refresh()?.ok_or("missing parse job")?;
+        let job = state
+            .queue_refresh(RefreshScroll::RevealSelection)?
+            .ok_or("missing parse job")?
+            .job;
         let (_, applied) = state.refresh_finished(job.run(), |_, _| Ok(()));
         assert_eq!(applied, Some(()));
         let document = state
@@ -1304,7 +1348,10 @@ mod tests {
                 assert_eq!(core.buffer_text()?, baseline);
                 assert_eq!(core.history_node_count(), 1);
                 let restore = VisualInputRestore::new(document);
-                let job = state.queue_refresh()?.ok_or("missing parse job")?;
+                let job = state
+                    .queue_refresh(RefreshScroll::RevealSelection)?
+                    .ok_or("missing parse job")?
+                    .job;
                 let (_, reader) = state.refresh_finished(job.run(), |document, parsed| {
                     let mut index = ReaderIndex::from_parsed(parsed, 100, document.text_budget())?;
                     restore.prepare_reader(document, parsed, &mut index)?;
@@ -2011,7 +2058,10 @@ mod tests {
             "[toc]\r\n\r\n# 标题\r\n\r\n![图](local.png)\r\n\r\n正文".as_bytes(),
             true,
         )?;
-        let job = state.queue_refresh()?.ok_or("缺少任务")?;
+        let job = state
+            .queue_refresh(RefreshScroll::RevealSelection)?
+            .ok_or("缺少任务")?
+            .job;
         let (completion, prepared) = std::thread::spawn(move || job.run_preparing(prepare_index))
             .join()
             .map_err(|_| "后台构造失败")?;
@@ -2036,7 +2086,10 @@ mod tests {
             Ok(())
         });
         assert!(applied.is_some());
-        let job = state.queue_refresh()?.ok_or("缺少任务")?;
+        let job = state
+            .queue_refresh(RefreshScroll::RevealSelection)?
+            .ok_or("缺少任务")?
+            .job;
         let old = state
             .session()
             .and_then(|s| s.document())
@@ -2067,8 +2120,15 @@ mod tests {
     #[test]
     fn cancelled_refresh_never_prepares_or_publishes_index() -> Result<(), Box<dyn Error>> {
         let mut state = open(b"before", true)?;
-        let cancelled = state.queue_refresh()?.ok_or("缺少任务")?;
-        assert!(state.queue_refresh()?.is_none());
+        let cancelled = state
+            .queue_refresh(RefreshScroll::RevealSelection)?
+            .ok_or("缺少任务")?
+            .job;
+        assert!(
+            state
+                .queue_refresh(RefreshScroll::RevealSelection)?
+                .is_none()
+        );
         let mut calls = 0;
         let (completion, index) = cancelled.run_preparing(|_, _| {
             calls += 1;
@@ -2080,7 +2140,7 @@ mod tests {
             Ok(())
         });
         assert_eq!(calls, 0);
-        let active = next.ok_or("缺少后续任务")?;
+        let active = next.ok_or("缺少后续任务")?.job;
         let (completion, index) = active.run_preparing(|parsed, budget| {
             let index = prepare_index(parsed, budget);
             assert!(state.close_document());
@@ -2108,22 +2168,34 @@ mod tests {
             .snapshot()
             .id()
             .clone();
-        let loading = state.queue_refresh()?.ok_or("missing first refresh")?;
+        let loading = state
+            .queue_refresh(RefreshScroll::RevealSelection)?
+            .ok_or("missing first refresh")?
+            .job;
         state.edit(
             EditAction::Paste,
             |_| Ok(ClipboardPaste::Text(String::from("甲"))),
             1,
         )?;
-        assert!(state.queue_refresh()?.is_none());
+        assert!(
+            state
+                .queue_refresh(RefreshScroll::RevealSelection)?
+                .is_none()
+        );
         state.edit(
             EditAction::Paste,
             |_| Ok(ClipboardPaste::Text(String::from("🙂"))),
             2,
         )?;
-        assert!(state.queue_refresh()?.is_none());
+        assert!(state.queue_refresh(RefreshScroll::KeepViewport)?.is_none());
         let (next, applied) = state.refresh_finished(loading.run(), |_, _| Ok(()));
         assert_eq!(applied, None);
         let latest = next.ok_or("missing latest refresh")?;
+        assert_eq!(
+            latest.committed_head.as_ref().map(SrcOffset::snapshot_id),
+            Some(latest.job.identity().snapshot_id())
+        );
+        let latest = latest.job;
         let (_, applied) =
             state.refresh_finished(latest.run(), |_, _| Err::<(), _>(LayoutError::Budget));
         assert_eq!(applied, None);
@@ -2134,7 +2206,10 @@ mod tests {
         assert_eq!(doc.parsed().snapshot().id(), &original);
         assert!(!doc.is_parse_current());
         assert_eq!(doc.core().buffer_text()?, "甲🙂base");
-        let retry = state.queue_refresh()?.ok_or("missing retry")?;
+        let retry = state
+            .queue_refresh(RefreshScroll::RevealSelection)?
+            .ok_or("missing retry")?
+            .job;
         let (_, applied) = state.refresh_finished(retry.run(), |_, _| Ok(()));
         assert_eq!(applied, Some(()));
         let doc = state
@@ -2150,8 +2225,16 @@ mod tests {
     fn closed_document_discards_queued_and_late_refresh_without_preparation()
     -> Result<(), Box<dyn Error>> {
         let mut state = open(b"base", true)?;
-        let completion = state.queue_refresh()?.ok_or("missing first refresh")?.run();
-        assert!(state.queue_refresh()?.is_none());
+        let completion = state
+            .queue_refresh(RefreshScroll::RevealSelection)?
+            .ok_or("missing first refresh")?
+            .job
+            .run();
+        assert!(
+            state
+                .queue_refresh(RefreshScroll::RevealSelection)?
+                .is_none()
+        );
         assert!(state.close_document());
         let mut prepared = false;
         let (next, applied) = state.refresh_finished(completion, |_, _| {

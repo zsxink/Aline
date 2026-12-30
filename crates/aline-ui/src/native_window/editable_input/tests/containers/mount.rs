@@ -9,7 +9,6 @@ fn click_reading_body(
     candidate: Result<usize, usize>,
 ) -> TestResult {
     use crate::native_window::{
-        open_reading_body,
         readonly_hit::HitTarget,
         readonly_layout::{LayoutCache, LayoutEnvironment, LayoutKey},
     };
@@ -24,9 +23,7 @@ fn click_reading_body(
     let projection = index.projection(document.parsed(), EditorMode::Visual, row, 4096)?;
     let target = HitTarget::new(document, token, projection)?;
     target.navigate_candidate(document, cache.token(), candidate)?;
-    let mut focused = false;
-    assert!(open_reading_body(document, || focused = true).is_some());
-    assert!(focused);
+    assert!(document.core().has_open_block());
     Ok(())
 }
 
@@ -319,16 +316,18 @@ fn multi_line_quote_click_on_another_row_keeps_the_block_and_selects_that_row() 
 }
 
 #[test]
-fn opened_input_line_end_is_limited_to_visual_containers() -> TestResult {
+fn opened_input_line_end_accepts_paragraphs_and_rejects_invalid_offsets() -> TestResult {
     let mut state = session("普通段落", HistoryBudget::new(8, 4096), EditorMode::Visual)?;
     let document = state.document_mut().ok_or("没有文档")?;
     let paragraph = view(document)?;
-    let before = input_state(document)?;
     assert_eq!(
         paragraph.dispatch_click(document, Err("普通段落".len())),
-        None
+        Some(InputClick::Selected)
     );
-    assert_eq!(input_state(document)?, before);
+    assert_eq!(
+        document.core().current_selection(),
+        SelectionSpec::new(12, 12)
+    );
 
     let mut state = session(
         "> 甲\n> 乙",

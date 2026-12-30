@@ -60,8 +60,8 @@ use body_image_cache::spawn_decode;
 use edit_actions::{EditAction, edit_error_key};
 use find_panel::FindPanel;
 use geometry::{content_metrics, preview_viewport};
-use readonly_content::{NavigationIntent, navigation_intent};
-use readonly_hit::{HitError, HitTarget, PreparedLayout};
+use readonly_content::NavigationIntent;
+use readonly_hit::{CaretHit, HitError, HitTarget, PreparedLayout};
 use readonly_layout::LayoutError;
 use readonly_reader::{ContentCopy, ReaderSurface, SourceNavigationTarget};
 use recovery_panel::{
@@ -121,9 +121,9 @@ use crate::image_tabs::ImageTabs;
 use crate::window_tabs::{TabEntry, TabKind, WindowTabs};
 use crate::{
     DocLimits, DocumentId, EditorMode, ModeSwitchOutcome, OpenDisposition, OpenError,
-    OpenRequestId, ParseRefreshJob, PluginGate, PublicationKind, PublicationOutcome,
-    ReadonlyDocument, ReadonlyOpenCompletion, ReadonlyOpenJob, ReadonlyOpenLimits, ReadonlySession,
-    TabCondition, WaitHandle, WorkspacePreferences, WorkspaceStartup,
+    OpenRequestId, PluginGate, PublicationKind, PublicationOutcome, ReadonlyDocument,
+    ReadonlyOpenCompletion, ReadonlyOpenJob, ReadonlyOpenLimits, ReadonlySession, TabCondition,
+    WaitHandle, WorkspacePreferences, WorkspaceStartup,
 };
 
 gpui::actions!(
@@ -474,7 +474,7 @@ pub(super) struct NativeOpenCoordinator {
     reading: bool,
     queued: Option<ReadonlyOpenJob>,
     refreshing: bool,
-    queued_refresh: Option<ParseRefreshJob>,
+    queued_refresh: Option<edit_actions::ReaderRefresh>,
     save_host: SaveHost,
     external_checking: bool,
     /// 冲突后待补检查的身份；窗口按它发起静默检查，不落到别的文档。
@@ -3234,27 +3234,6 @@ fn parse_fallback_message(kind: DiagnosticKind) -> &'static str {
     }
 }
 
-/// 只有当前命中实际打开了可编辑正文，才把焦点从阅读控件交给编辑器。
-/// 脚注行本身必须保留 Tab 焦点，不能用整行是否可聚焦代替这次开块结果。
-fn open_reading_body(
-    document: &mut ReadonlyDocument,
-    focus_editor: impl FnOnce(),
-) -> Option<crate::InputIdentity> {
-    let selection = document.core().current_selection();
-    let snapshot = document.parsed().snapshot();
-    let selection = aline_buffer::SrcSelection::new(
-        snapshot.src_offset(selection.anchor()).ok()?,
-        snapshot.src_offset(selection.head()).ok()?,
-    )
-    .ok()?;
-    let identity = document.input_identity().ok()?;
-    if !document.open_visual_at(&identity, &selection).ok()? {
-        return None;
-    }
-    focus_editor();
-    Some(identity)
-}
-
 /// 布局失败反馈：预算类提示预算，其余归为内部错误，避免把所有失败都写成预算。
 fn layout_error_key(error: LayoutError) -> &'static str {
     match error {
@@ -4123,6 +4102,8 @@ struct NativeDocumentWindow {
     image_task: Option<Task<()>>,
     /// 图片另存为任务；与复制分开，避免互相清除。
     image_save_task: Option<Task<()>>,
+    editor_focus: editable_input::EditorFocus,
+    wrap_preference: Option<readonly_hit::WrapPreference>,
     input_frame: Option<editable_input::InputFrame>,
     composing_input_frame: Option<editable_input::InputFrame>,
     input_task: Option<Task<()>>,
@@ -4318,6 +4299,8 @@ impl NativeDocumentWindow {
             toolbar_menu: None,
             image_task: None,
             image_save_task: None,
+            editor_focus: editable_input::EditorFocus::default(),
+            wrap_preference: None,
             input_frame: None,
             composing_input_frame: None,
             input_task: None,
@@ -4434,6 +4417,7 @@ impl NativeDocumentWindow {
         // `observe_window_activation` 的激活只标记 active、不立即回调；注册安全，
         // 且不做初始检查（Ruling W4-30）。
         let activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.editor_activation(window, cx);
             if window.is_window_active() {
                 // 另一窗口可能安装了不同的命令或启用状态，即使本窗本身没有编辑。
                 #[cfg(target_os = "macos")]
@@ -6708,7 +6692,6 @@ impl NativeDocumentWindow {
             cx.notify();
             return;
         };
-        let active = owner == self.state.owner();
         let work = cx.background_executor().spawn(async move { job.run() });
         self.external_task = Some(cx.spawn_in(window, async move |weak, cx| {
             let completion = work.await;
@@ -6722,7 +6705,20 @@ impl NativeDocumentWindow {
                 if let Some(key) = outcome.feedback {
                     this.publish_feedback(key, cx);
                 }
-                if active && outcome.refresh {
+                if owner == this.state.owner() && outcome.refresh {
+                    // 重载已关闭旧块。重新解析之前撤销旧投影的回调资格。
+                    this.input_frame = None;
+                    this.composing_input_frame = None;
+                    this.source_input_site = None;
+                    this.wrap_preference = None;
+                    this.visual_input_restore = this
+                        .state
+                        .session()
+                        .and_then(|s| s.document())
+                        .filter(|d| {
+                            d.core().mode() == EditorMode::Visual && this.focus.is_focused(window)
+                        })
+                        .map(edit_actions::VisualInputRestore::new);
                     this.refresh_after_edit(window, cx);
                 }
                 if outcome.start_save
@@ -7552,6 +7548,7 @@ impl NativeDocumentWindow {
     ) -> gpui::AnyElement {
         // 先取内容插件状态：随后文档的可变借用会覆盖 `self.state`，不能再整借 `self`。
         let plugins = self.reader_plugin_state();
+        let body_access = self.body_access(window);
         let code = cx.entity().downgrade();
         let code_controls = code_controls::CodeControls {
             dispatch: Rc::new(move |intent, window, cx| {
@@ -7617,6 +7614,16 @@ impl NativeDocumentWindow {
                 self.focus.clone(),
                 cx,
             );
+            if let Some(preference) = &mut self.wrap_preference
+                && !preference.apply(
+                    &geometry.prepared,
+                    &geometry.projection,
+                    reader.layout_token(),
+                    document.core().current_selection().head(),
+                )
+            {
+                self.wrap_preference = None;
+            }
             self.source_input_site = frame.source_site();
             self.input_frame = Some(frame);
             return reader.wrap_input_row(document, row, input, geometry, context, None);
@@ -7649,6 +7656,16 @@ impl NativeDocumentWindow {
                 )
             }
         {
+            if let Some(preference) = &mut self.wrap_preference
+                && !preference.apply(
+                    &geometry.prepared,
+                    &geometry.projection,
+                    reader.layout_token(),
+                    document.core().current_selection().head(),
+                )
+            {
+                self.wrap_preference = None;
+            }
             self.source_input_site = frame.source_site();
             self.input_frame = Some(frame);
             if let Some((row, column)) = site.cell() {
@@ -7766,6 +7783,7 @@ impl NativeDocumentWindow {
             let insert = cx.entity().downgrade();
             reader.render_row(
                 document,
+                body_access,
                 row,
                 failure,
                 &self.copy.content,
@@ -7868,7 +7886,7 @@ impl NativeDocumentWindow {
     fn accept_reading_hit(
         &mut self,
         target: &HitTarget,
-        candidate: Result<Result<usize, usize>, HitError>,
+        hit: Result<CaretHit, HitError>,
         prepared: &PreparedLayout,
         platform_modifier: bool,
         window: &mut Window,
@@ -7901,27 +7919,29 @@ impl NativeDocumentWindow {
         self.table_menu = None;
         self.code_language_menu = None;
         self.code_copy_receipt = None;
+        let candidate = hit.map(|hit| hit.candidate);
+        let glyph = hit.map(|hit| hit.glyph);
         if target.is_draft_hit() {
             window.prevent_default();
             if !platform_modifier
-                && let Ok(candidate) = candidate
+                && let Ok(hit) = hit
                 && let Ok(job) = target.prepare_retarget(
                     document,
                     reader.layout_token(),
-                    candidate,
+                    hit.candidate,
                     u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 )
             {
-                self.start_visual_retarget(job, window, cx);
+                self.start_visual_retarget(job.with_downstream(hit.downstream), window, cx);
             }
             return;
         }
         // IMAGE-03/06：平台修饰键（Cmd/Ctrl）+ 点击才处理链接；普通点击仍按
         // 原路径进入块编辑或只读定位，不因为落在链接文字上而改行为。
         if platform_modifier {
-            let index = match &candidate {
-                Ok(Ok(index) | Err(index)) => Some(*index),
-                Err(_) => None,
+            let index = match &glyph {
+                Ok(Ok(index)) => Some(*index),
+                Ok(Err(_)) | Err(_) => None,
             };
             let destination = index
                 .filter(|_| target.validate(document, reader.layout_token()).is_ok())
@@ -7951,7 +7971,7 @@ impl NativeDocumentWindow {
         }
         if document.is_editable()
             && document.core().mode() == EditorMode::Visual
-            && let Ok(Ok(index)) = candidate
+            && let Ok(Ok(index)) = glyph
             && target.validate(document, reader.layout_token()).is_ok()
             && let Ok((_, hit)) = target.resolve(Ok(index), aline_buffer::Affinity::Before)
             && hit.precision() == aline_markdown::MappingPrecision::Synthetic
@@ -7969,21 +7989,50 @@ impl NativeDocumentWindow {
             );
             return;
         }
-        let expected_edge = candidate
-            .as_ref()
+        let navigation = glyph
             .ok()
-            .is_some_and(|candidate| candidate.is_err());
-        let outcome = candidate.and_then(|candidate| {
-            target.navigate_candidate(document, reader.layout_token(), candidate)
-        });
+            .and_then(|raw| target.glyph_navigation(document, raw));
+        if navigation.is_none()
+            && document.is_editable()
+            && document.core().mode() == EditorMode::Visual
+        {
+            // 冒泡阶段 GPUI 会自动聚焦整行链接，拒绝的正文落点也不能抢焦点。
+            window.prevent_default();
+        }
+        let outcome = if navigation.is_some() {
+            glyph.and_then(|raw| {
+                target.navigate(
+                    document,
+                    reader.layout_token(),
+                    raw,
+                    aline_buffer::Affinity::Before,
+                )
+            })
+        } else {
+            candidate.and_then(|candidate| {
+                target.navigate_candidate(document, reader.layout_token(), candidate)
+            })
+        };
         let mut table_site = None;
+        if outcome.is_ok() && navigation.is_none() {
+            self.wrap_preference = hit.ok().and_then(|hit| {
+                let current = document.current_snapshot().ok()?;
+                readonly_hit::WrapPreference::new(
+                    hit,
+                    current.selection().head().clone(),
+                    reader.layout_token(),
+                )
+            });
+        }
         if let Ok(hit) = &outcome {
             if let Some(evidence) = &self.evidence {
                 evidence.borrow_mut().event("hit");
             }
-            debug_assert_eq!(hit.is_edge_candidate(), expected_edge);
-            let start = hit.source_range().byte_range().start;
-            match navigation_intent(document.parsed(), start) {
+            debug_assert_eq!(
+                hit.is_edge_candidate(),
+                matches!(candidate, Ok(Err(_))) && navigation.is_none()
+            );
+            match navigation {
                 Some(NavigationIntent::Jump { target }) => {
                     if reader.scroll_to_source(document, target.start).is_ok()
                         && let Some(evidence) = &self.evidence
@@ -7992,13 +8041,9 @@ impl NativeDocumentWindow {
                     }
                 }
                 _ if document.is_editable() => {
-                    if document.core().mode() == EditorMode::Visual {
-                        // GPUI 在冒泡阶段自动聚焦整行链接，拒绝的落点也不能抢焦点。
-                        window.prevent_default();
-                    }
-                    if let Some(identity) =
-                        open_reading_body(document, || self.focus.focus(window, cx))
-                        && let Some(cell) = target.table_cell()
+                    self.focus.focus(window, cx);
+                    if let Some(cell) = target.table_cell()
+                        && let Ok(identity) = document.input_identity()
                         && let Ok(snapshot) = document.current_snapshot()
                     {
                         table_site = editable_input::SourceInputSite::for_table(

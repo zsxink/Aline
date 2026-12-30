@@ -27,11 +27,19 @@ pub(super) struct RetargetDestination {
     extent: SrcRange,
     kind: BlockKind,
     caret: SrcRange,
+    pub(super) downstream: bool,
 }
 
 pub(in crate::native_window) struct RetargetRequest {
     work: RetargetJob,
     destination: RetargetDestination,
+}
+
+impl RetargetRequest {
+    pub(in crate::native_window) fn with_downstream(mut self, downstream: bool) -> Self {
+        self.destination.downstream = downstream;
+        self
+    }
 }
 
 pub(super) struct PendingRetarget {
@@ -154,6 +162,7 @@ impl HitTarget {
                 extent,
                 kind,
                 caret,
+                downstream: false,
             },
         })
     }
@@ -236,17 +245,19 @@ impl NativeDocumentWindow {
     pub(in crate::native_window) fn start_visual_retarget(
         &mut self,
         request: RetargetRequest,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let job = match self.input_scheduler.submit_retarget(request) {
-            Ok(Some(job)) => job,
-            Ok(None) => return,
+            Ok(job) => job,
             Err(key) => {
                 self.publish_feedback(key, cx);
                 return;
             }
         };
+        // 点击时取得正文焦点。异步回执不得夺回已交给查找框、菜单等控件的焦点。
+        self.focus.focus(window, cx);
+        let Some(job) = job else { return };
         self.dispatch_native_input(
             window,
             cx,
@@ -276,16 +287,22 @@ impl NativeDocumentWindow {
         let owner = document.core().document_id().clone();
         let previous = document.retained_parse();
         let layout = self.reader.as_ref().and_then(ReaderSurface::layout_token);
+        let downstream = destination.downstream;
         let publication = result.and_then(|prepared| {
             let generation = self
                 .next_reader_generation
                 .checked_add(1)
                 .ok_or(DocError::StaleResult)?;
+            // 落点已属于另一块，视口换算必须用提交草稿时的位置。
+            let committed_head = prepared
+                .parsed
+                .snapshot()
+                .src_offset(destination.origin.selection.head())?;
             let (index, frame) = prepared.publish(session, layout, destination)?;
-            Ok((generation, index, frame))
+            Ok((generation, index, frame, committed_head))
         });
         match publication {
-            Ok((generation, index, frame)) => {
+            Ok((generation, index, frame, committed_head)) => {
                 let reader = ReaderSurface::from_index(
                     index,
                     owner,
@@ -297,10 +314,24 @@ impl NativeDocumentWindow {
                 self.input_frame = Some(frame);
                 self.source_input_site = None;
                 self.visual_input_restore = None;
-                self.focus.focus(window, cx);
+                self.wrap_preference = downstream.then_some(()).and_then(|()| {
+                    let current = session.document_mut()?.current_snapshot().ok()?;
+                    Some(
+                        crate::native_window::readonly_hit::WrapPreference::after_retarget(
+                            current.selection().head().clone(),
+                        ),
+                    )
+                });
                 self.refresh_find(cx);
                 self.invalidate_statistics();
-                self.install_refreshed_reader(reader, generation, previous, window, cx);
+                self.install_refreshed_reader(
+                    reader,
+                    generation,
+                    previous,
+                    Some(&committed_head),
+                    window,
+                    cx,
+                );
                 self.note_document_activity(window, cx);
                 if let Some(evidence) = &self.evidence {
                     evidence.borrow_mut().event("hit");

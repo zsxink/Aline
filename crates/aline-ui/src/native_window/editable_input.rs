@@ -43,8 +43,8 @@ use aline_buffer::{BufferError, SelectionSpec, SrcOffset, SrcRange, SrcSelection
 use aline_markdown::{MappingBudget, Projection, ProjectionId};
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, InputHandler, MouseButton,
-    Pixels, Point, StyledText, UTF16Selection, WeakEntity, Window, canvas, div, fill, point,
-    prelude::*, px, rgb, size,
+    Pixels, Point, StyledText, UTF16Selection, WeakEntity, Window, canvas, div, point, prelude::*,
+    px, rgb, size,
 };
 
 use crate::document::native_input_coordinates::{BoundInputCoordinates, NativeInputCoordinates};
@@ -54,12 +54,15 @@ use crate::{
     ReadonlyDocument,
 };
 
+use super::edit_actions::RefreshScroll;
 #[cfg(test)]
 use super::edit_error_key;
 use super::readonly_layout::ReaderIndex;
 use super::theme_style::{NativeTheme, TextAppearance};
 use super::{NativeDocumentWindow, PreparedLayout, SaveIntent, tokens};
 
+mod activation;
+pub(super) use activation::{BodyAccess, EditorFocus};
 mod click;
 mod heading;
 mod retarget;
@@ -773,8 +776,8 @@ impl InputView {
             return InputStep::Inactive;
         }
         match intent {
-            // Escape 由窗口关闭路径处理，不经过视图投影。
-            InputIntent::Escape => InputStep::Rejected(DocError::NoOpenBlock),
+            // 封口和关块仅依赖文档，不经过视图投影。
+            InputIntent::Escape | InputIntent::Seal => InputStep::Rejected(DocError::NoOpenBlock),
             InputIntent::LineBreak => {
                 if self.site.cell.is_some() {
                     return InputStep::Rejected(DocError::OutsideOpenBlock);
@@ -1057,6 +1060,7 @@ fn composition_end(
 /// 自持输入意图：跨越在途 job 排队时不得借用平台回调文本。
 #[derive(Clone)]
 enum InputIntent {
+    Seal,
     LineBreak,
     Delete { forward: bool, count: usize },
     Move { forward: bool, extend: bool },
@@ -1081,6 +1085,7 @@ impl InputIntent {
             | Self::Delete { .. }
             | Self::Move { .. }
             | Self::Paste(_)
+            | Self::Seal
             | Self::Escape => false,
         }
     }
@@ -1318,6 +1323,10 @@ impl InputIntent {
             }
             // Escape 由窗口关闭路径处理，不经过视图投影。
             Self::Escape => Err(DocError::NoOpenBlock),
+            Self::Seal => document
+                .edit_core()?
+                .commit_open_block(now_millis)
+                .map(|_| ()),
         }
     }
 }
@@ -1894,6 +1903,7 @@ struct DocumentInput {
     focus: FocusHandle,
     view: InputFrame,
     geometry: Option<InputGeometry>,
+    settlement_only: bool,
 }
 
 /// 组合活动时保留离屏输入帧；否则释放，避免组合预览与输入绑定滞留。
@@ -1923,6 +1933,10 @@ impl DocumentInput {
         let view = active.as_ref()?;
         self.host
             .update(cx, |host, _| {
+                let access = host.frame_access(&self.view, window);
+                if !access.registers() || (self.settlement_only && access != BodyAccess::Settling) {
+                    return None;
+                }
                 let document = host
                     .state
                     .session_mut()
@@ -1938,7 +1952,20 @@ impl DocumentInput {
     fn apply(&mut self, intent: InputIntent, window: &Window, cx: &mut App) {
         if self.focus.is_focused(window) {
             let _ = self.host.update(cx, |host, cx| {
-                host.apply_native_input(&self.view, intent, window, cx);
+                let access = host.frame_access(&self.view, window);
+                let heading = !self.settlement_only
+                    && host.body_access(window) == BodyAccess::Live
+                    && host
+                        .input_frame
+                        .as_ref()
+                        .is_some_and(|next| next.continues_heading(&self.view))
+                    && !intent.carries_platform_coordinates(false);
+                if (access.allows(&intent)
+                    && (!self.settlement_only || access == BodyAccess::Settling))
+                    || heading
+                {
+                    host.apply_native_input(&self.view, intent, window, cx);
+                }
             });
         }
     }
@@ -1961,7 +1988,7 @@ impl NativeDocumentWindow {
             || modifiers.platform
             || modifiers.control
             || modifiers.function
-            || !self.focus.is_focused(window)
+            || self.body_access(window) != BodyAccess::Live
         {
             return;
         }
@@ -2113,7 +2140,14 @@ impl NativeDocumentWindow {
                 changed,
                 composition,
             } => {
-                self.settle_after_input(Some(frame), changed, composition, window, cx);
+                self.settle_after_input(
+                    Some(frame),
+                    changed,
+                    composition,
+                    RefreshScroll::RevealSelection,
+                    window,
+                    cx,
+                );
                 if self.input_scheduler.has_pending()
                     && let Some(document) =
                         self.state.session().and_then(|session| session.document())
@@ -2127,7 +2161,14 @@ impl NativeDocumentWindow {
                 changed,
                 composition,
             } => {
-                self.settle_after_input(Some(frame), changed, composition, window, cx);
+                self.settle_after_input(
+                    Some(frame),
+                    changed,
+                    composition,
+                    RefreshScroll::RevealSelection,
+                    window,
+                    cx,
+                );
                 self.publish_feedback("document.input_applied_after_failure", cx);
                 cx.notify();
                 InputExecution::Applied
@@ -2251,14 +2292,28 @@ impl NativeDocumentWindow {
         let Some(frame) = self.input_frame.clone() else {
             return false;
         };
-        self.settle_after_input(Some(&frame), true, None, window, cx);
+        self.settle_after_input(
+            Some(&frame),
+            true,
+            None,
+            RefreshScroll::KeepViewport,
+            window,
+            cx,
+        );
         self.frame_accepts(&frame) && self.source_input_site.is_some()
     }
 
     /// 已观测到准备和采纳边界后，执行与普通输入相同的刷新、重绑和通知。
     pub(super) fn settle_probe_seal(&mut self, window: &Window, cx: &mut Context<Self>) {
         let frame = self.active_input_frame();
-        self.settle_after_input(frame.as_ref(), true, None, window, cx);
+        self.settle_after_input(
+            frame.as_ref(),
+            true,
+            None,
+            RefreshScroll::KeepViewport,
+            window,
+            cx,
+        );
     }
 
     /// 后台结果发布：独立输入就地结束，封口则重放触发意图并继续排水。
@@ -2315,6 +2370,12 @@ impl NativeDocumentWindow {
                 let composition =
                     composition_end(&active.input().intent, was_composing, is_composing);
                 let frame = self.active_input_frame();
+                let scroll =
+                    if active.is_seal() || matches!(active.input().intent, InputIntent::Seal) {
+                        RefreshScroll::KeepViewport
+                    } else {
+                        RefreshScroll::RevealSelection
+                    };
                 let mut dropped_trigger = false;
                 if active.is_seal() {
                     let mut input = active.into_input();
@@ -2329,7 +2390,7 @@ impl NativeDocumentWindow {
                         dropped_trigger = true;
                     }
                 }
-                self.settle_after_input(frame.as_ref(), changed, composition, window, cx);
+                self.settle_after_input(frame.as_ref(), changed, composition, scroll, window, cx);
                 self.drain_inputs(window, cx);
                 if dropped_trigger {
                     self.publish_feedback("document.input_dropped", cx);
@@ -2371,6 +2432,7 @@ impl NativeDocumentWindow {
         frame: Option<&InputFrame>,
         changed: bool,
         composition: Option<PublicationOutcome>,
+        scroll: RefreshScroll,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -2407,7 +2469,13 @@ impl NativeDocumentWindow {
                     .and_then(|session| session.document())
                     .is_some_and(ReadonlyDocument::is_parse_current)
                 {
-                    self.refresh_after_edit(window, cx);
+                    // 平台可在失活通知之前就确认组合，不能只看回执到达时的激活状态。
+                    let scroll = if composition.is_some() || !window.is_window_active() {
+                        RefreshScroll::KeepViewport
+                    } else {
+                        scroll
+                    };
+                    self.refresh_document(window, cx, None, scroll);
                 }
             }
             if let Some(frame) = frame {
@@ -2544,6 +2612,12 @@ impl NativeDocumentWindow {
             let Some(input) = self.input_scheduler.take_pending() else {
                 return;
             };
+            if matches!(input.intent, InputIntent::Seal) {
+                if self.execute_focus_seal(input, window, cx) {
+                    return;
+                }
+                continue;
+            }
             let Some(frame) = self.active_input_frame() else {
                 self.input_scheduler.clear();
                 self.publish_feedback("document.input_dropped", cx);
@@ -2596,7 +2670,12 @@ impl NativeDocumentWindow {
                 FailureAction::Retry(retry) => {
                     let escape = matches!(retry.input().intent, InputIntent::Escape);
                     let retried = retry.input().clone();
-                    let started = if escape {
+                    let started = if matches!(retried.intent, InputIntent::Seal) {
+                        if !self.execute_focus_seal(retried, window, cx) {
+                            self.drain_inputs(window, cx);
+                        }
+                        return;
+                    } else if escape {
                         matches!(
                             self.execute_escape(retried, window, cx),
                             InputExecution::Started
@@ -2761,6 +2840,8 @@ impl NativeDocumentWindow {
 
     /// 正文换页时清除未完成输入；仍在后台的原文档只能保留受检的派生站点。
     pub(super) fn clear_input_state(&mut self) {
+        self.wrap_preference = None;
+        self.editor_focus = EditorFocus::default();
         self.suspend_source_input();
         self.input_scheduler.clear();
         self.input_task = None;
@@ -2778,7 +2859,7 @@ impl NativeDocumentWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.focus.is_focused(window) {
+        if self.body_access(window) != BodyAccess::Live {
             return false;
         }
         let Some(document) = self
@@ -2835,7 +2916,17 @@ impl NativeDocumentWindow {
             canvas(
                 |_, _, _| (),
                 move |_, (), window, cx| {
-                    if focus.is_focused(window) {
+                    let access = host
+                        .read_with(cx, |host, _| {
+                            // 可见行负责候选窗几何，离屏兜底不能覆盖它的注册。
+                            if host.input_frame.is_some() {
+                                BodyAccess::Hidden
+                            } else {
+                                host.frame_access(&frame, window)
+                            }
+                        })
+                        .unwrap_or(BodyAccess::Hidden);
+                    if access.registers() {
                         window.handle_input(
                             &focus,
                             DocumentInput {
@@ -2843,6 +2934,7 @@ impl NativeDocumentWindow {
                                 focus: focus.clone(),
                                 view: frame,
                                 geometry: None,
+                                settlement_only: access == BodyAccess::Settling,
                             },
                             cx,
                         );
@@ -2998,7 +3090,8 @@ impl InputHandler for DocumentInput {
                 return None;
             }
             geometry.bounds.localize(&point)?;
-            let byte = geometry.layout.index_for_position(point).ok()?.ok()?;
+            let hit = geometry.layout.hit(bound.projection(), point, window)?;
+            let byte = hit.candidate.unwrap_or_else(|drawn| drawn);
             Some(
                 bound
                     .utf16_from_drawn(&bound.drawn_offset(byte).ok()?)
@@ -3024,8 +3117,11 @@ impl InputHandler for DocumentInput {
     }
 
     fn accepts_text_input(&mut self, window: &mut Window, cx: &mut App) -> bool {
-        self.with_current(window, cx, |_, _, _, _| Some(()))
-            .is_some()
+        window.is_window_active()
+            && !self.settlement_only
+            && self
+                .with_current(window, cx, |_, _, _, _| Some(()))
+                .is_some()
     }
 }
 
@@ -3199,6 +3295,7 @@ fn render_presentation(
     let projection = view.coordinates.projection_id().clone();
     let table_cell = view.site.cell.is_some();
     let frame = InputFrame::new(view);
+    let click_frame = frame.clone();
     let handler_frame = frame.clone();
     let menu_frame = frame.clone();
     let menu_host = host.clone();
@@ -3232,18 +3329,25 @@ fn render_presentation(
                 })
             })
             .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                let Some(candidate) =
-                    click::click_candidate(&click_layout, event.position, px(line_height))
-                else {
-                    return;
-                };
                 let applied = click_host.update(cx, |host, cx| {
+                    if !host.input_frame.as_ref()?.is_same(&click_frame) {
+                        return None;
+                    }
+                    let bound = click_view.bound(&click_view.identity)?;
+                    let hit = click_layout.hit(bound.projection(), event.position, window)?;
                     let document = host
                         .state
                         .session_mut()
                         .and_then(|session| session.document_mut())?;
-                    match click_view.dispatch_click(document, candidate)? {
-                        InputClick::Selected => {}
+                    match click_view.dispatch_hit(document, hit)? {
+                        InputClick::Selected => {
+                            let current = document.current_snapshot().ok()?;
+                            host.wrap_preference = super::readonly_hit::WrapPreference::new(
+                                hit,
+                                current.selection().head().clone(),
+                                host.reader.as_ref()?.layout_token(),
+                            );
+                        }
                         InputClick::Jump(target) => {
                             document.parsed().snapshot().validate_offset(&target).ok()?;
                             host.reader
@@ -3273,40 +3377,34 @@ fn render_presentation(
                 canvas(
                     |_, _, _| (),
                     move |bounds, (), window, cx| {
-                        if !focus.is_focused(window) {
+                        let access = host
+                            .read_with(cx, |host, _| host.frame_access(&handler_frame, window))
+                            .unwrap_or(BodyAccess::Hidden);
+                        if access == BodyAccess::Hidden {
                             return;
                         }
-                        for (range, color) in
-                            marked.into_iter().map(|range| (range, mark_color)).chain(
-                                (selected.start != selected.end)
-                                    .then_some((selected, selected_color)),
-                            )
-                        {
-                            let start = layout.position_for_index(range.start).ok().flatten();
-                            let end = layout.position_for_index(range.end).ok().flatten();
-                            if let (Some(start), Some(end)) = (start, end)
-                                && start.y == end.y
-                            {
-                                let width = (end.x - start.x).abs();
-                                window.paint_quad(fill(
-                                    Bounds::new(
-                                        point(
-                                            start.x.min(end.x),
-                                            start.y + px((line_height - 2.0).max(0.0)),
-                                        ),
-                                        size(width, px(2.0)),
-                                    ),
-                                    rgb(color),
-                                ));
-                            }
+                        let inactive = access != BodyAccess::Live;
+                        let collapsed = selected.is_empty();
+                        if let Some(range) = marked {
+                            layout.paint_range(range, mark_color, window);
                         }
-                        if let Ok(Some(caret)) = layout.position_for_index(caret) {
-                            window.paint_quad(fill(
-                                Bounds::new(caret, size(px(1.5), px(line_height))),
-                                rgb(caret_color),
-                            ));
+                        layout.paint_range(
+                            selected,
+                            if inactive {
+                                caret_color
+                            } else {
+                                selected_color
+                            },
+                            window,
+                        );
+                        if !inactive || collapsed {
+                            layout.paint_caret(caret, caret_color, inactive, window);
+                        }
+                        if !access.registers() {
+                            return;
                         }
                         let handler = DocumentInput {
+                            settlement_only: access == BodyAccess::Settling,
                             host,
                             focus: focus.clone(),
                             view: handler_frame,

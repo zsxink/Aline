@@ -173,7 +173,7 @@ fn table_cell_inside_quote_edits_only_the_clicked_cell() -> TestResult {
         let cell_view = InputView::new(document, site.clone()).ok_or("没有单元格输入投影")?;
         assert_eq!(
             cell_view.dispatch_click(document, Err(site.source.len())),
-            None
+            Some(InputClick::Selected)
         );
         assert_eq!(
             cell_view.dispatch_click(document, Ok(1)),
@@ -442,7 +442,10 @@ fn opened_input_click_routes_only_current_visual_task_markers() -> TestResult {
     let mut state = session(RAW, HistoryBudget::new(8, 4096), EditorMode::Source)?;
     let document = state.document_mut().ok_or("没有文档")?;
     let source = view(document)?;
-    assert_eq!(source.dispatch_click(document, Err(RAW.len())), None);
+    assert_eq!(
+        source.dispatch_click(document, Err(RAW.len())),
+        Some(InputClick::Selected)
+    );
     assert_eq!(
         source.dispatch_click(document, Ok(5)),
         Some(InputClick::Selected)

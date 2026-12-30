@@ -25,7 +25,7 @@
 
 ## Impact
 
-- 本组第 4 项。串行回归[容器正文编辑](../archive/2026-12-30-restore-visual-block-editing/proposal.md)、[标题回车续写](../continue-typing-after-heading-enter/proposal.md)及[光标命中与焦点](../stabilize-editor-caret-and-focus/proposal.md)。
+- 本组第 4 项。串行回归[容器正文编辑](../archive/2026-12-30-restore-visual-block-editing/proposal.md)、[标题回车续写](../archive/2026-12-30-continue-typing-after-heading-enter/proposal.md)及[光标命中与焦点](../archive/2026-12-30-stabilize-editor-caret-and-focus/proposal.md)。
 - **现行规范差异。** PRD §2～3、§5.3 EDIT-03、§5.7 IMAGE-06、§8，UI §6～7，引擎 §2/7/10.1/11.1 和技术架构 §13/15 仍有开块显示低对比原文、链接源码或折叠标记可选等约定。本提案按用户确认的范围拟调整普通内容与链接文字的默认行为。图片、公式保留专用入口，混排时仅作用于相应对象。需在实施前对照回写现行规范与决定记录。本次不修改主规格、发布范围或既有验收结论。
 - M6 本机收尾后的编辑体验变更，关联 EDIT-01～08、FIND-01、IMAGE-03/06、MD-01～05/08/10/11、AC-01～05/08～10。
 - `aline-markdown` 负责投影和来源，`aline-edit` 负责写入校验，`aline-ui` 负责 DocCore、布局与平台输入，复用 `aline-buffer` 和现有主题。涉及跨模块映射与输入契约，遵守 CODE_STANDARDS §2～6、工程治理规格、R-3～8/10～13、S-5/7/12/13，需独立审查。

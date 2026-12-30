@@ -122,7 +122,7 @@ impl NativeDocumentWindow {
         self.input_frame = Some(frame);
         self.visual_input_restore = None;
         self.invalidate_statistics();
-        self.install_refreshed_reader(surface, generation, previous, window, cx);
+        self.install_refreshed_reader(surface, generation, previous, None, window, cx);
         Ok((true, composing, false))
     }
 }

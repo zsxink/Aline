@@ -228,3 +228,33 @@ fn long_clusters_and_ri_context_refuse_within_supply_budget() -> Result<(), Box<
     budget_rejected(projection.previous_grapheme_boundary(&projection.drawn_offset(11992)?))?;
     Ok(())
 }
+
+#[test]
+fn hit_grapheme_expands_interior_glyphs_and_checks_projection() -> Result<(), Box<dyn Error>> {
+    let p = identity("e\u{301}👩‍💻中")?;
+    for (byte, span) in [
+        (0, 0..3),
+        (1, 0..3),
+        (3, 3..14),
+        (7, 3..14),
+        (10, 3..14),
+        (14, 14..17),
+    ] {
+        assert_eq!(p.hit_grapheme(&p.drawn_offset(byte)?)?.byte_range(), span);
+    }
+    assert!(p.hit_grapheme(&p.drawn_offset(17)?).is_err());
+    assert!(p.hit_grapheme(&identity("中")?.drawn_offset(0)?).is_err());
+    let entity = TextSnapshot::new("&fjlig;".to_owned(), TextBudget::new(64))?;
+    let parsed = parse(&entity, ParseConfig::m0(), ParseBudget::m0())?;
+    let p = parsed.projection();
+    assert_eq!(p.drawn_text(), "fj");
+    assert_eq!(p.hit_grapheme(&p.drawn_offset(1)?)?.byte_range(), 0..2);
+    let entity = TextSnapshot::new("&fjlig;\u{301}".to_owned(), TextBudget::new(64))?;
+    let parsed = parse(&entity, ParseConfig::m0(), ParseBudget::m0())?;
+    let p = parsed.projection();
+    assert_eq!(p.drawn_text(), "fj\u{301}");
+    for byte in [0, 1, 2] {
+        assert_eq!(p.hit_grapheme(&p.drawn_offset(byte)?)?.byte_range(), 0..4);
+    }
+    Ok(())
+}

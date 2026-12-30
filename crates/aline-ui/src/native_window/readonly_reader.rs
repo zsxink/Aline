@@ -26,13 +26,13 @@ use gpui::{
 
 use super::asset_preview::{AssetPreview, InlineMathId, PreviewKey};
 use super::code_highlight::{HighlightCache, HighlightRequest, HighlightResult, HighlightSpans};
-use super::editable_input::{ContainerInput, InputRowLayout, SourceInputSite};
+use super::editable_input::{BodyAccess, ContainerInput, InputRowLayout, SourceInputSite};
 use super::geometry::{ContentMetrics, SCROLLBAR_WIDTH, content_metrics};
 use super::readonly_content::{
     Block, ContentLabel, ContentRow, GrayKind, Leaf, LeafKind, ListMarker, TableCell, TableRow,
     footnote_definition_target, footnote_reference_target,
 };
-use super::readonly_hit::{HitError, HitTarget, PreparedLayout};
+use super::readonly_hit::{CaretHit, HitError, HitTarget, PreparedLayout};
 use super::readonly_layout::{
     LayoutCache, LayoutEnvironment, LayoutError, LayoutKey, LayoutToken, ReaderIndex, RestoreState,
     SourceAnchor,
@@ -552,13 +552,21 @@ pub(super) fn wrapping_text(
     layout: PreparedLayout,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 ) -> gpui::Stateful<gpui::Div> {
+    let observed = layout.clone();
     let text = div()
         .child(text)
         .on_children_prepainted(move |actual, _, _| {
             layout.mark_prepainted();
             bounds.set(actual.first().copied());
         });
-    let container = div().id(id).flex_1().min_w_0();
+    let container = div().id(id).flex_1().min_w_0().relative().child(
+        canvas(
+            move |bounds, window, _| observed.record_frame(bounds, window),
+            |_, _, _, _| (),
+        )
+        .absolute()
+        .inset_0(),
+    );
     if wrap {
         container.whitespace_normal().child(text)
     } else {
@@ -708,14 +716,8 @@ pub(super) struct TableCellInput {
 
 /// 行级命中回调；参数与 `ReaderSurface::render_row` 的调用方约定一致。
 /// 第四个参数是平台修饰键（Cmd/Ctrl）是否按下，只有链接打开使用它。
-type HitCallback = dyn Fn(
-    &HitTarget,
-    Result<Result<usize, usize>, HitError>,
-    &PreparedLayout,
-    bool,
-    &mut Window,
-    &mut App,
-);
+type HitCallback =
+    dyn Fn(&HitTarget, Result<CaretHit, HitError>, &PreparedLayout, bool, &mut Window, &mut App);
 
 /// 生成导航回调；参数是目标源码字节偏移。
 type NavigateCallback = dyn Fn(SourceNavigationTarget, &mut Window, &mut App);
@@ -1185,6 +1187,84 @@ impl ReaderSurface {
             source,
         })
     }
+    /// 只在新解析已采纳时读取旧列表，等待期间的滚动优先于发起时的位置。
+    pub(super) fn position_after_refresh(
+        &self,
+        document: &ReadonlyDocument,
+        old: Option<&Self>,
+        previous: &Parsed,
+        committed_head: Option<&SrcOffset>,
+    ) -> Result<(), LayoutError> {
+        if let Some(committed_head) = committed_head
+            && let Some(old) = old
+            && old.mode == self.mode
+            && self.mode == document.core().mode()
+            && old
+                .restores
+                .borrow()
+                .belongs_to(document.core().document_id())
+            && self
+                .restores
+                .borrow()
+                .belongs_to(document.core().document_id())
+            && let Some(top) = self.input_viewport(old, previous, document.parsed(), committed_head)
+        {
+            self.list.scroll_to(top);
+            return Ok(());
+        }
+        self.scroll_to_source(document, document.core().current_selection().head())
+    }
+
+    fn input_viewport(
+        &self,
+        old: &Self,
+        previous: &Parsed,
+        parsed: &Parsed,
+        committed_head: &SrcOffset,
+    ) -> Option<ListOffset> {
+        let top = old.list.logical_scroll_top();
+        let row = content_row(old.folded_rows.as_ref(), top.item_ix);
+        let before = old.index.source_range(previous, self.mode, row).ok()?;
+        let head = parsed.snapshot().validate_offset(committed_head).ok()?;
+        // 局部提交前方的行首仍在同一源码位置。主动滚过编辑区时，按未变后缀
+        // 在新索引复核行首，不能把旧行号或旧投影直接交给新阅读面。
+        let suffix = old.index.row_count(self.mode).checked_sub(row)?;
+        let after = self
+            .index
+            .row_count(self.mode)
+            .checked_sub(suffix)
+            .and_then(|row| {
+                let range = self.index.source_range(parsed, self.mode, row).ok()?;
+                let start = range.byte_range().start;
+                (start > head
+                    && parsed.snapshot().len_bytes().checked_sub(start)?
+                        == previous
+                            .snapshot()
+                            .len_bytes()
+                            .checked_sub(before.byte_range().start)?)
+                .then_some(start)
+            });
+        let start = after
+            .or_else(|| (before.byte_range().start <= head).then_some(before.byte_range().start))?;
+        let source = parsed.snapshot().src_offset(start).ok()?;
+        let anchor = SourceAnchor::new(
+            parsed,
+            source,
+            Affinity::After,
+            -f32::from(top.offset_in_item),
+        )
+        .ok()?;
+        let target = self.index.row_for_anchor(parsed, self.mode, &anchor).ok()?;
+        let mapped = self.index.source_range(parsed, self.mode, target).ok()?;
+        if mapped.byte_range().start != start {
+            return None;
+        }
+        Some(ListOffset {
+            item_ix: list_row(self.folded_rows.as_ref(), target),
+            offset_in_item: px(-anchor.viewport_delta()),
+        })
+    }
+
     /// 把包含目标源码偏移的行滚动到顶部；用于目录与脚注跳转。
     pub(super) fn scroll_to_source(
         &self,
@@ -1564,6 +1644,7 @@ impl ReaderSurface {
     pub(super) fn render_row(
         &self,
         document: &mut ReadonlyDocument,
+        access: BodyAccess,
         row: usize,
         failure: SharedString,
         copy: &ContentCopy,
@@ -1577,7 +1658,7 @@ impl ReaderSurface {
         ) + 'static,
         on_hit: impl Fn(
             &HitTarget,
-            Result<Result<usize, usize>, HitError>,
+            Result<CaretHit, HitError>,
             &PreparedLayout,
             bool,
             &mut Window,
@@ -1594,11 +1675,12 @@ impl ReaderSurface {
         self.rendered.set(self.rendered.get().saturating_add(1));
         if self.mode == EditorMode::Source {
             return self.render_source_row(
-                document, row, failure, copy, plugins, on_hit, on_context, on_code,
+                document, access, row, failure, copy, plugins, on_hit, on_context, on_code,
             );
         }
         self.render_visual_row(
             document,
+            access,
             row,
             failure,
             copy,
@@ -1620,13 +1702,14 @@ impl ReaderSurface {
     fn render_source_row(
         &self,
         document: &mut ReadonlyDocument,
+        access: BodyAccess,
         row: usize,
         failure: SharedString,
         copy: &ContentCopy,
         plugins: ReaderPluginState,
         on_hit: impl Fn(
             &HitTarget,
-            Result<Result<usize, usize>, HitError>,
+            Result<CaretHit, HitError>,
             &PreparedLayout,
             bool,
             &mut Window,
@@ -1659,7 +1742,9 @@ impl ReaderSurface {
         let mark_prepared = prepared.clone();
         let cache = self.heights.clone();
         let token = cache.borrow().token();
-        let caret = if document.is_parse_current() {
+        let caret = if document.is_parse_current()
+            && (!document.is_editable() || access != BodyAccess::Hidden)
+        {
             document
                 .parsed()
                 .snapshot()
@@ -1720,12 +1805,12 @@ impl ReaderSurface {
                 canvas(
                     move |_, _, _| (),
                     move |_, (), window, _| {
-                        if let Ok(Some(point)) = caret_prepared.position_for_index(caret) {
-                            window.paint_quad(fill(
-                                Bounds::new(point, size(px(1.5), px(appearance.height))),
-                                rgb(caret_color),
-                            ));
-                        }
+                        caret_prepared.paint_caret(
+                            caret,
+                            caret_color,
+                            access == BodyAccess::Static,
+                            window,
+                        );
                     },
                 )
                 .absolute()
@@ -1756,7 +1841,7 @@ impl ReaderSurface {
                     }
                     let candidate = target
                         .ensure_layout(click_cache.borrow().token())
-                        .and_then(|()| click_prepared.index_for_position(event.position));
+                        .and_then(|()| target.click(&click_prepared, event.position, window));
                     on_hit(
                         &target,
                         candidate,
@@ -1877,6 +1962,7 @@ impl ReaderSurface {
     fn render_visual_row(
         &self,
         document: &mut ReadonlyDocument,
+        access: BodyAccess,
         row: usize,
         failure: SharedString,
         copy: &ContentCopy,
@@ -2583,6 +2669,47 @@ impl ReaderSurface {
             .children(preview);
         let element_id =
             SharedString::from(format!("reader-row-{}-{source_start}", self.generation));
+        // 关块后仅从已采用的阅读投影派生静态位置，不保留旧输入帧。
+        let static_hint = geometry.as_ref().and_then(|(projection, prepared)| {
+            if access != BodyAccess::Static
+                || document.core().has_open_block()
+                || !document.is_parse_current()
+            {
+                return None;
+            }
+            let source = document.core().current_selection();
+            let snapshot = document.parsed().snapshot();
+            let head = projection
+                .drawn_at(&snapshot.src_offset(source.head()).ok()?, Affinity::After)
+                .ok()?
+                .value()
+                .byte_offset();
+            let anchor = projection
+                .drawn_at(
+                    &snapshot.src_offset(source.anchor()).ok()?,
+                    Affinity::Before,
+                )
+                .ok()?
+                .value()
+                .byte_offset();
+            let layout = prepared.clone();
+            let color = self.theme.content(&["colors", "caret"], tokens::ACCENT);
+            Some(
+                canvas(
+                    |_, _, _| (),
+                    move |_, (), window, _| {
+                        if head == anchor {
+                            layout.paint_caret(head, color, true, window);
+                        } else {
+                            layout.paint_range(head.min(anchor)..head.max(anchor), color, window);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+        });
+        let content = content.children(static_hint);
         let click_prepared = geometry.as_ref().map(|(_, prepared)| prepared.clone());
         let outer = div()
             .w_full()
@@ -2635,7 +2762,7 @@ impl ReaderSurface {
                 }
                 let candidate = target
                     .ensure_layout(cache.borrow().token())
-                    .and_then(|()| prepared.index_for_position(event.position));
+                    .and_then(|()| target.click(&prepared, event.position, window));
                 callback(
                     &target,
                     candidate,
@@ -2774,7 +2901,12 @@ impl ReaderSurface {
                     .content(&["table", "cellBackground"], tokens::SURFACE)
             }))
             .child(text_element)
-            .on_children_prepainted(move |_, _, _| mark_prepared.mark_prepainted());
+            .on_children_prepainted(move |children, window, _| {
+                mark_prepared.mark_prepainted();
+                if let Some(bounds) = children.first() {
+                    mark_prepared.record_frame(*bounds, window);
+                }
+            });
         if let Some(target) = hit {
             if let Some((cell, _)) = table_target {
                 let target = target.clone();
@@ -2782,19 +2914,21 @@ impl ReaderSurface {
                 let prepared = click_prepared.clone();
                 element = element.on_mouse_down(MouseButton::Right, move |event, window, cx| {
                     let target = target.clone().for_table_menu(cell.clone(), event.position);
-                    menu_callback(&target, Ok(Ok(0)), &prepared, false, window, cx);
+                    menu_callback(
+                        &target,
+                        Err(HitError::InvalidPosition),
+                        &prepared,
+                        false,
+                        window,
+                        cx,
+                    );
                     cx.stop_propagation();
                 });
             }
-            let empty = cell.drawn.is_empty();
             element = element.on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                let candidate = target.ensure_layout(cache.borrow().token()).and_then(|()| {
-                    if empty {
-                        Ok(Ok(0))
-                    } else {
-                        click_prepared.index_for_position(event.position)
-                    }
-                });
+                let candidate = target
+                    .ensure_layout(cache.borrow().token())
+                    .and_then(|()| target.click(&click_prepared, event.position, window));
                 on_hit(
                     &target,
                     candidate,
@@ -3765,6 +3899,112 @@ mod tests {
             body_image_element_id(240, 0),
             "不同行的图片不得共用 id"
         );
+    }
+
+    #[test]
+    fn background_refresh_keeps_latest_viewport_and_explicit_navigation_reveals_caret()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::editable_input::tests::session;
+        use aline_buffer::{HistoryBudget, SrcSelection};
+
+        for mode in [EditorMode::Visual, EditorMode::Source] {
+            let mut state = session(
+                "aa\n\nbb\n\ncc\n\ndd\n\nee",
+                HistoryBudget::new(8, 4096),
+                mode,
+            )?;
+            let doc = state.document_mut().ok_or("文档")?;
+            let old = ReaderSurface::new(doc, 1, None, None)?;
+            let previous = doc.retained_parse();
+            let at = previous.snapshot().src_offset(12)?;
+            let selection = SrcSelection::new(at.clone(), at)?;
+            let identity = doc.input_identity()?;
+            if mode == EditorMode::Visual {
+                assert!(doc.open_visual_at(&identity, &selection)?);
+            } else {
+                doc.navigate(&identity, &selection)?;
+            }
+            let identity = doc.input_identity()?;
+            doc.edit_core()?.type_selection(&identity, "中文", 1)?;
+            doc.edit_core()?.commit_open_block(2)?;
+            let job = state.begin_parse_refresh()?;
+            // 模拟在途滚动，视口首行只露出下半行。不能把第 6 行的编辑目标置顶。
+            old.list.scroll_to(ListOffset {
+                item_ix: 2,
+                offset_in_item: px(11.5),
+            });
+            assert!(matches!(
+                state.accept_parse_refresh(job.run()),
+                crate::ParseRefreshDisposition::Applied
+            ));
+            let doc = state.document().ok_or("刷新后文档")?;
+            let reader = ReaderSurface::new(doc, 2, None, None)?;
+            let head = doc.core().current_selection().head();
+            let depth = doc.core().history_node_count();
+            let committed_head = doc.parsed().snapshot().src_offset(head)?;
+            for top in [2, 6, 8] {
+                old.list.scroll_to(ListOffset {
+                    item_ix: top,
+                    offset_in_item: px(11.5),
+                });
+                reader.position_after_refresh(doc, Some(&old), &previous, Some(&committed_head))?;
+                let actual = reader.list.logical_scroll_top();
+                assert_eq!(
+                    (actual.item_ix, actual.offset_in_item),
+                    (top, px(11.5)),
+                    "{mode:?}"
+                );
+            }
+            reader.position_after_refresh(doc, Some(&old), &previous, None)?;
+            let actual = reader.list.logical_scroll_top();
+            assert_eq!((actual.item_ix, actual.offset_in_item), (6, px(0.)));
+            reader.position_after_refresh(doc, Some(&old), doc.parsed(), Some(&committed_head))?;
+            assert_eq!(
+                reader.list.logical_scroll_top().item_ix,
+                6,
+                "旧阅读面必须与被替换解析匹配"
+            );
+            assert_eq!(doc.core().current_selection().head(), head);
+            assert_eq!(doc.core().history_node_count(), depth);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn background_refresh_keeps_scrolled_suffix_after_clicking_a_later_block()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::editable_input::tests::session;
+        use aline_buffer::{HistoryBudget, SrcSelection};
+        let mut state = session(
+            "aa\n\nbb\n\ncc\n\ndd",
+            HistoryBudget::new(8, 4096),
+            EditorMode::Visual,
+        )?;
+        let doc = state.document_mut().ok_or("文档")?;
+        let previous = doc.retained_parse();
+        let old = ReaderSurface::new(doc, 1, None, None)?;
+        doc.edit_core()?.type_text(0, "x", 1)?;
+        doc.edit_core()?.commit_open_block(2)?;
+        let job = state.begin_parse_refresh()?;
+        old.list.scroll_to(ListOffset {
+            item_ix: 2,
+            offset_in_item: px(6.),
+        });
+        assert!(matches!(
+            state.accept_parse_refresh(job.run()),
+            crate::ParseRefreshDisposition::Applied
+        ));
+        let doc = state.document_mut().ok_or("文档")?;
+        let at = doc.parsed().snapshot().src_offset(13)?;
+        let identity = doc.input_identity()?;
+        assert!(doc.open_visual_at(&identity, &SrcSelection::new(at.clone(), at)?)?);
+        let reader = ReaderSurface::new(doc, 2, None, None)?;
+        let edit = doc.parsed().snapshot().src_offset(1)?;
+        reader.position_after_refresh(doc, Some(&old), &previous, Some(&edit))?;
+        let top = reader.list.logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (2, px(6.)));
+        assert_eq!(doc.core().current_selection().head(), 13);
+        Ok(())
     }
 
     #[test]

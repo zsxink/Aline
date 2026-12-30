@@ -1,11 +1,11 @@
 //! 打开态点击从当前输入投影取落点。DocCore 独占选区与草稿，窗口执行导航和命令。
 //! 阅读索引仍属于已采用的解析，只有控件命中范围随草稿移动，滚动目标不随之改写。
 
+use super::super::readonly_hit::CaretHit;
 use aline_buffer::Affinity;
 use aline_markdown::{PresentationKind, PresentationNode};
-use gpui::{Pixels, Point};
 
-use super::{CurrentSnapshot, EditorMode, InputView, PreparedLayout, ReadonlyDocument, SrcOffset};
+use super::{CurrentSnapshot, EditorMode, InputView, ReadonlyDocument, SrcOffset};
 use crate::native_window::readonly_content::{NavigationIntent, navigation_intent};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -15,53 +15,20 @@ pub(super) enum InputClick {
     Task(SrcOffset),
 }
 
-/// GPUI 对行尾右侧、行左侧、布局上下方都返回 Err。只保留由同一帧
-/// 回查确认在该行右侧的候选，后续仍须按当前输入投影校验逻辑行尾。
-pub(super) fn click_candidate(
-    layout: &PreparedLayout,
-    point: Point<Pixels>,
-    line_height: Pixels,
-) -> Option<Result<usize, usize>> {
-    let candidate = layout.index_for_position(point).ok()?;
-    if let Err(drawn) = candidate {
-        let end = layout.position_for_index(drawn).ok()??;
-        if !on_line_tail(point, end, line_height) {
-            return None;
-        }
-    }
-    Some(candidate)
-}
-
-fn on_line_tail(point: Point<Pixels>, end: Point<Pixels>, line_height: Pixels) -> bool {
-    point.x >= end.x && point.y >= end.y && point.y < end.y + line_height
-}
-
 impl InputView {
     /// 先按旧帧身份复验，再按当前输入坐标分派。专用操作不先移动选区，
     /// 因此旧回调、组合中点击或后续命令被拒都不会留下半次选区变更。
-    pub(super) fn dispatch_click(
+    pub(super) fn dispatch_hit(
         &self,
         document: &mut ReadonlyDocument,
-        candidate: Result<usize, usize>,
+        hit: CaretHit,
     ) -> Option<InputClick> {
         if document.core().composition().is_some() {
             return None;
         }
         let (now, current) = Self::current(document)?;
         let bound = self.active(&now, &current, document.core().mode())?;
-        let byte = match candidate {
-            Ok(drawn) => drawn,
-            Err(drawn) => {
-                let suffix = bound.projection().drawn_text().get(drawn..)?;
-                if self.site.mode != EditorMode::Visual
-                    || self.site.cell.is_some()
-                    || !(suffix.is_empty() || suffix.starts_with('\n'))
-                {
-                    return None;
-                }
-                drawn
-            }
-        };
+        let byte = hit.candidate.unwrap_or_else(|drawn| drawn);
         let utf16 = bound
             .utf16_from_drawn(&bound.drawn_offset(byte).ok()?)
             .ok()?
@@ -84,11 +51,11 @@ impl InputView {
                         PresentationKind::List { .. } | PresentationKind::BlockQuote { .. }
                     )
             });
-            if candidate.is_err() {
-                // 行尾空白仅用于容器内定位，不触发相邻控件。
-                container?;
-            } else if let Some(root) = container
-                && let Some(action) = input_control(document, &current, root, selection.head())
+            if let (Ok(glyph), Some(root)) = (hit.glyph, container)
+                && let Ok(control) = bound
+                    .projection()
+                    .source_at(&bound.drawn_offset(glyph).ok()?, Affinity::Before)
+                && let Some(action) = input_control(document, &current, root, control.value())
             {
                 return Some(action);
             }
@@ -153,22 +120,5 @@ fn input_control(
         Some(InputClick::Jump(
             parsed.snapshot().src_offset(target.start).ok()?,
         ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::on_line_tail;
-    use gpui::{point, px};
-
-    #[test]
-    fn line_tail_rejects_left_and_adjacent_lines() {
-        let end = point(px(28.0), px(24.0));
-        let hit = |x, y| on_line_tail(point(px(x), px(y)), end, px(24.0));
-        assert!(hit(28.0, 24.0));
-        assert!(hit(320.0, 47.5));
-        assert!(!hit(27.5, 35.0));
-        assert!(!hit(320.0, 23.5));
-        assert!(!hit(320.0, 48.0));
     }
 }

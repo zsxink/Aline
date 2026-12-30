@@ -11,8 +11,12 @@ use aline_buffer::{Affinity, SrcRange, SrcSelection};
 use aline_markdown::{DrawnRange, MappingPrecision, Projection, ProjectionId};
 use gpui::{Bounds, Pixels, Point, TextLayout};
 
+mod caret;
 use super::readonly_layout::LayoutToken;
 use crate::{InputIdentity, ReadonlyDocument};
+#[cfg(test)]
+use caret::CaretLine;
+pub(super) use caret::{CaretHit, WrapPreference};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum HitError {
@@ -34,6 +38,8 @@ impl std::error::Error for HitError {}
 pub(super) struct PreparedLayout {
     layout: TextLayout,
     prepainted: Rc<Cell<bool>>,
+    frame: Rc<Cell<Option<caret::LayoutFrame>>>,
+    downstream: Rc<Cell<Option<usize>>>,
     inline_math_alignment: Option<Rc<RefCell<Vec<InlineMathAlignment>>>>,
 }
 impl PreparedLayout {
@@ -41,6 +47,8 @@ impl PreparedLayout {
         Self {
             layout,
             prepainted: Rc::new(Cell::new(false)),
+            frame: Rc::default(),
+            downstream: Rc::default(),
             inline_math_alignment: None,
         }
     }
@@ -86,7 +94,7 @@ impl PreparedLayout {
         index: usize,
     ) -> Result<Option<Point<Pixels>>, HitError> {
         self.ensure_prepainted()?;
-        let position = self.layout.position_for_index(index).map(|mut position| {
+        let position = self.caret_position(index).map(|mut position| {
             if let Some(slots) = &self.inline_math_alignment
                 && let Some(slot) = slots.borrow().iter().find(|slot| {
                     let drawn = slot.range.byte_range();
@@ -277,18 +285,39 @@ impl HitTarget {
     pub(super) fn layout_text_matches(&self, layout: &PreparedLayout) -> Result<bool, HitError> {
         layout.text_matches(self.projection.drawn_text())
     }
+    /// 专用交互看实际字形，不使用左右半字换算后的插入点。
+    pub(super) fn glyph_navigation(
+        &self,
+        document: &ReadonlyDocument,
+        glyph: Result<usize, usize>,
+    ) -> Option<super::readonly_content::NavigationIntent> {
+        if document.core().mode() != crate::EditorMode::Visual {
+            return None;
+        }
+        let (_, hit) = self.resolve(Ok(glyph.ok()?), Affinity::Before).ok()?;
+        super::readonly_content::navigation_intent(document.parsed(), hit.source.byte_range().start)
+    }
+
     pub(super) fn navigate_candidate(
         &self,
         document: &mut ReadonlyDocument,
         current_layout: Option<LayoutToken>,
         candidate: Result<usize, usize>,
     ) -> Result<HitOutcome, HitError> {
-        self.navigate(
-            document,
-            current_layout,
-            candidate,
-            self.candidate_affinity(candidate),
-        )
+        let affinity = self.candidate_affinity(candidate);
+        if !document.is_editable() || document.core().mode() != crate::EditorMode::Visual {
+            return self.navigate(document, current_layout, candidate, affinity);
+        }
+        // 开块自行验证并提交选区。不能先移动旧选区，再发现此处受保护。
+        self.validate(document, current_layout)?;
+        let (selection, outcome) = self.resolve(candidate, affinity)?;
+        if !document
+            .open_visual_at(&self.identity, &selection)
+            .map_err(|_| HitError::Navigation)?
+        {
+            return Err(HitError::Navigation);
+        }
+        Ok(outcome)
     }
 
     fn candidate_affinity(&self, candidate: Result<usize, usize>) -> Affinity {
@@ -533,7 +562,8 @@ mod tests {
     }
 
     #[test]
-    fn footnote_row_gives_editor_focus_only_when_body_opens() -> Result<(), Box<dyn Error>> {
+    fn footnote_glyph_and_protected_edges_do_not_steal_body_selection() -> Result<(), Box<dyn Error>>
+    {
         let raw = "起始段\n\n> 正文[^1]\n\n[^1]: 脚注";
         let mut session = editable_session(raw.as_bytes())?;
         let document = session.document_mut().ok_or("document")?;
@@ -541,17 +571,28 @@ mod tests {
             .token()
             .ok_or("token")?;
         let target = make_target(document, EditorMode::Visual, 2, token)?;
-        let mut focus_count = 0;
         let hit = target.navigate_candidate(document, Some(token), Ok(3))?;
         assert_eq!(hit.source_range().byte_range(), 16..16);
-        assert!(super::super::open_reading_body(document, || focus_count += 1).is_some());
-        assert_eq!(focus_count, 1);
+        assert!(document.core().has_open_block());
+        // “文”右半的最近边界是脚注起点，但字形本身没有跳转。拒绝时保留原选区。
+        assert!(target.glyph_navigation(document, Ok(3)).is_none());
+        assert!(
+            target
+                .navigate_candidate(document, Some(token), Ok(6))
+                .is_err()
+        );
         assert_eq!(document.core().current_selection().head(), 16);
-        // 即使已有打开块，紧贴脚注的拒绝落点也不能重复请求正文焦点。
-        let hit = target.navigate_candidate(document, Some(token), Ok(6))?;
-        assert_eq!(hit.source_range().byte_range(), 19..19);
-        assert!(super::super::open_reading_body(document, || focus_count += 1).is_none());
-        assert_eq!(focus_count, 1);
+        let end = target.projection.drawn_text().len();
+        assert_eq!(target.projection.drawn_text(), "正文[^1]");
+        // 末括号右半仍属于脚注，同一字节的行尾留白不属于脚注。
+        assert!(target.glyph_navigation(document, Ok(9)).is_some());
+        assert!(target.glyph_navigation(document, Err(end)).is_none());
+        assert!(
+            target
+                .navigate_candidate(document, Some(token), Err(end))
+                .is_err()
+        );
+        assert_eq!(document.core().current_selection().head(), 16);
         assert_eq!(document.core().history_node_count(), 0);
         Ok(())
     }
@@ -797,6 +838,128 @@ mod tests {
         assert_eq!(document.core().buffer_selection().head(), 15);
         target.navigate_candidate(document, Some(token), Ok(8))?;
         assert_eq!(document.core().buffer_selection().head(), 20);
+        Ok(())
+    }
+
+    #[test]
+    fn caret_click_matches_handwritten_reading_anchors() -> Result<(), Box<dyn Error>> {
+        for (raw, drawn, start, end) in [
+            ("中", "中", 0, 3),
+            ("&amp;", "&", 0, 5),
+            // 反斜杠是隐藏片段，可见星号从源码字节 1 开始。
+            ("\\*", "*", 1, 2),
+            ("e\u{301}", "e\u{301}", 0, 3),
+            ("👩‍💻", "👩‍💻", 0, 11),
+        ] {
+            let mut state = editable_session(raw.as_bytes())?;
+            let document = state.document_mut().ok_or("文档")?;
+            let token = layout(document, EditorMode::Visual, 600.0)?
+                .token()
+                .ok_or("布局")?;
+            let target = make_target(document, EditorMode::Visual, 0, token)?;
+            assert_eq!(target.projection.drawn_text(), drawn);
+            for (candidate, anchor) in [(Ok(0), start), (Err(drawn.len()), end)] {
+                target.navigate_candidate(document, Some(token), candidate)?;
+                assert_eq!(document.core().current_selection().head(), anchor, "{raw}");
+            }
+            assert_eq!(document.core().history_node_count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn caret_click_stays_on_the_clipped_row_and_preserves_wrap_side() -> Result<(), Box<dyn Error>>
+    {
+        use gpui::{Bounds, point, px, size};
+        let mut state = editable_session("中中".as_bytes())?;
+        let document = state.document_mut().ok_or("文档")?;
+        let token = layout(document, EditorMode::Visual, 600.0)?
+            .token()
+            .ok_or("布局")?;
+        let target = make_target(document, EditorMode::Visual, 0, token)?;
+        let clip = Bounds::new(point(px(23.), px(14.)), size(px(77.), px(34.)));
+        for (top, start) in [(10., 0), (30., 3)] {
+            let line = super::CaretLine {
+                origin: point(px(20.), px(top)),
+                height: px(20.),
+                clip,
+                start,
+                end: start + 3,
+                wrapped: start == 3,
+            };
+            let hit = |x, y, raw| {
+                line.pick(&target.projection, point(px(x), px(y)), raw, |byte| {
+                    Some(if byte == start { px(20.) } else { px(38.) })
+                })
+            };
+            let left = hit(24., top + 8., Ok(start)).ok_or("字左")?;
+            assert_eq!(left.candidate, Ok(start));
+            assert_eq!(left.downstream, start == 3);
+            assert_eq!(
+                hit(35., top + 8., Ok(start)).ok_or("字右")?.candidate,
+                Ok(start + 3)
+            );
+            let right = hit(95., top + 8., Err(start + 3)).ok_or("行尾")?;
+            assert_eq!(right.candidate, Err(start + 3));
+            assert!(!right.downstream);
+            for (x, y) in [
+                (22., top + 8.),
+                (100., top + 8.),
+                (25., top - 1.),
+                (25., top + 20.),
+                (25., 13.),
+                (25., 48.),
+            ] {
+                assert!(hit(x, y, Err(start + 3)).is_none());
+            }
+            assert!(hit(95., top + 8., Err(start)).is_none());
+        }
+        // 居中空单元格在字形原点的两侧都只有一个合法落点，裁剪外仍不接收。
+        let mut empty = editable_session(b"")?;
+        let doc = empty.document_mut().ok_or("文档")?;
+        let snapshot = doc.parsed().snapshot();
+        let projection = aline_markdown::Projection::identity(
+            snapshot.clone(),
+            snapshot.src_range(0..0)?,
+            aline_markdown::MappingBudget::new(0, 1),
+        )?;
+        let line = super::CaretLine {
+            origin: point(px(60.), px(10.)),
+            height: px(20.),
+            clip,
+            start: 0,
+            end: 0,
+            wrapped: false,
+        };
+        for x in [26., 60., 95.] {
+            let click = point(px(x), px(18.));
+            assert_eq!(
+                line.pick(&projection, click, Err(0), |_| Some(px(60.)))
+                    .ok_or("空行")?
+                    .candidate,
+                Err(0)
+            );
+        }
+        // 软折行器即使在簇内或双字符实体中间返回行末，也不能接受该边缘。
+        for raw in ["e\u{301}", "&fjlig;"] {
+            let mut state = editable_session(raw.as_bytes())?;
+            let doc = state.document_mut().ok_or("文档")?;
+            let target = make_target(doc, EditorMode::Visual, 0, token)?;
+            let line = super::CaretLine {
+                origin: point(px(20.), px(10.)),
+                height: px(20.),
+                clip,
+                start: 0,
+                end: 1,
+                wrapped: false,
+            };
+            assert!(
+                line.pick(&target.projection, point(px(95.), px(18.)), Err(1), |_| {
+                    Some(px(38.))
+                })
+                .is_none()
+            );
+        }
         Ok(())
     }
 }

@@ -22,7 +22,7 @@
 
 ## Impact
 
-- 本组第 3 项，沿用[标题回车续写](../continue-typing-after-heading-enter/proposal.md)的空行目标。随后在[保留排版编辑](../preserve-rendered-markdown-while-editing/proposal.md)中复用命中与焦点规则。
+- 本组第 3 项，沿用[标题回车续写](../2026-12-30-continue-typing-after-heading-enter/proposal.md)的空行目标。随后在[保留排版编辑](../../preserve-rendered-markdown-while-editing/proposal.md)中复用命中与焦点规则。
 - 属 M6 本机收尾后的 M1 命中、M2 原生输入及 M5 窗口回归。依据 PRD §5.3 EDIT-02～06、§6.3、AC-03/04/07，UI §6/13，引擎 §7/8/10，技术架构 §5/13，决定 §24/45/52。
 - 影响 `aline-ui` 的命中、编辑布局、焦点观察与原生输入，复用 `aline-markdown` 受检映射，沿用锁定 GPUI 和既有主题字段。遵守 CODE_STANDARDS §2～6、工程治理规格、R-3～8/10/13、S-5/7/12/13。
 - 风险集中在误把边界当字符、回窗误抢焦点、组合错误结算和过期几何。计划以无头几何样例、双窗口和中文输入法真机验证 V-01/04/07/09，未实测的平台单列。
