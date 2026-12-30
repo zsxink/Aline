@@ -1631,7 +1631,7 @@ M5 任务 6.5 要求删除入口接通平台回收站。实现新增 `app/src/pl
 
 **恢复面板。** 启动未命名文档常驻后，原 `recovery_panel_visible(document_open, panel_visible)` 会藏掉异常恢复入口；改为仅按 `state.panel.is_visible()` 显示，有文档时在读者上方显示。`open_recovered_document` 先走 `prepare_open_target()`：已有文档/图片时另建临时标签，成功清 `open_return_tab`，失败 `abandon_open_target` 回退。
 
-**同步。** `docs/ui-spec.md` §4.1/§5.1、`docs/v1-prd.md` FILE-07/AC-07 与 `openspec/specs/ui/main-window-layout/spec.md` 已更新；OpenSpec 变更见 [2026-12-28-startup-untitled-document](../openspec/changes/2026-12-28-startup-untitled-document/)。
+**同步。** `docs/ui-spec.md` §4.1/§5.1、`docs/v1-prd.md` FILE-07/AC-07 与 `openspec/specs/ui/main-window-layout/spec.md` 已更新；[OpenSpec 变更](../openspec/changes/archive/2026-12-28-startup-untitled-document/)已同步主规格并归档。
 
 **证据与缺口。** `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（1911 passed、0 failed、4 ignored，93 个测试二进制）与 `scripts/check_ui_catalog.py`、`scripts/check_ui_tokens.py` 通过。隔离 `HOME` 的 macOS arm64、简体中文、960×640 点 debug 实窗截屏确认：启动即为“未命名文档”标签、可编辑空文档与状态栏“0 字符 1 行”，不再显示空状态文案；关闭唯一标签后空状态页显示“打开 Markdown 文档…”与“新建文档”两个按钮。其他平台、不同缩放与屏幕阅读器未测，不改变 V-09 整项结论。
 
